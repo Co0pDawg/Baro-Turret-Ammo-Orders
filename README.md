@@ -48,7 +48,7 @@ In singleplayer and on servers, `turretammo.lua` publishes one global table `Tur
 - `TurretAmmoOrders.clear(index_or_all[, opts])` -> `(ok, message)`
 - `TurretAmmoOrders.send(bot_id_or_name, index[, opts])` -> `(ok, message)` (accepts an exact living player-team character ID or a console bot name query)
 - `TurretAmmoOrders.toggle_type(turret_id, identifier)` -> `(ok, message, changed_turret_ids)` — type mode's click; needs the panel's turret cache.
-- `TurretAmmoOrders.announce_orders()` -> `ok` — the order shout for panel clicks since the last call; `false` when there was nothing to say.
+- `TurretAmmoOrders.announce_orders()` -> `ok` — the order shout for panel clicks since the last call; `false` when no choice changed or the shout failed; `true` otherwise, also when no character was able to speak.
 - `TurretAmmoOrders.list_data()` -> `(ok, data_or_message)`
 - `TurretAmmoOrders.status_data()` -> `(ok, data)`
 - `TurretAmmoOrders.panel_step([on_before_build_entries])`, `panel_snapshot()`, `panel_pause()`, `panel_refresh_row(turret_id)` — internal resumable scan and cached-row helpers used by the picker panel.

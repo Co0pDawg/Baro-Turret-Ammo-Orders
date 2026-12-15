@@ -560,7 +560,7 @@ local function close_panel()
     end
 end
 
--- O3: a close during play, as opposed to a round end, Lua stop or GUI failure, also calls out the new orders.
+-- O3: a close during play, as opposed to a round end or Lua stop, also calls out the new orders.
 local function close_panel_and_announce()
     close_panel()
     api.announce_orders()
@@ -570,7 +570,7 @@ end
 local function handle_gui_failure(context, err)
     local first = log_panel_error(context, err)
     set_panel_error_result("panel error (" .. context .. "): " .. first)
-    close_panel()
+    close_panel_and_announce()
 end
 
 local function is_row_dropdown_open(row_idx)
@@ -1572,7 +1572,7 @@ local function open_panel()
 
         local initial_title = panel_title()
         title_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(0.40, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.42, 1.0), header.RectTransform),
             initial_title,
             COLOR_TEXT_MAIN,
             GUI.Style.SubHeadingFont or GUI.Style.Font,
@@ -1584,7 +1584,7 @@ local function open_panel()
         shown_title = initial_title
 
         local mode_btn = GUI.Button(
-            GUI.RectTransform(Vector2(0.23, 0.88), header.RectTransform, GUI.Anchor.CenterLeft),
+            GUI.RectTransform(Vector2(0.21, 0.88), header.RectTransform, GUI.Anchor.CenterLeft),
             "",
             GUI.Alignment.Center,
             nil,

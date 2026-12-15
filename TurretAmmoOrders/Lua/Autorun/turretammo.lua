@@ -1910,7 +1910,8 @@ local function api_announce_orders()
                 text = value
             end
         end
-        character:Speak(text or ORDER_FALLBACK, nil, 0, ORDER_SPEECH_ID, CALLOUT_MIN_DURATION)
+        -- Minimum gap 0: with a gap the game silently drops the shout of a second menu visit a few seconds later.
+        character:Speak(text or ORDER_FALLBACK, nil, 0, ORDER_SPEECH_ID, 0)
     end)
     if not ok then
         report_error("order shout", err, false)

@@ -9549,6 +9549,15 @@ end)()
     eq("O2: a blocked set does not turn into a clear", dc_wants("nucleardepthcharge"), "true|false")
     check("O2: a click that changed nothing fails and names the turret first", ok_stuck == false
         and string.find(msg_stuck, "not changed: [5]: loader ", 1, true) == 1, tostring(msg_stuck))
+    local swarm_links = kd_swarm.linkedTo
+    kd_swarm.AddTag("ammowant:swarm_he")
+    commands["turretammo"].fn({ "clear", "4" })
+    kd_swarm.linkedTo = dc1_links
+    kd_wait(40)
+    local ok_two, msg_two = toggle(kd_dc1.ID, "nucleardepthcharge")
+    kd_swarm.linkedTo = swarm_links
+    check("O2: every turret that did not change is listed", ok_two == false
+        and string.find(msg_two, "not changed: [4], [5]: loader ", 1, true) == 1, tostring(msg_two))
     kd_torp.linkedTo = kd_torp_links
     commands["turretammo"].fn({ "clear", "5" })
     kd_wait(40)
@@ -9583,6 +9592,7 @@ end)()
         shouts[1] and shouts[1].self == captain and shouts[1].text, "New orders!")
     eq("O3: the shout has no delay and its own speech id",
         shouts[1] and (tostring(shouts[1].delay) .. " " .. tostring(shouts[1].id)), "0 turretammoordersupdated")
+    eq("O3: no minimum gap, so a second visit right after is heard", shouts[1] and shouts[1].min, 0)
     kd_toggle()
     kd_toggle()
     eq("O3: the shout is not repeated", #shouts, 1)
@@ -9633,6 +9643,37 @@ end)()
     eq("O3: a round end does not shout", #shouts, 3)
     TurretAmmoOrders.announce_orders()
     eq("O3: a round end forgets the changes", #shouts, 3)
+    captain.Speak = function(_, text) shouts[#shouts + 1] = { text = text } end
+    local before_count = #shouts
+    kd_wait(3)
+    for _, first in ipairs({ 1, 2 }) do
+        kd_toggle()
+        nuke_tiles()[first].OnClicked()
+        nuke_tiles()[3 - first].OnClicked()
+        nuke_tiles()[3 - first].OnClicked()
+        kd_toggle()
+    end
+    eq("O3: a cancelled click does not hide a real change on another turret", #shouts, before_count + 2)
+    commands["turretammo"].fn({ "set", "4", "depthcharge" })
+    commands["turretammo"].fn({ "clear", "4" })
+    TurretAmmoOrders.announce_orders()
+    eq("O3: console set and clear leave nothing to shout", #shouts, before_count + 2)
+    kd_toggle()
+    kd_wait(40)
+    kd_toggle()
+    TextManager = { Get = function(key) return { Value = key } end }
+    change_and_close(kd_toggle)
+    eq("O3: built-in line when the text is missing", shouts[#shouts].text, "Ammo orders updated!")
+    local real_refresh = TurretAmmoOrders.panel_refresh_row
+    TurretAmmoOrders.panel_refresh_row = function() error("refresh boom") end
+    change_and_close(function() end)
+    TurretAmmoOrders.panel_refresh_row = real_refresh
+    eq("O3: a menu error closes the panel", #kd_find("ListBox"), 0)
+    eq("O3: a change is still called out when a menu error closes the panel", #shouts, before_count + 4)
+    kd_toggle()
+    kd_toggle()
+    eq("O3: and not again on the next visit", #shouts, before_count + 4)
+    shouts = { {}, {}, {} }
     local real_key_hit = PlayerInput.KeyHit
     local function press_escape(fn)
         PlayerInput.KeyHit = function(key) return key == Keys.Escape end
