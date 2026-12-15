@@ -1,8 +1,9 @@
--- Benchmark for Turret Ammo Orders (M11), runnable on reference Lua or MoonSharp:
+-- Benchmark for Turret Ammo Orders (M11 & N4), runnable on reference Lua or MoonSharp:
 --   lua tests/bench.lua
 --   pwsh -NoProfile -File tools/run_moonsharp.ps1 tests/bench.lua
 -- Loads the mod through strict game/GUI stubs on a 3,800-item, 15-turret submarine and prints ms for:
--- idle think, first scan (worst think, total), steady pass (worst think), opening the panel with data,
+-- idle think, first scan (scan steps and draw steps apart), steady pass (scan steps and draw steps apart),
+-- opening the panel with data (worst single think + thinks), a click that shows Send on row 3,
 -- building one row, an in-place update of all rows, Send, and a gunner decision.
 -- Not part of tests/run_tests.lua.
 
@@ -620,19 +621,32 @@ for i = 1, IDLE_ITERS do
 end
 local idle_ms = ((os.clock() - t_start) * 1000) / IDLE_ITERS
 
--- 2. First scan (open panel cold, step until scan completes and rows render).
+local function find_list_box()
+    local function walk(node)
+        if node == nil then return nil end
+        if node._kind == "ListBox" then return node end
+        for _, c in ipairs(node.Children or {}) do
+            local hit = walk(c)
+            if hit ~= nil then return hit end
+        end
+        return nil
+    end
+    return walk(screen_children[1])
+end
+
+-- 2. First scan (scan steps and draw steps reported apart, N4).
 clock = 100.0
-local first_steps = 0
-local first_worst_ms = 0
-local first_total_ms = 0
+local first_scan_steps = 0
+local first_scan_worst_ms = 0
+local first_scan_total_ms = 0
 toggle_hit = true
 local s0 = os.clock()
 panel_think()
 local dt0 = (os.clock() - s0) * 1000
 toggle_hit = false
-first_steps = first_steps + 1
-first_total_ms = first_total_ms + dt0
-if dt0 > first_worst_ms then first_worst_ms = dt0 end
+first_scan_steps = first_scan_steps + 1
+first_scan_total_ms = first_scan_total_ms + dt0
+if dt0 > first_scan_worst_ms then first_scan_worst_ms = dt0 end
 
 local function has_published()
     local ok, snap = TurretAmmoOrders.panel_snapshot()
@@ -645,72 +659,111 @@ for _ = 1, 500 do
     local t0 = os.clock()
     panel_think()
     local dt = (os.clock() - t0) * 1000
-    first_steps = first_steps + 1
-    first_total_ms = first_total_ms + dt
-    if dt > first_worst_ms then first_worst_ms = dt end
+    first_scan_steps = first_scan_steps + 1
+    first_scan_total_ms = first_scan_total_ms + dt
+    if dt > first_scan_worst_ms then first_scan_worst_ms = dt end
 end
--- Finish initial draw think(s).
-for _ = 1, 6 do
+
+local first_draw_steps = 0
+local first_draw_worst_ms = 0
+local first_draw_total_ms = 0
+local first_lb = find_list_box()
+for _ = 1, 50 do
+    local prev_rows = #first_lb.Content.Children
+    if prev_rows >= SHOWN_ROWS then break end
     clock = clock + (1 / 60)
     local t0 = os.clock()
     panel_think()
     local dt = (os.clock() - t0) * 1000
-    first_steps = first_steps + 1
-    first_total_ms = first_total_ms + dt
-    if dt > first_worst_ms then first_worst_ms = dt end
+    local now_rows = #first_lb.Content.Children
+    assert(now_rows - prev_rows <= 2, "N1 violation: first draw built more than 2 rows in one think")
+    first_draw_steps = first_draw_steps + 1
+    first_draw_total_ms = first_draw_total_ms + dt
+    if dt > first_draw_worst_ms then first_draw_worst_ms = dt end
 end
+assert(#first_lb.Content.Children == SHOWN_ROWS,
+    "expected " .. tostring(SHOWN_ROWS) .. " rows, got " .. tostring(#first_lb.Content.Children))
 
--- 3. Steady pass (worst think).
-local steady_worst_ms = 0
-local steady_total_ms = 0
-local steady_steps = 0
+-- 3. Steady pass (scan steps and draw steps reported apart, N4).
+local steady_scan_worst_ms = 0
+local steady_scan_total_ms = 0
+local steady_scan_steps = 0
 local prev_completed = select(2, TurretAmmoOrders.panel_snapshot()).completed_at
 clock = clock + 2.0
 for _ = 1, 500 do
     local t0 = os.clock()
     panel_think()
     local dt = (os.clock() - t0) * 1000
-    steady_steps = steady_steps + 1
-    steady_total_ms = steady_total_ms + dt
-    if dt > steady_worst_ms then steady_worst_ms = dt end
+    steady_scan_steps = steady_scan_steps + 1
+    steady_scan_total_ms = steady_scan_total_ms + dt
+    if dt > steady_scan_worst_ms then steady_scan_worst_ms = dt end
     local snap = select(2, TurretAmmoOrders.panel_snapshot())
     if snap ~= nil and snap.completed_at ~= prev_completed then break end
     clock = clock + (1 / 60)
 end
-for _ = 1, 6 do
+local steady_draw_worst_ms = 0
+local steady_draw_total_ms = 0
+local steady_draw_steps = 0
+-- 1 model unpack + ceil(14/4) = 4 in-place update thinks = 5 draw steps.
+for _ = 1, 5 do
     clock = clock + (1 / 60)
+    local t0 = os.clock()
     panel_think()
+    local dt = (os.clock() - t0) * 1000
+    steady_draw_steps = steady_draw_steps + 1
+    steady_draw_total_ms = steady_draw_total_ms + dt
+    if dt > steady_draw_worst_ms then steady_draw_worst_ms = dt end
 end
 
--- 4. Opening the panel with data (reopen with published snapshot).
+-- 4. Opening the panel with data (N1 & N4: worst single think + number of thinks; also pure build-one-row).
 local OPEN_ITERS = 20
-local open_total_ms = 0
+local open_worst_sum_ms = 0
+local open_total_sum_ms = 0
+local open_thinks = 0
+local build_row_total_ms = 0
+local build_row_count = 0
 for _ = 1, OPEN_ITERS do
     -- Close panel
     toggle_hit = true
     panel_think()
     toggle_hit = false
-    -- Time reopen with data
+    -- Time opening think with data (builds first 2 rows, N1).
     toggle_hit = true
     local t0 = os.clock()
     panel_think()
-    open_total_ms = open_total_ms + (os.clock() - t0) * 1000
+    local dt = (os.clock() - t0) * 1000
     toggle_hit = false
-end
-local open_with_data_ms = open_total_ms / OPEN_ITERS
-
--- 5. Building one row (average per shown row across pure row-list rebuilds via structure-changing clicks).
-local function find_tile_for_row(row_idx, tip_prefix)
-    local function find_lb(node)
-        if node == nil then return nil end
-        if node._kind == "ListBox" then return node end
-        for _, c in ipairs(node.Children or {}) do
-            local hit = find_lb(c)
-            if hit ~= nil then return hit end
-        end
-        return nil
+    local lb = find_list_box()
+    assert(#lb.Content.Children == 2,
+        "N1 violation: opening with data should build 2 rows, got " .. tostring(#lb.Content.Children))
+    local iter_worst = dt
+    local iter_total = dt
+    local iter_thinks = 1
+    while #lb.Content.Children < SHOWN_ROWS do
+        local prev_rows = #lb.Content.Children
+        clock = clock + (1 / 60)
+        local td0 = os.clock()
+        panel_think()
+        local dtd = (os.clock() - td0) * 1000
+        local added = #lb.Content.Children - prev_rows
+        assert(added > 0 and added <= 2, "N1 violation: built " .. tostring(added) .. " rows in one think")
+        iter_thinks = iter_thinks + 1
+        iter_total = iter_total + dtd
+        build_row_total_ms = build_row_total_ms + dtd
+        build_row_count = build_row_count + added
+        if dtd > iter_worst then iter_worst = dtd end
     end
-    local lb = find_lb(screen_children[1])
+    open_worst_sum_ms = open_worst_sum_ms + iter_worst
+    open_total_sum_ms = open_total_sum_ms + iter_total
+    open_thinks = iter_thinks
+end
+local open_worst_ms = open_worst_sum_ms / OPEN_ITERS
+local open_total_ms = open_total_sum_ms / OPEN_ITERS
+local build_one_row_ms = build_row_total_ms / build_row_count
+
+-- 5. Click that makes Send appear on row 3 (N2 & N4: rebuilds row 3 only, other rows untouched).
+local function find_tile_for_row(row_idx, tip_prefix)
+    local lb = find_list_box()
     if lb == nil then return nil end
     local row_frame = lb.Content.Children[row_idx]
     local function find_btn(node)
@@ -728,16 +781,61 @@ local function find_tile_for_row(row_idx, tip_prefix)
     return find_btn(row_frame)
 end
 
-local BUILD_ITERS = 20
-local build_total_ms = 0
-for _ = 1, BUILD_ITERS do
-    -- Clicking Physicorium on unmanned row 3 toggles set/clear -> adds/removes Send -> full row-list rebuild!
+local function row_has_send_button(row_frame)
+    local function walk(node)
+        if node == nil then return false end
+        if node._kind == "Button" and node.Text == "Send" then return true end
+        for _, c in ipairs(node.Children or {}) do
+            if walk(c) then return true end
+        end
+        return false
+    end
+    return walk(row_frame)
+end
+
+-- Clear row 3's initial choice so each timed click sets it and makes Send appear.
+find_tile_for_row(3, "Physicorium Coilgun Ammunition Box").OnClicked()
+for _ = 1, 5 do
+    clock = clock + (1 / 60)
+    panel_think()
+end
+
+local CLICK_SEND_ITERS = 20
+local click_send_total_ms = 0
+for _ = 1, CLICK_SEND_ITERS do
+    local lb = find_list_box()
+    local row_frames = lb.Content.Children
+    local saved_frames = {}
+    local saved_first_child = {}
+    for i = 1, SHOWN_ROWS do
+        saved_frames[i] = row_frames[i]
+        saved_first_child[i] = row_frames[i].Children[1]
+    end
+    assert(not row_has_send_button(row_frames[3]), "setup: row 3 should not show Send before click")
     local tile = find_tile_for_row(3, "Physicorium Coilgun Ammunition Box")
     local t0 = os.clock()
     tile.OnClicked()
-    build_total_ms = build_total_ms + (os.clock() - t0) * 1000
+    click_send_total_ms = click_send_total_ms + (os.clock() - t0) * 1000
+    assert(row_has_send_button(lb.Content.Children[3]), "N2: click should make Send appear on row 3")
+    assert(lb.Content.Children[3] == saved_frames[3], "N2: row 3 should rebuild inside its existing row_frame")
+    assert(lb.Content.Children[3].Children[1] ~= saved_first_child[3], "N2: row 3 children should be rebuilt")
+    for i = 1, SHOWN_ROWS do
+        if i ~= 3 then
+            assert(lb.Content.Children[i] == saved_frames[i],
+                "N2 violation: row " .. tostring(i) .. " row_frame replaced")
+            assert(lb.Content.Children[i].Children[1] == saved_first_child[i],
+                "N2 violation: row " .. tostring(i) .. " children rebuilt")
+        end
+    end
+    -- Clear choice outside timed region so Send disappears before next iteration.
+    find_tile_for_row(3, "Physicorium Coilgun Ammunition Box").OnClicked()
 end
-local build_one_row_ms = (build_total_ms / BUILD_ITERS) / SHOWN_ROWS
+local click_show_send_ms = click_send_total_ms / CLICK_SEND_ITERS
+-- Drain any pending no-op row updates from the last click before step 6.
+for _ = 1, 5 do
+    clock = clock + (1 / 60)
+    panel_think()
+end
 
 -- 6. In-place update of all rows (mutate all 13 single-slot loaded conditions and measure the draw thinks).
 local INPLACE_ITERS = 20
@@ -813,13 +911,19 @@ toggle_hit = false
 
 print = real_print
 print(string.format("Benchmark (3,800 items, 15 turrets, %d shown rows):", SHOWN_ROWS))
-print(string.format("  idle think:                %.4f ms", idle_ms))
-print(string.format("  first scan:                worst %.3f ms, total %.3f ms (%d steps)",
-    first_worst_ms, first_total_ms, first_steps))
-print(string.format("  steady pass:               worst %.3f ms, total %.3f ms (%d steps)",
-    steady_worst_ms, steady_total_ms, steady_steps))
-print(string.format("  open panel with data:      %.3f ms", open_with_data_ms))
-print(string.format("  build one row:             %.3f ms", build_one_row_ms))
-print(string.format("  in-place update all rows:  %.3f ms", inplace_all_rows_ms))
-print(string.format("  Send:                      %.3f ms", send_ms))
-print(string.format("  gunner decision:           %.4f ms", gunner_ms))
+print(string.format("  idle think:                 %.4f ms", idle_ms))
+print(string.format("  first scan (scan steps):    worst %.3f ms, total %.3f ms (%d steps)",
+    first_scan_worst_ms, first_scan_total_ms, first_scan_steps))
+print(string.format("  first scan (draw steps):    worst %.3f ms, total %.3f ms (%d steps)",
+    first_draw_worst_ms, first_draw_total_ms, first_draw_steps))
+print(string.format("  steady pass (scan steps):   worst %.3f ms, total %.3f ms (%d steps)",
+    steady_scan_worst_ms, steady_scan_total_ms, steady_scan_steps))
+print(string.format("  steady pass (draw steps):   worst %.3f ms, total %.3f ms (%d steps)",
+    steady_draw_worst_ms, steady_draw_total_ms, steady_draw_steps))
+print(string.format("  open panel with data:       worst %.3f ms, total %.3f ms (%d thinks)",
+    open_worst_ms, open_total_ms, open_thinks))
+print(string.format("  click showing Send (row 3): %.3f ms", click_show_send_ms))
+print(string.format("  build one row:              %.3f ms", build_one_row_ms))
+print(string.format("  in-place update all rows:   %.3f ms", inplace_all_rows_ms))
+print(string.format("  Send:                       %.3f ms", send_ms))
+print(string.format("  gunner decision:            %.4f ms", gunner_ms))

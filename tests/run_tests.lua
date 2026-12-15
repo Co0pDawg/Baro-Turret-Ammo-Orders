@@ -5281,6 +5281,34 @@ end)()
     eq("F1/M10: different send-bot label changes structure",
         panel_model.is_same_row_structure(base_row, diff_bot_label_row), false)
 
+    -- N2: is_same_turret_list checks count, turret IDs, and order only (ignoring tiles, Send, bots, multi-slot).
+    do
+        local row_a1 = {
+            index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = false, tiles = {},
+        }
+        local row_a2 = {
+            index = 2, turret_id = 102, show_tiles = true, is_multi_slot = false, show_send = true, tiles = {},
+        }
+        local row_a1_changed = {
+            index = 3, turret_id = 101, show_tiles = false, is_multi_slot = true, show_send = true,
+            tiles = { { identifier = "coilgunammobox" } },
+        }
+        eq("N2: is_same_turret_list true when ids and order match despite structural diffs",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a1_changed, row_a2 }), true)
+        eq("N2: is_same_turret_list false when order changes",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a2, row_a1 }), false)
+        eq("N2: is_same_turret_list false when count changes",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a1 }), false)
+        eq("N2: is_same_turret_list false when turret_id differs",
+            panel_model.is_same_turret_list({ row_a1 }, { { index = 1, turret_id = 999 } }), false)
+        eq("N2: is_same_turret_list nil turret_id compares index",
+            panel_model.is_same_turret_list({ { index = 1 } }, { { index = 1 } }), true)
+        eq("N2: is_same_turret_list nil turret_id rejects changed index",
+            panel_model.is_same_turret_list({ { index = 1 } }, { { index = 2 } }), false)
+        eq("N2: is_same_turret_list false on non-table",
+            panel_model.is_same_turret_list(nil, { row_a1 }), false)
+    end
+
     -- Real 3,000-item / 15-turret submarine fixture (Data Precondition):
     -- 15 turrets: two sharing one loader, one multi-slot (railgun cap 6), one without a loader (hardpoint),
     -- >= 5 real ammo types, and ~2,940 non-ammo items in a 0-based C# List<Item> snapshot.
@@ -5602,6 +5630,8 @@ end)()
     local event_seq = 0
     local widgets_created = 0
     local clear_children_calls = 0
+    local content_clear_calls = 0
+    local cleared_widgets = {}
     local prop_writes = {}
     local created_layout_groups = {}
     local screen_children_f = {}
@@ -5632,8 +5662,14 @@ end)()
                     p._last_child_seq = next_seq()
                 end
             end,
-            on_clear_children = function()
+            on_clear_children = function(w)
                 clear_children_calls = clear_children_calls + 1
+                if w ~= nil and w._kind == "ListBoxContent" then
+                    content_clear_calls = content_clear_calls + 1
+                end
+                if w ~= nil then
+                    cleared_widgets[w] = (cleared_widgets[w] or 0) + 1
+                end
             end,
             on_recalculate = function(backing)
                 backing._recalc_count = (backing._recalc_count or 0) + 1
@@ -5654,6 +5690,8 @@ end)()
     local function reset_gui_metrics()
         widgets_created = 0
         clear_children_calls = 0
+        content_clear_calls = 0
+        cleared_widgets = {}
         prop_writes = {}
         created_layout_groups = {}
     end
@@ -5913,11 +5951,11 @@ end)()
         return tbs[#tbs] and tbs[#tbs].Text or nil
     end
 
-    -- Step until first scan completes; record worst think time and total thinks.
+    -- Step until first scan completes; record worst scan think time and total thinks.
     local first_scan_steps = 1
     local first_scan_worst = open_elapsed
     for _ = 1, 200 do
-        if #find_f_row_names() > 0 then
+        if last_step_completed then
             break
         end
         clock = clock + (1 / 60)
@@ -5934,6 +5972,28 @@ end)()
     check("F3: no think in first scan exceeds 6 ms budget",
         first_scan_worst <= 0.0061, string.format("%.3f ms", first_scan_worst * 1000))
     eq("F3: first scan took GetItems snapshot exactly once", sub_3k_get_items_calls, 1)
+
+    -- N1: first draw builds 14 rows at most 2 per think (7 draw thinks: 2, 4, 6, 8, 10, 12, 14).
+    do
+        local first_draw_thinks = 0
+        local first_draw_max_delta = 0
+        for _ = 1, 20 do
+            local prev_n = #find_f_row_names()
+            if prev_n >= 14 then
+                break
+            end
+            clock = clock + (1 / 60)
+            f_think()
+            local delta = #find_f_row_names() - prev_n
+            first_draw_thinks = first_draw_thinks + 1
+            if delta > first_draw_max_delta then
+                first_draw_max_delta = delta
+            end
+        end
+        eq("N1: first draw of 14 rows took 7 thinks at 2 rows/think", first_draw_thinks, 7)
+        check("N1: no first-draw think built more than 2 rows",
+            first_draw_max_delta <= 2, tostring(first_draw_max_delta))
+    end
 
     -- Verify 14 loader-backed turrets rendered (Turret 15 Hardpoint has no loader -> filtered out by M1!).
     eq("M1/Data precondition: 14 loader-backed turrets rendered (hardpoint filtered out)", #find_f_row_names(), 14)
@@ -5952,7 +6012,7 @@ end)()
         shared_can_first_pass, 32)
 
     -- Helper: run one complete steady-state pass (advancing wall clock >= 1.0 s) and return step count & worst elapsed.
-    local function run_one_steady_pass()
+    local function run_one_steady_pass(draw_thinks)
         clock = clock + 1.2
         local get_before = sub_3k_get_items_calls
         local steps = 0
@@ -5971,8 +6031,10 @@ end)()
             end
             clock = clock + (1 / 60)
         end
-        -- F3: the finished pass is drawn in its own thinks: one to build the models, then up to 4 of the 15 rows each.
-        for _ = 1, 5 do
+        -- F3: the finished pass is drawn in its own thinks: 5 for pure in-place updates (1 model + 4 row thinks),
+        -- or more when rows rebuild/spread-build (N1/N2).
+        local n_draw = draw_thinks or 5
+        for _ = 1, n_draw do
             clock = clock + (1 / 60)
             local scans = panel_step_calls
             f_think()
@@ -6082,39 +6144,47 @@ end)()
     eq("F1: Send button disabled in place while swapping",
         find_f_widgets("Button", function(w) return w.Text == "Send" end)[1].Enabled, false)
 
-    -- F2: structure change waits while dropdown is open; rebuilds once when dropdown closes,
-    -- with every LayoutGroup having Recalculate called after its last child and top-down before tick ends.
-    -- Add a brand-new ammo type (coilgunharpoonbox) so coilgun rows gain a 3rd ammo button -> structure change!
-    sub_3k_raw_items[#sub_3k_raw_items - 2] = make_ammo_box(next_id(), "coilgunharpoonbox", 100, sub_3k, 29, 0)
-    reset_gui_metrics()
-    run_one_steady_pass()
-    eq("F2: structure change waits while dropdown is open (0 ClearChildren)", clear_children_calls, 0)
-    eq("F2: structure change waits while dropdown is open (0 widgets created)", widgets_created, 0)
-    eq("F2: dropdown still intact while waiting", find_f_widgets("DropDown")[1], kept_dd)
+    -- F2 & N2-N3: structure change on row 3 waits while row 3's dropdown is open (other changed rows rebuild
+    -- inside their own row_frames without waiting, 0 ListBox.Content clears); when row 3's dropdown closes,
+    -- row 3 rebuilds inside its existing row_frame with every created LayoutGroup recalculated top-down.
+    -- Add a brand-new ammo type (coilgunharpoonbox) so coilgun rows 1..6 gain a tile -> per-row structure change!
+    do
+        local row3_frame_f2 = active_list_box.Content.Children[3]
+        sub_3k_raw_items[#sub_3k_raw_items - 2] = make_ammo_box(next_id(), "coilgunharpoonbox", 100, sub_3k, 29, 0)
+        reset_gui_metrics()
+        run_one_steady_pass(6)
+        eq("F2/N2: same turret list causes 0 full-list ClearChildren", content_clear_calls, 0)
+        eq("F2/N3: row 3 waits while its own dropdown is open (0 clears on row 3)",
+            cleared_widgets[row3_frame_f2] or 0, 0)
+        eq("F2/N3: other 5 changed coilgun rows rebuilt without waiting for row 3's dropdown", clear_children_calls, 5)
+        eq("F2: dropdown still intact while waiting", find_f_widgets("DropDown")[1], kept_dd)
 
-    -- Close dropdown -> next think rebuilds ONCE and calls Recalculate on every created LayoutGroup top-down.
-    kept_dd.Dropped = false
-    reset_gui_metrics()
-    clock = clock + (1 / 60)
-    f_think()
-    eq("F2: structure change rebuilds once after dropdown closes", clear_children_calls, 1)
-    check("F2: structure change created row layout groups", #created_layout_groups > 15,
-        tostring(#created_layout_groups))
-    local all_recalc_after_children = true
-    local all_top_down = true
-    for _, lg in ipairs(created_layout_groups) do
-        if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
-            all_recalc_after_children = false
-        end
-        if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
-            if lg._recalc_seq <= lg.Parent._recalc_seq then
-                all_top_down = false
+        -- Close dropdown -> next think rebuilds ONLY row 3 and calls Recalculate on its LayoutGroups top-down.
+        kept_dd.Dropped = false
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("F2/N2: row 3 rebuilds inside its existing row_frame after dropdown closes", clear_children_calls, 1)
+        eq("F2/N2: closing dropdown clears row 3 frame only (0 ListBox.Content clears)", content_clear_calls, 0)
+        eq("F2/N2: row 3 frame was the cleared widget", cleared_widgets[row3_frame_f2] or 0, 1)
+        check("F2: row 3 rebuild created its 5 row layout groups", #created_layout_groups == 5,
+            tostring(#created_layout_groups))
+        local all_recalc_after_children = true
+        local all_top_down = true
+        for _, lg in ipairs(created_layout_groups) do
+            if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
+                all_recalc_after_children = false
+            end
+            if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
+                if lg._recalc_seq <= lg.Parent._recalc_seq then
+                    all_top_down = false
+                end
             end
         end
+        eq("F2: every LayoutGroup had Recalculate called after its last child before tick ended",
+            all_recalc_after_children, true)
+        eq("F2: nested LayoutGroups recalculated top-down (parent before child)", all_top_down, true)
     end
-    eq("F2: every LayoutGroup had Recalculate called after its last child before tick ended",
-        all_recalc_after_children, true)
-    eq("F2: nested LayoutGroups recalculated top-down (parent before child)", all_top_down, true)
 
     -- F5/M6: clicks (set, shared-loader refusal, send, click-again-to-clear) perform ZERO item scans
     -- and update the row in the same tick!
@@ -6245,8 +6315,14 @@ end)()
     eq("F6: reopen shows panel immediately", #screen_children_f, 1)
     eq("F6: reopen shows zero Reading turrets... placeholder",
         #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 0)
-    eq("F6/M1: reopen shows all 14 loader-backed rows at once on open tick", #find_f_row_names(), 14)
+    eq("F6/N1: reopen builds first 2 loader-backed rows on open tick", #find_f_row_names(), 2)
     eq("F6: reopen performed zero item scans on open tick", sub_3k_get_items_calls, scans_while_closed_start)
+    for _ = 1, 6 do
+        clock = clock + (1 / 60)
+        f_think()
+    end
+    eq("F6/N1: reopen finishes all 14 loader-backed rows across 7 thinks with 0 scans", #find_f_row_names(), 14)
+    eq("F6/N1: reopen spread build performed zero item scans", sub_3k_get_items_calls, scans_while_closed_start)
 
     -- F6: close mid-pass stops unfinished pass; zero work while closed.
     clock = clock + 2.0
@@ -6267,6 +6343,11 @@ end)()
     setting_hit_f = true
     f_think()
     setting_hit_f = false
+    -- Finish N1 spread build (6 more thinks for rows 3..14) before starting the next scan pass.
+    for _ = 1, 6 do
+        clock = clock + (1 / 60)
+        f_think()
+    end
     clock = clock + 2.0
     f_think() -- starts pass on sub_3k
     Submarine.MainSub = sub_other
@@ -6298,11 +6379,11 @@ end)()
     local f_core_think = hook_adds["think/turretammo.think"]
     local f_crew_patch = patches["turretammo.crewaioperate.before"]
 
-    -- Wait for panel to finish its fresh open scan so all 14 loader-backed rows are rendered.
+    -- Wait for panel to finish its fresh open scan and N1 spread build so all 14 loader-backed rows are rendered.
     for _ = 1, 200 do
         clock = clock + (1 / 60)
         f_think()
-        if #find_f_row_names() > 0 then
+        if #find_f_row_names() >= 14 then
             break
         end
     end
@@ -6417,7 +6498,7 @@ end)()
         end
     end
     t4_turret.AddTag("ammowant:physicoriumammobox")
-    run_one_steady_pass()
+    run_one_steady_pass(6)
     -- Now deplete all physicorium boxes AFTER the pass completed so cached pool has only Condition=0 boxes.
     for _, b in ipairs(phys_boxes_in_3k) do
         b.Condition = 0
@@ -6450,7 +6531,7 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 6 do
         clock = clock + (1 / 60)
         f_think()
     end
@@ -6548,76 +6629,94 @@ end)()
         f_think()
     end
 
-    -- H4: newest data wins — when a newer pass is queued, an older pending_apply is dropped (not applied over it),
-    -- while the queued pass still obeys F2 when a dropdown is open.
-    t3_state.turret.AddTag("ammowant:physicoriumammobox")
-    run_one_steady_pass()
-    local h4_dd = find_f_widgets("DropDown")[1]
-    check("H4 setup: dropdown exists on Turret 3", h4_dd ~= nil)
-    h4_dd.Dropped = true
-    -- Pass 1: introduce a structure change (remove harpoon box so coilgun rows lose harpoon button -> pending_apply!).
-    local saved_harpoon_slot = nil
-    local saved_harpoon_item = nil
-    for idx_i = #sub_3k_raw_items, 1, -1 do
-        local it = sub_3k_raw_items[idx_i]
-        if it.Prefab ~= nil and it.Prefab.Identifier ~= nil and it.Prefab.Identifier.Value == "coilgunharpoonbox" then
-            saved_harpoon_slot = idx_i
-            saved_harpoon_item = it
-            sub_3k_raw_items[idx_i] = make_item({
-                id = next_id(), name = "wire", prefab_id = "wire",
-                prefab = non_ammo_prefabs["wire"], tags = { "smallitem" }, submarine = sub_3k,
-            })
-            break
+    -- H4: newest data wins — when a newer pass is queued while row 3's dropdown is open,
+    -- row 3's deferred Pass 1 rebuild is superseded by Pass 2 (row 3 rebuilds ONCE on close, never for Pass 1),
+    -- while Pass 2 still obeys F2/N3 for row 3 as long as its dropdown stays open.
+    do
+        t3_state.turret.AddTag("ammowant:physicoriumammobox")
+        run_one_steady_pass(6)
+        local h4_dd = find_f_widgets("DropDown")[1]
+        local h4_row3_frame = active_list_box.Content.Children[3]
+        check("H4 setup: dropdown exists on Turret 3", h4_dd ~= nil)
+        h4_dd.Dropped = true
+        -- Pass 1: introduce a structure change (remove harpoon box so coilgun rows lose it -> row 3 deferred!).
+        local saved_harpoon_slot = nil
+        local saved_harpoon_item = nil
+        for idx_i = #sub_3k_raw_items, 1, -1 do
+            local it = sub_3k_raw_items[idx_i]
+            if it.Prefab ~= nil and it.Prefab.Identifier ~= nil
+                and it.Prefab.Identifier.Value == "coilgunharpoonbox" then
+                saved_harpoon_slot = idx_i
+                saved_harpoon_item = it
+                sub_3k_raw_items[idx_i] = make_item({
+                    id = next_id(), name = "wire", prefab_id = "wire",
+                    prefab = non_ammo_prefabs["wire"], tags = { "smallitem" }, submarine = sub_3k,
+                })
+                break
+            end
         end
-    end
-    check("H4 setup: found harpoon box to toggle structure", saved_harpoon_slot ~= nil)
-    reset_gui_metrics()
-    run_one_steady_pass()
-    eq("H4 setup: Pass 1 structure change deferred into pending_apply (0 rebuilds)", clear_children_calls, 0)
-    -- Pass 2: while dropdown is STILL open, add coilgunammobox (usable Cond 100) so Pass 2 has a DIFFERENT structure!
-    local saved_extra_slot = #sub_3k_raw_items - 5
-    local saved_extra_item = sub_3k_raw_items[saved_extra_slot]
-    sub_3k_raw_items[saved_extra_slot] = make_ammo_box(next_id(), "coilgunammobox", 100, sub_3k, 32, 0)
-    clock = clock + 1.5
-    last_step_completed = false
-    for _ = 1, 200 do
-        f_think()
-        if last_step_completed then
-            break
+        check("H4 setup: found harpoon box to toggle structure", saved_harpoon_slot ~= nil)
+        reset_gui_metrics()
+        run_one_steady_pass(6)
+        eq("H4/N3 setup: Pass 1 structure change deferred on row 3 (0 row-3 clears)",
+            cleared_widgets[h4_row3_frame] or 0, 0)
+        -- Pass 2: while dropdown is STILL open, add coilgunammobox (Cond 100) for a DIFFERENT structure!
+        local saved_extra_slot = #sub_3k_raw_items - 5
+        local saved_extra_item = sub_3k_raw_items[saved_extra_slot]
+        sub_3k_raw_items[saved_extra_slot] = make_ammo_box(next_id(), "coilgunammobox", 100, sub_3k, 32, 0)
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then
+                break
+            end
+            clock = clock + (1 / 60)
         end
+        eq("H4 setup: Pass 2 completed and queued while dropdown open", last_step_completed, true)
+        -- Close dropdown RIGHT NOW (before next think): row 3 must rebuild ONCE directly to Pass 2 (Pass 1 dropped)!
+        h4_dd.Dropped = false
+        reset_gui_metrics()
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("H4/N2: closing dropdown after Pass 2 queued rebuilds row 3 ONCE (Pass 1 dropped)",
+            cleared_widgets[h4_row3_frame] or 0, 1)
+        check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box count x1 present)",
+            #find_f_tiles("Coilgun Ammunition Box") >= 1
+            and #find_f_widgets("TextBlock", function(w) return w.Text == "x1" end) >= 1)
+        -- Subcase 4b: keep dropdown open across Pass 2 queueing -> row 3 still obeys F2/N3 (0 clears until closed)!
+        local h4_dd2 = find_f_widgets("DropDown")[1]
+        h4_dd2.Dropped = true
+        sub_3k_raw_items[saved_extra_slot] = saved_extra_item
+        sub_3k_raw_items[saved_harpoon_slot] = saved_harpoon_item
+        reset_gui_metrics()
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then
+                break
+            end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("H4/N3: queued pass still obeys F2 on row 3 while dropdown open (0 row-3 clears)",
+            cleared_widgets[h4_row3_frame] or 0, 0)
+        h4_dd2.Dropped = false
+        reset_gui_metrics()
         clock = clock + (1 / 60)
-    end
-    eq("H4 setup: Pass 2 completed and queued while dropdown open", last_step_completed, true)
-    -- Close dropdown RIGHT NOW (before next think): if old pending_apply wasn't dropped, Pass 1 would rebuild first!
-    h4_dd.Dropped = false
-    reset_gui_metrics()
-    clock = clock + (1 / 60)
-    f_think()
-    eq("H4: closing dropdown after Pass 2 queued does ONLY 1 rebuild (Pass 1 dropped)", clear_children_calls, 1)
-    check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box count x1 present)",
-        #find_f_tiles("Coilgun Ammunition Box") >= 1
-        and #find_f_widgets("TextBlock", function(w) return w.Text == "x1" end) >= 1)
-    -- Subcase 4b: keep dropdown open across Pass 2 queueing -> still obeys F2 (0 rebuilds until closed)!
-    local h4_dd2 = find_f_widgets("DropDown")[1]
-    h4_dd2.Dropped = true
-    sub_3k_raw_items[saved_extra_slot] = saved_extra_item
-    sub_3k_raw_items[saved_harpoon_slot] = saved_harpoon_item
-    reset_gui_metrics()
-    clock = clock + 1.5
-    last_step_completed = false
-    for _ = 1, 200 do
         f_think()
-        if last_step_completed then
-            break
+        eq("H4/N3: deferred Pass 2 applies to row 3 once dropdown closes", cleared_widgets[h4_row3_frame] or 0, 1)
+        for _ = 1, 4 do
+            clock = clock + (1 / 60)
+            f_think()
         end
-        clock = clock + (1 / 60)
     end
-    f_think() -- processes queued_data while dropdown is open -> obeys F2!
-    eq("H4: queued pass still obeys F2 while dropdown open (0 rebuilds)", clear_children_calls, 0)
-    h4_dd2.Dropped = false
-    clock = clock + (1 / 60)
-    f_think()
-    eq("H4: deferred Pass 2 applies once dropdown closes", clear_children_calls, 1)
 
     -- H9: turret removed mid-pass (during build_entries) drops pass & rediscovers without error.
     clock = clock + 1.5
@@ -6641,14 +6740,14 @@ end)()
     t1_shared_a.GetTags = orig_t1_get_tags_rem
     eq("H9: turret removed mid-pass triggered during build_entries", mid_rem_triggered, true)
     eq("H9: pass recovered and completed after turret removed mid-pass", last_step_completed, true)
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
     eq("H9: 13 loader-backed turrets rendered after t4_turret removed mid-pass", #find_f_row_names(), 13)
     t4_turret.Removed = false
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: loader removed mid-pass (during build_entries) drops pass & rediscovers without error.
     clock = clock + 1.5
@@ -6672,14 +6771,14 @@ end)()
     t1_shared_a.GetTags = orig_t1_get_tags_ldr
     eq("H9: loader removed mid-pass triggered during build_entries", mid_ldr_triggered, true)
     eq("H9: pass recovered and completed after loader removed mid-pass", last_step_completed, true)
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
     t4_loader.Removed = false
     eq("H9: t4_loader restored after mid-pass removal", t4_loader.Removed, false)
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: snapshot shorter than cached turret count (< 15 items) marks turret cache stale and re-finds turrets.
     local saved_sub3k_raw = sub_3k_raw_items
@@ -6702,7 +6801,7 @@ end)()
     eq("H9: shorter snapshot rendered 1 turret", #find_f_row_names(), 1)
     sub_3k_raw_items = saved_sub3k_raw
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: no main sub -> panel shows error placeholder cleanly without closing.
     Submarine.MainSub = nil
@@ -6720,7 +6819,7 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
@@ -6747,7 +6846,7 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
@@ -7376,15 +7475,538 @@ end)()
         -- In the EXACT SAME FRAME (same clock!), panel thinks -> api_panel_step returns ready with 0 extra scan.step!
         f_think()
         eq("L8c: panel stepping in same frame did NO second scan.step", l8c_steps, 1)
-        -- Draw think renders the 14 loader-backed rows received from the core's same-frame completion!
+        -- Draw thinks spread-build the 14 loader-backed rows received from core's same-frame completion (N1: 2/think)!
         clock = clock + (1 / 60)
         f_think()
+        eq("L8c/N1: first draw think renders first 2 rows from core's completed pass",
+            #find_f_row_names(), 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
         eq("L8c: panel rendered all 14 loader-backed rows from core's completed pass",
             #find_f_row_names(), 14)
         print = function() end
         find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
         print = l_quiet
         scan.step = orig_step_l8c
+    end)()
+
+    -- N1, N2, N3 tests on the 3,000-item / 15-turret (14 shown rows) fixture (Data Precondition).
+    ;(function()
+        local n_quiet = print
+        local function check_all_lgs_top_down(label)
+            local ok_after = true
+            local ok_td = true
+            for _, lg in ipairs(created_layout_groups) do
+                if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
+                    ok_after = false
+                end
+                if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
+                    if lg._recalc_seq <= lg.Parent._recalc_seq then
+                        ok_td = false
+                    end
+                end
+            end
+            eq(label .. ": every LayoutGroup recalculated after last child", ok_after, true)
+            eq(label .. ": LayoutGroups recalculated top-down", ok_td, true)
+        end
+        local function find_row_btn(row_idx, pred)
+            local rf = active_list_box.Content.Children[row_idx]
+            local out = {}
+            find_in_f(rf, function(w) return w._kind == "Button" and pred(w) end, out)
+            return out[1]
+        end
+        local function find_row_dd(row_idx)
+            local rf = active_list_box.Content.Children[row_idx]
+            local out = {}
+            find_in_f(rf, function(w) return w._kind == "DropDown" end, out)
+            return out[1]
+        end
+        local function collect_row_names()
+            local names = {}
+            for _, tb in ipairs(find_f_row_names()) do
+                names[#names + 1] = tb.Text
+            end
+            return names
+        end
+        local function close_panel_quiet()
+            local xs = find_f_widgets("Button", function(w) return w.Text == "X" end)
+            if #xs > 0 then
+                print = function() end
+                xs[1].OnClicked()
+                print = n_quiet
+            end
+        end
+        local function open_with_toggle()
+            setting_hit_f = true
+            f_think()
+            setting_hit_f = false
+        end
+        local function find_turret_by_name(name)
+            for _, it in ipairs(sub_3k_raw_items) do
+                if it.Name == name then
+                    return it
+                end
+            end
+            return nil
+        end
+        local t5_turret = find_turret_by_name("Coilgun 5")
+        local t6_turret = find_turret_by_name("Coilgun 6")
+        local t10_turret = find_turret_by_name("Flak Cannon 10")
+        check("N1-N3 setup: found Coilgun 5, Coilgun 6, Flak Cannon 10",
+            t5_turret ~= nil and t6_turret ~= nil and t10_turret ~= nil)
+
+        -- Reset round cleanly and run initial scan so published snapshot has all 14 rows with clean tags.
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = n_quiet
+        local clean_turrets = {
+            t1_shared_a, t2_shared_b, t3_state.turret, t4_turret, t5_turret, t6_turret, t10_turret,
+        }
+        for _, tur in ipairs(clean_turrets) do
+            tur.RemoveTag("ammowant:physicoriumammobox")
+            tur.RemoveTag("ammowant:coilgunammoboxpiercing")
+            tur.RemoveTag("ammowant:coilgunharpoonbox")
+            tur.RemoveTag("ammowant:flakcannonammoboxexplosive")
+        end
+        TurretAmmoOrders.clock = function() return 0 end
+        clock = 1300.0
+        open_with_toggle()
+        last_step_completed = false
+        for _ = 1, 200 do
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1 setup: initial scan completed", last_step_completed, true)
+
+        -- N1a: first draw builds 2 rows per think in order, each laid out in its build think, built rows work at once.
+        local expected_counts = { 2, 4, 6, 8, 10, 12, 14 }
+        for step_i = 1, 7 do
+            reset_gui_metrics()
+            clock = clock + (1 / 60)
+            f_think()
+            eq("N1a: first-draw think " .. tostring(step_i) .. " row count",
+                #active_list_box.Content.Children, expected_counts[step_i])
+            check_all_lgs_top_down("N1a first-draw think " .. tostring(step_i))
+            if step_i == 1 then
+                -- Row 1 works at once before rows 3..14 exist!
+                local r1_phys = find_row_btn(1, function(w)
+                    return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+                end)
+                check("N1a: row 1 tile exists and works on think 1", r1_phys ~= nil)
+                r1_phys.OnClicked()
+                eq("N1a: clicking row 1 on think 1 sets tag immediately",
+                    t1_shared_a.HasTag("ammowant:physicoriumammobox"), true)
+                -- Clear row 1 back so state stays clean.
+                find_row_btn(1, function(w)
+                    return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+                end).OnClicked()
+                eq("N1a: row 1 cleared cleanly on think 1",
+                    t1_shared_a.HasTag("ammowant:physicoriumammobox"), false)
+                eq("N1a: clicking row 1 on think 1 kept row count at 2 (no duplicates)",
+                    #active_list_box.Content.Children, 2)
+            end
+        end
+        local baseline_names = collect_row_names()
+        eq("N1a: all 14 rows present in order", #baseline_names, 14)
+
+        -- N1a (reopen with data): builds first 2 rows in opening think, then 2 per think until 14, laid out each think.
+        close_panel_quiet()
+        reset_gui_metrics()
+        open_with_toggle()
+        eq("N1a reopen: opening think builds exactly 2 rows", #active_list_box.Content.Children, 2)
+        check_all_lgs_top_down("N1a reopen think 1")
+        for step_i = 2, 7 do
+            reset_gui_metrics()
+            clock = clock + (1 / 60)
+            f_think()
+            eq("N1a reopen: think " .. tostring(step_i) .. " row count",
+                #active_list_box.Content.Children, expected_counts[step_i])
+            check_all_lgs_top_down("N1a reopen think " .. tostring(step_i))
+        end
+        eq("N1a reopen: exact same 14 rows in order",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N1b: click interruption in the middle of spread building (4 of 14 rows built -> click row 3 to show Send).
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1b setup: 4 rows built mid-build", #active_list_box.Content.Children, 4)
+        local r3_frame_mid = active_list_box.Content.Children[3]
+        local r4_child_mid = active_list_box.Content.Children[4].Children[1]
+        reset_gui_metrics()
+        local r3_phys = find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end)
+        r3_phys.OnClicked()
+        eq("N1b: click mid-build did not reset list (still 4 rows, 0 content clears)",
+            #active_list_box.Content.Children, 4)
+        eq("N1b: click mid-build had 0 full-list clears", content_clear_calls, 0)
+        eq("N1b: click mid-build rebuilt row 3 inside existing row_frame",
+            active_list_box.Content.Children[3], r3_frame_mid)
+        eq("N1b: click mid-build showed Send on row 3 immediately", find_row_dd(3) ~= nil, true)
+        eq("N1b: click mid-build left row 4 untouched",
+            active_list_box.Content.Children[4].Children[1], r4_child_mid)
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1b: finished building all 14 rows with no duplicates or missing rows",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N1b: row 3 kept its mid-build click state (Send present)", find_row_dd(3) ~= nil, true)
+        -- Clear row 3 tag.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+
+        -- N1c: newer data interruption in the middle of spread building (unbuilt row 10 updated in published data,
+        -- then delivered mid-build -> remaining rows build from newest data, no stale/duplicate/missing row).
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1c setup: 4 rows built mid-build", #active_list_box.Content.Children, 4)
+        -- Mutate unbuilt row 10 (Flak 10) in published data before it is built, then trigger click refresh on row 1.
+        TurretAmmoOrders.set(10, "flakcannonammoboxexplosive", { turret_id = t10_turret.ID })
+        TurretAmmoOrders.panel_refresh_row(t10_turret.ID)
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1c: exact 14 rows after mid-build newer data",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N1c: unbuilt row 10 was built from newest data (Send dropdown shown)", find_row_dd(10) ~= nil, true)
+        -- Clean up row 1 & row 10 tags.
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        find_row_btn(10, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "Explosive Flak"
+        end).OnClicked()
+
+        -- N1c subcase 2: newer data with a shorter turret list arrives mid-build -> cleanly rebuilds newest 13 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        local real_refresh_n1c = TurretAmmoOrders.panel_refresh_row
+        TurretAmmoOrders.panel_refresh_row = function(tid)
+            local ok_r, data_r = real_refresh_n1c(tid)
+            if ok_r and type(data_r) == "table" and type(data_r.turrets) == "table" then
+                local trimmed = {}
+                for _, entry in ipairs(data_r.turrets) do
+                    if entry.turret_id ~= t10_turret.ID then
+                        trimmed[#trimmed + 1] = entry
+                    end
+                end
+                return true, { turrets = trimmed, bots = data_r.bots, completed_at = data_r.completed_at }
+            end
+            return ok_r, data_r
+        end
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        TurretAmmoOrders.panel_refresh_row = real_refresh_n1c
+        eq("N1c-2: mid-build turret-list change restarted spread build at 2 rows", #active_list_box.Content.Children, 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1c-2: finished exact 13 rows from newest shorter list (no duplicates/stale)",
+            #active_list_box.Content.Children, 13)
+        -- Clean up row 1 tag and restore full 14 rows via reopen with real snapshot.
+        t1_shared_a.RemoveTag("ammowant:physicoriumammobox")
+        TurretAmmoOrders.panel_refresh_row(t1_shared_a.ID)
+
+        -- N1d: close interruption in the middle of spread building -> closes cleanly, reopen builds exact 14 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1d setup: 4 rows built before close", #active_list_box.Content.Children, 4)
+        close_panel_quiet()
+        eq("N1d: panel closed cleanly mid-build", #screen_children_f, 0)
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1d: closed panel stays closed with 0 widgets built", #screen_children_f, 0)
+        open_with_toggle()
+        eq("N1d: reopen after mid-build close starts fresh at 2 rows", #active_list_box.Content.Children, 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1d: reopen finishes exact 14 rows (no duplicates/missing)",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N1e: roundEnd interruption in the middle of spread building -> clears cleanly, next round builds 14 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1e setup: 4 rows built before roundEnd", #active_list_box.Content.Children, 4)
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = n_quiet
+        eq("N1e: roundEnd mid-build closed panel cleanly", #screen_children_f, 0)
+        clock = 1400.0
+        open_with_toggle()
+        eq("N1e: next round open shows Reading turrets...",
+            #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 1)
+        last_step_completed = false
+        for _ = 1, 200 do
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        for _ = 1, 7 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1e: next round builds exact 14 rows with no stale/duplicate rows",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N2a (Data Precondition): click making Send appear on row 3 rebuilds row 3 ONLY, inside its existing
+        -- row_frame, preserving all 13 other rows' widgets and BarScroll.
+        active_list_box.BarScroll = 0.65
+        local saved_frames_n2 = {}
+        local saved_first_child_n2 = {}
+        for i = 1, 14 do
+            saved_frames_n2[i] = active_list_box.Content.Children[i]
+            saved_first_child_n2[i] = saved_frames_n2[i].Children[1]
+        end
+        reset_gui_metrics()
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N2a: click showing Send on row 3 does 0 full-list clears", content_clear_calls, 0)
+        eq("N2a: click showing Send on row 3 clears exactly 1 row frame", clear_children_calls, 1)
+        eq("N2a: cleared widget is row 3's existing row_frame", cleared_widgets[saved_frames_n2[3]] or 0, 1)
+        eq("N2a: row 3 reused its existing row_frame", active_list_box.Content.Children[3], saved_frames_n2[3])
+        check("N2a: row 3 children were rebuilt and Send appeared",
+            saved_frames_n2[3].Children[1] ~= saved_first_child_n2[3] and find_row_dd(3) ~= nil)
+        check_all_lgs_top_down("N2a row 3 rebuild")
+        local others_intact_n2a = true
+        for i = 1, 14 do
+            if i ~= 3 then
+                if active_list_box.Content.Children[i] ~= saved_frames_n2[i]
+                    or saved_frames_n2[i].Children[1] ~= saved_first_child_n2[i] then
+                    others_intact_n2a = false
+                end
+            end
+        end
+        eq("N2a: all 13 other rows kept their exact row_frame and child widgets", others_intact_n2a, true)
+        eq("N2a: BarScroll preserved across one-row rebuild", active_list_box.BarScroll, 0.65)
+        -- Clear row 3 and drain any pending updates.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2b: multi-row structural change rebuilds ONLY the changed rows at most ROWS_PER_BUILD=2 per think,
+        -- keeping unchanged rows and BarScroll intact.
+        t4_turret.AddTag("ammowant:physicoriumammobox")
+        t5_turret.AddTag("ammowant:physicoriumammobox")
+        t6_turret.AddTag("ammowant:physicoriumammobox")
+        active_list_box.BarScroll = 0.37
+        local saved_n2b_frames = {}
+        local saved_n2b_children = {}
+        for i = 1, 14 do
+            saved_n2b_frames[i] = active_list_box.Content.Children[i]
+            saved_n2b_children[i] = saved_n2b_frames[i].Children[1]
+        end
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        -- Draw think 1: models only (0 clears).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 1 builds models only (0 clears)", clear_children_calls, 0)
+        -- Draw think 2: rebuilds rows 4 and 5 (at most ROWS_PER_BUILD = 2).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 2 rebuilds 2 rows (rows 4 & 5)", clear_children_calls, 2)
+        eq("N2b: draw think 2 has 0 full-list clears", content_clear_calls, 0)
+        eq("N2b: draw think 2 rebuilt row 4", cleared_widgets[saved_n2b_frames[4]] or 0, 1)
+        eq("N2b: draw think 2 rebuilt row 5", cleared_widgets[saved_n2b_frames[5]] or 0, 1)
+        check_all_lgs_top_down("N2b draw think 2")
+        -- Draw think 3: rebuilds row 6 (1 row).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 3 rebuilds remaining row 6 (1 clear)", clear_children_calls, 1)
+        eq("N2b: draw think 3 rebuilt row 6", cleared_widgets[saved_n2b_frames[6]] or 0, 1)
+        local unchanged_intact_n2b = true
+        for i = 1, 14 do
+            if i < 4 or i > 6 then
+                if active_list_box.Content.Children[i] ~= saved_n2b_frames[i]
+                    or saved_n2b_frames[i].Children[1] ~= saved_n2b_children[i] then
+                    unchanged_intact_n2b = false
+                end
+            end
+        end
+        eq("N2b: all 11 unchanged rows kept their exact widgets", unchanged_intact_n2b, true)
+        eq("N2b: BarScroll preserved across multi-row partial rebuild", active_list_box.BarScroll, 0.37)
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2c: clicked row rebuilds FIRST and in the click's own think even when earlier rows are also dirty.
+        t4_turret.RemoveTag("ammowant:physicoriumammobox")
+        t5_turret.RemoveTag("ammowant:physicoriumammobox")
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        -- Unpack models (draw think 1 -> dirty_rebuild[4]=true, dirty_rebuild[5]=true; not rebuilt yet!).
+        clock = clock + (1 / 60)
+        f_think()
+        -- Now click row 6 to clear Physicorium BEFORE draw think 2 runs -> row 6 must rebuild FIRST in click's think!
+        local f4_n2c = active_list_box.Content.Children[4]
+        local f5_n2c = active_list_box.Content.Children[5]
+        local f6_n2c = active_list_box.Content.Children[6]
+        reset_gui_metrics()
+        find_row_btn(6, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N2c: clicked row 6 rebuilt FIRST in click's own think", cleared_widgets[f6_n2c] or 0, 1)
+        eq("N2c: earlier dirty row 4 waited for next think", cleared_widgets[f4_n2c] or 0, 0)
+        eq("N2c: earlier dirty row 5 waited for next think", cleared_widgets[f5_n2c] or 0, 0)
+        eq("N2c: row 6 Send disappeared immediately in click's own think", find_row_dd(6), nil)
+        -- Next think rebuilds rows 4 and 5!
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2c: next think rebuilt rows 4 and 5 (2 clears)", clear_children_calls, 2)
+        eq("N2c: row 4 rebuilt on next think", cleared_widgets[f4_n2c] or 0, 1)
+        eq("N2c: row 5 rebuilt on next think", cleared_widgets[f5_n2c] or 0, 1)
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2d: full rebuild happens when turret order changes (same turret IDs, swapped order of rows 3 & 4).
+        local real_step_n2d = TurretAmmoOrders.panel_step
+        local swapped_once = false
+        TurretAmmoOrders.panel_step = function(on_before)
+            local res = real_step_n2d(on_before)
+            if not swapped_once and type(res) == "table" and res.completed == true and type(res.data) == "table" then
+                swapped_once = true
+                local tcopy = {}
+                for idx_t = 1, #res.data.turrets do
+                    tcopy[idx_t] = res.data.turrets[idx_t]
+                end
+                tcopy[3], tcopy[4] = tcopy[4], tcopy[3]
+                res = {
+                    state = res.state, did_work = res.did_work, completed = true,
+                    items_in_pass = res.items_in_pass,
+                    data = { turrets = tcopy, bots = res.data.bots, completed_at = res.data.completed_at },
+                }
+            end
+            return res
+        end
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        TurretAmmoOrders.panel_step = real_step_n2d
+        eq("N2d setup: intercepted completed pass with swapped order", swapped_once, true)
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2d: changed turret order triggers 1 full-list ClearChildren", content_clear_calls, 1)
+        eq("N2d: full rebuild spreads at 2 rows on first think", #active_list_box.Content.Children, 2)
+        for _ = 1, 6 do clock = clock + (1 / 60); f_think() end
+        local swapped_names = collect_row_names()
+        eq("N2d: swapped order has Coilgun 4 at row 3 and Coilgun 3 at row 4",
+            swapped_names[3] .. "|" .. swapped_names[4], "Coilgun 4|Coilgun 3")
+        -- Restore original order via next normal pass.
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+
+        -- N3a: open bot dropdown on row 3 defers ONLY row 3; row 4 rebuilds without waiting for row 3.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        find_row_btn(4, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+        local dd3_n3 = find_row_dd(3)
+        local dd4_n3 = find_row_dd(4)
+        local f3_n3 = active_list_box.Content.Children[3]
+        local f4_n3 = active_list_box.Content.Children[4]
+        check("N3a setup: both row 3 and row 4 have dropdowns with 3 bots",
+            dd3_n3 ~= nil and dd4_n3 ~= nil and #dd3_n3._items == 3 and #dd4_n3._items == 3)
+        dd3_n3.Dropped = true
+        -- Kill bot_carl so BOTH row 3 and row 4 change send_bots structure (3 -> 2 bots).
+        bot_carl.IsDead = true
+        reset_gui_metrics()
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 6 do clock = clock + (1 / 60); f_think() end
+        eq("N3a: row 4 rebuilt WITHOUT waiting for row 3's open dropdown", cleared_widgets[f4_n3] or 0, 1)
+        eq("N3a: row 4 now has 2 bots", #find_row_dd(4)._items, 2)
+        eq("N3a: row 3 stayed deferred while its dropdown was open (0 clears)", cleared_widgets[f3_n3] or 0, 0)
+        eq("N3a: row 3 kept its exact open dropdown widget", find_row_dd(3), dd3_n3)
+        eq("N3a: row 3 dropdown stayed Dropped=true", dd3_n3.Dropped, true)
+        -- Closing row 3's dropdown immediately rebuilds row 3 on the next think!
+        dd3_n3.Dropped = false
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N3a: row 3 rebuilt immediately after its dropdown closed", cleared_widgets[f3_n3] or 0, 1)
+        eq("N3a: row 3 now has 2 bots", #find_row_dd(3)._items, 2)
+        bot_carl.IsDead = false
+
+        -- N3b: dropdown list forgets the widgets of a rebuilt row (even if discarded widget stays Dropped=true).
+        -- Clear row 4 so only row 3 has a dropdown, open row 3's dropdown, then click row 3 to clear & rebuild it!
+        find_row_btn(4, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        local dd3_discarded = find_row_dd(3)
+        check("N3b setup: row 3 has dropdown before click", dd3_discarded ~= nil)
+        dd3_discarded.Dropped = true
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N3b: row 3 Send dropdown removed by rebuild", find_row_dd(3), nil)
+        eq("N3b: discarded dropdown reference still has Dropped=true", dd3_discarded.Dropped, true)
+        -- Escape via think fallback checks `not is_any_dropdown_open()`; if dd3_discarded were still tracked,
+        -- Escape would be blocked and panel would stay open!
+        key_hits_f[Keys.Escape] = true
+        print = function() end
+        f_think()
+        print = n_quiet
+        key_hits_f[Keys.Escape] = false
+        eq("N3b: dropdown list forgot rebuilt row's widget (Escape closes panel)", #screen_children_f, 0)
     end)()
 end)()
 

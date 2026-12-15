@@ -484,6 +484,31 @@ function M.is_same_row_structure(a, b)
     return true
 end
 
+-- N2: two ordered row lists represent the same turret list when count, turret IDs, and order match.
+function M.is_same_turret_list(a_rows, b_rows)
+    if type(a_rows) ~= "table" or type(b_rows) ~= "table" then
+        return false
+    end
+    local n = #a_rows
+    if n ~= #b_rows then
+        return false
+    end
+    for i = 1, n do
+        local a = a_rows[i]
+        local b = b_rows[i]
+        if type(a) ~= "table" or type(b) ~= "table" then
+            return false
+        end
+        if a.turret_id ~= b.turret_id then
+            return false
+        end
+        if a.turret_id == nil and a.index ~= b.index then
+            return false
+        end
+    end
+    return true
+end
+
 -- F1 & M10: two ordered row lists share one widget structure when every row matches in order.
 function M.is_same_list_structure(a_rows, b_rows)
     if type(a_rows) ~= "table" or type(b_rows) ~= "table" then

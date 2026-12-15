@@ -2,7 +2,7 @@
 
 ## 0.3.0 (Barotrauma 1.15.38.1)
 
-Icon-menu picker panel and offline benchmark (rules M1–M12).
+Icon-menu picker panel, draw-cost budgeting, and offline benchmark (rules M1–M12, N1–N4).
 
 - **M1 (loader-filtered rows):** the picker panel now lists only turrets whose loader was found with an `ItemContainer` (`loader_name` and `capacity >= 1`), hiding thrusters and empty hardpoints while keeping multi-slot loaders (`Multi-slot loader: not supported yet`, no icons). Console `turretammo list` and API turret indexes are unchanged and never renumbered. When every turret is filtered out, the panel shows `No turrets with an ammo loader on the main submarine.`.
 - **M2 (duplicate turret numbering & tooltip):** turrets sharing a display name get `" 1"`, `" 2"`, ... counted over the shown rows; each turret name carries a `"console index <n>"` tooltip.
@@ -16,6 +16,10 @@ Icon-menu picker panel and offline benchmark (rules M1–M12).
 - **M10 (in-place updates):** counts, dimming (all 5 `GUIImage` state colours), border, bar width, tooltip, crew, and status update in place without rebuilding; rebuilds occur only when rows, tiles, or bots change.
 - **M11 (offline benchmark):** added `tests/bench.lua` (3,800 items, 15 turrets) and positional/optional `<script path>` support in `tools/run_moonsharp.ps1`.
 - **M12 (docs, tests, version 0.3.0):** bumped version to `0.3.0`, made GUI test stubs strict against `baro-src`, added M1–M10 tests on the DA(V) Knuckle Duster fixture, and updated `README.md`, `TESTING.md`, and `CHANGELOG.md`.
+- **N1 (spread row building):** initial list draw, full rebuilds, and reopening with cached data now build at most `ROWS_PER_BUILD = 2` rows per think (the first 2 in the opening think), laying out each built row top-down in the think that builds it so already-built rows work immediately; mid-build clicks, newer data, close, and round end leave no duplicate, missing, or stale rows.
+- **N2 (one-row rebuilds):** added `panel_model.is_same_turret_list` so when turret IDs and order are unchanged, structural row diffs (tiles, Send shown, bot list, multi-slot) rebuild only the changed rows inside their existing `row_frame` (clearing children, repopulating, recalculating), at most `ROWS_PER_BUILD = 2` per think with a clicked row first and in the click's own think, preserving other rows' widgets and scroll position; full rebuilds occur only when turret IDs or their order change.
+- **N3 (per-row dropdown deferral):** an open bot dropdown defers only its own row's rebuild without blocking other rows, and rebuilding a row removes its discarded dropdown widget from the tracked dropdown table.
+- **N4 (benchmark & tests):** updated `tests/bench.lua` to report scan steps and draw steps apart (worst think of each), opening with data as worst single think plus think count, and a click that shows Send on row 3; added N1–N3 tests (including all mid-build interruptions) in `tests/run_tests.lua` and updated `README.md`, `TESTING.md`, and `CHANGELOG.md` (version stays `0.3.0`).
 
 ## 0.2.3 (Barotrauma 1.15.38.1)
 

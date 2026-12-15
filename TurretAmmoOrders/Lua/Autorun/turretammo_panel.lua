@@ -1,7 +1,8 @@
--- Turret Ammo Orders: in-game icon-menu picker panel (client, singleplayer only, rules M1-M10).
+-- Turret Ammo Orders: in-game icon-menu picker panel (client, singleplayer only, rules M1-M10, N1-N3).
 -- Thin GUI glue over the pure row model (Lua/TurretAmmoOrders/panel_model.lua) and the shared
--- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1/M10), top-down
--- Recalculate on rebuild (F2), budgeted resumable refreshes (F3-F4), instant clicks (F5),
+-- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1/M10), spread
+-- row building (N1), per-row rebuilds inside existing row frames (N2), per-row dropdown deferral (N3),
+-- top-down Recalculate on build/rebuild (F2), budgeted resumable refreshes (F3-F4), instant clicks (F5),
 -- fast reopen (closing stops its own pass; with no gunner waiting on a count there is no work
 -- while closed, F6/H7), and close-time evidence logging (F7).
 -- Re-running on cl_reloadlua cleans up via "stop" and rebuilds cleanly from scratch.
@@ -109,16 +110,19 @@ local shown_footer_text = nil
 local list_mode = "none" -- "none" | "reading" | "error" | "empty" | "rows"
 local placeholder_tb = nil
 local shown_placeholder_text = nil
+local target_rows = {}
+local target_count = 0
 local rendered_rows = {}
 local rendered_models = {}
 local rendered_count = 0
+local dirty_rebuild = {}
+local dirty_update = {}
+local rebuild_prev_scroll = nil
 local active_dropdowns = {}
-local active_dropdown_count = 0
 local pending_apply = nil
--- F3: a finished pass waits here and is drawn in later thinks, a few rows at a time, never in the think that scanned.
+-- F3 & N1-N2: a finished pass waits here and is drawn in later thinks, never in the think that scanned.
 local queued_data = nil
-local queued_rows = nil
-local queued_next = 1
+local ROWS_PER_BUILD = 2
 local ROWS_PER_THINK = 4
 local selected_bots = {}
 local last_result = ""
@@ -520,15 +524,17 @@ local function reset_list_widget_state()
     list_mode = "none"
     placeholder_tb = nil
     shown_placeholder_text = nil
+    target_rows = {}
+    target_count = 0
     rendered_rows = {}
     rendered_models = {}
     rendered_count = 0
+    dirty_rebuild = {}
+    dirty_update = {}
+    rebuild_prev_scroll = nil
     active_dropdowns = {}
-    active_dropdown_count = 0
     pending_apply = nil
     queued_data = nil
-    queued_rows = nil
-    queued_next = 1
 end
 
 local function close_panel()
@@ -581,9 +587,17 @@ local function handle_gui_failure(context, err)
     close_panel()
 end
 
+local function is_row_dropdown_open(row_idx)
+    local dd = active_dropdowns[row_idx]
+    if dd == nil then
+        return false
+    end
+    local ok, dropped = pcall(function() return dd.Dropped == true end)
+    return ok and dropped == true
+end
+
 local function is_any_dropdown_open()
-    for i = 1, active_dropdown_count do
-        local dd = active_dropdowns[i]
+    for _, dd in pairs(active_dropdowns) do
         local ok, dropped = pcall(function() return dd.Dropped == true end)
         if ok and dropped == true then
             return true
@@ -787,14 +801,9 @@ local function build_tile_widget(parent_rt, spec, tile_layout, row_index, row_tu
     return widget
 end
 
-local function build_row_widgets(parent_rt, row)
-    local row_frame = GUI.Frame(
-        GUI.RectTransform(Vector2(1.0, ROW_HEIGHT_REL), parent_rt),
-        nil,
-        COLOR_ROW_BG
-    )
-    row_frame.CanBeFocused = false
-    set_all_state_colors(row_frame, COLOR_ROW_BG)
+-- Populates an already-created (empty) row_frame with borders and its three-column layout.
+-- Shared by initial row builds (N1) and one-row rebuilds inside an existing row_frame (N2).
+local function populate_row_frame(row_frame, row)
     build_border_frames(row_frame.RectTransform, COLOR_ROW_BORDER, 0.002, 0.015)
 
     local row_layout = GUI.LayoutGroup(
@@ -947,8 +956,6 @@ local function build_row_widgets(parent_rt, row)
             end
             return true
         end
-        active_dropdown_count = active_dropdown_count + 1
-        active_dropdowns[active_dropdown_count] = send_dd
 
         send_enabled = row.send_enabled == true
         send_btn = GUI.Button(
@@ -1123,70 +1130,250 @@ local function show_placeholder(mode, message)
     end)
 end
 
--- F2: rebuild the list and lay out every created GUILayoutGroup top-down via Recalculate() in the same tick.
-local function rebuild_list_rows(rows)
-    local prev_scroll = 0
-    local ok_sc, sc = pcall(function() return list_box.BarScroll end)
-    if ok_sc and type(sc) == "number" then
-        prev_scroll = sc
+-- F2: lay out one row's created GUILayoutGroups top-down after all children exist.
+local function recalculate_row_layout(entry)
+    entry.row_layout.Recalculate()
+    entry.left_col.Recalculate()
+    if entry.tile_row ~= nil then
+        entry.tile_row.Recalculate()
+    end
+    entry.right_col.Recalculate()
+    if entry.send_row ~= nil then
+        entry.send_row.Recalculate()
+    end
+end
+
+local function build_new_row(row_idx, row)
+    local row_frame = GUI.Frame(
+        GUI.RectTransform(Vector2(1.0, ROW_HEIGHT_REL), list_box.Content.RectTransform),
+        nil,
+        COLOR_ROW_BG
+    )
+    row_frame.CanBeFocused = false
+    set_all_state_colors(row_frame, COLOR_ROW_BG)
+    local entry = populate_row_frame(row_frame, row)
+    rendered_rows[row_idx] = entry
+    rendered_models[row_idx] = row
+    active_dropdowns[row_idx] = entry.send_dd
+    dirty_rebuild[row_idx] = nil
+    dirty_update[row_idx] = nil
+    return entry
+end
+
+-- N2 & N3: rebuild one row inside its existing row_frame, forgetting its old dropdown widget
+-- and laying out its created layout groups top-down in the same tick.
+local function rebuild_single_row(row_idx, row)
+    local old_entry = rendered_rows[row_idx]
+    local row_frame = old_entry.row_frame
+    active_dropdowns[row_idx] = nil
+    row_frame.ClearChildren()
+    local entry = populate_row_frame(row_frame, row)
+    rendered_rows[row_idx] = entry
+    rendered_models[row_idx] = row
+    active_dropdowns[row_idx] = entry.send_dd
+    dirty_rebuild[row_idx] = nil
+    dirty_update[row_idx] = nil
+    recalculate_row_layout(entry)
+    session_rebuilds = session_rebuilds + 1
+    return entry
+end
+
+local function finish_new_rows(first_idx, last_idx)
+    if last_idx < first_idx then
+        return
+    end
+    pcall(function()
+        list_box.UpdateScrollBarSize()
+        list_box.RecalculateChildren()
+    end)
+    for i = first_idx, last_idx do
+        recalculate_row_layout(rendered_rows[i])
+    end
+    if rendered_count >= target_count and rebuild_prev_scroll ~= nil then
+        local prev_scroll = rebuild_prev_scroll
+        rebuild_prev_scroll = nil
+        pcall(function()
+            list_box.BarScroll = prev_scroll
+        end)
+    end
+end
+
+-- N1 & F2: clear the list and build the first ROWS_PER_BUILD rows immediately, leaving the rest for later thinks.
+local function start_full_rebuild(rows)
+    local prev_scroll = nil
+    if list_mode == "rows" then
+        local ok_sc, sc = pcall(function() return list_box.BarScroll end)
+        if ok_sc and type(sc) == "number" and sc ~= 0 then
+            prev_scroll = sc
+        end
     end
 
     list_box.Content.ClearChildren()
     reset_list_widget_state()
 
     local count = #rows
-    for i = 1, count do
-        rendered_rows[i] = build_row_widgets(list_box.Content.RectTransform, rows[i])
-        rendered_models[i] = rows[i]
-    end
-    rendered_count = count
     list_mode = "rows"
-
-    pcall(function()
-        list_box.UpdateScrollBarSize()
-        list_box.RecalculateChildren()
-    end)
-
-    -- F2: every layout group created is laid out top-down after its children exist and its parent has its size.
-    for i = 1, count do
-        local entry = rendered_rows[i]
-        entry.row_layout.Recalculate()
-        entry.left_col.Recalculate()
-        if entry.tile_row ~= nil then
-            entry.tile_row.Recalculate()
-        end
-        entry.right_col.Recalculate()
-        if entry.send_row ~= nil then
-            entry.send_row.Recalculate()
-        end
-    end
-
-    pcall(function()
-        list_box.BarScroll = prev_scroll
-    end)
+    target_rows = rows
+    target_count = count
+    rebuild_prev_scroll = prev_scroll
     session_rebuilds = session_rebuilds + 1
+
+    local first_batch = math.min(ROWS_PER_BUILD, count)
+    for i = 1, first_batch do
+        build_new_row(i, rows[i])
+    end
+    rendered_count = first_batch
+    finish_new_rows(1, first_batch)
 end
 
-local function apply_list_state(mode, rows, message, force)
+-- N1 & N2: update target_rows for an unchanged turret list (same ids and order).
+-- Built rows (1..rendered_count) are classified as dirty_rebuild or dirty_update;
+-- unbuilt rows (rendered_count+1..target_count) will be built from the newest target_rows.
+local function reconcile_same_turret_list(rows)
+    target_rows = rows
+    target_count = #rows
+    for i = 1, rendered_count do
+        if not panel_model.is_same_row_structure(rendered_models[i], rows[i]) then
+            dirty_rebuild[i] = true
+            dirty_update[i] = nil
+        else
+            dirty_rebuild[i] = nil
+            dirty_update[i] = true
+        end
+    end
+end
+
+local function has_ready_build_work()
+    if list_mode ~= "rows" then
+        return false
+    end
+    if rendered_count < target_count then
+        return true
+    end
+    for i = 1, rendered_count do
+        if dirty_rebuild[i] and not is_row_dropdown_open(i) then
+            return true
+        end
+    end
+    return false
+end
+
+local function has_dirty_update_work()
+    if list_mode ~= "rows" then
+        return false
+    end
+    for i = 1, rendered_count do
+        if dirty_update[i] then
+            return true
+        end
+    end
+    return false
+end
+
+-- N1, N2 & N3: build or rebuild at most ROWS_PER_BUILD rows in one think, laying each out top-down (F2).
+-- Skips any dirty_rebuild row whose own dropdown is open (N3) while still rebuilding other rows.
+local function step_row_builds()
+    local built = 0
+    local rebuilt_any = false
+    for i = 1, rendered_count do
+        if dirty_rebuild[i] and not is_row_dropdown_open(i) then
+            rebuild_single_row(i, target_rows[i])
+            built = built + 1
+            rebuilt_any = true
+            if built >= ROWS_PER_BUILD then
+                break
+            end
+        end
+    end
+
+    local new_first = rendered_count + 1
+    local new_last = rendered_count
+    while built < ROWS_PER_BUILD and rendered_count < target_count do
+        local next_idx = rendered_count + 1
+        build_new_row(next_idx, target_rows[next_idx])
+        rendered_count = next_idx
+        new_last = next_idx
+        built = built + 1
+    end
+
+    if new_last >= new_first then
+        finish_new_rows(new_first, new_last)
+    elseif rebuilt_any then
+        pcall(function()
+            list_box.RecalculateChildren()
+        end)
+    end
+    return built
+end
+
+local function step_row_updates()
+    local updated = 0
+    for i = 1, rendered_count do
+        if dirty_update[i] then
+            dirty_update[i] = nil
+            update_row_in_place(rendered_rows[i], target_rows[i])
+            rendered_models[i] = target_rows[i]
+            updated = updated + 1
+            if updated >= ROWS_PER_THINK then
+                break
+            end
+        end
+    end
+    return updated
+end
+
+local function find_row_index_by_turret_id(rows, turret_id)
+    if turret_id == nil then
+        return nil
+    end
+    for i = 1, #rows do
+        if rows[i].turret_id == turret_id then
+            return i
+        end
+    end
+    return nil
+end
+
+local function apply_list_state(mode, rows, message, force, priority_turret_id)
     if panel_frame == nil or list_box == nil then
         return
     end
     if mode == "rows" then
-        if list_mode == "rows" and panel_model.is_same_list_structure(rendered_models, rows) then
-            -- F1 & M10: same structure -> update existing widgets in place, zero widgets created or cleared.
-            for i = 1, rendered_count do
-                update_row_in_place(rendered_rows[i], rows[i])
-                rendered_models[i] = rows[i]
-            end
+        if list_mode == "rows" and panel_model.is_same_turret_list(target_rows, rows) then
+            reconcile_same_turret_list(rows)
             pending_apply = nil
+            if force then
+                -- N2: on a click, handle the clicked row first and in the click's own think
+                -- (even if its own dropdown is open, F2), without rebuilding unrelated rows.
+                local clicked_idx = find_row_index_by_turret_id(rows, priority_turret_id)
+                if clicked_idx ~= nil and clicked_idx <= rendered_count then
+                    if dirty_rebuild[clicked_idx] then
+                        rebuild_single_row(clicked_idx, target_rows[clicked_idx])
+                        pcall(function()
+                            list_box.RecalculateChildren()
+                        end)
+                    elseif dirty_update[clicked_idx] then
+                        dirty_update[clicked_idx] = nil
+                        update_row_in_place(rendered_rows[clicked_idx], target_rows[clicked_idx])
+                        rendered_models[clicked_idx] = target_rows[clicked_idx]
+                    end
+                elseif clicked_idx == nil then
+                    if has_ready_build_work() then
+                        step_row_builds()
+                    elseif has_dirty_update_work() then
+                        step_row_updates()
+                    end
+                end
+            end
             return
         end
-        -- F2: structure change waits while a dropdown is open, except after the player's own click.
+        -- F2 & N2: full rebuild happens only when turret ids or their order change (or leaving placeholder),
+        -- waiting while any dropdown is open except after the player's own click.
         if not force and is_any_dropdown_open() then
             pending_apply = { mode = "rows", rows = rows }
             return
         end
-        rebuild_list_rows(rows)
+        start_full_rebuild(rows)
         pending_apply = nil
         return
     end
@@ -1211,7 +1398,7 @@ local function empty_message_for(list_res)
     return panel_model.NO_TURRETS_TEXT
 end
 
-local function apply_list_data(ok_list, list_res, force)
+local function apply_list_data(ok_list, list_res, force, priority_turret_id)
     if not ok_list or type(list_res) ~= "table" then
         apply_list_state("error", nil, tostring(list_res or "No submarine loaded."), force)
         return
@@ -1221,7 +1408,7 @@ local function apply_list_data(ok_list, list_res, force)
         apply_list_state("empty", nil, empty_message_for(list_res), force)
         return
     end
-    apply_list_state("rows", rows, nil, force)
+    apply_list_state("rows", rows, nil, force, priority_turret_id)
 end
 
 refresh_after_click = function(turret_id, stamp_result_seq)
@@ -1229,9 +1416,9 @@ refresh_after_click = function(turret_id, stamp_result_seq)
         return
     end
     local start_t = get_real_clock()
-    -- The click draws every row from the published data, which already holds anything still queued.
+    -- The click draws from published data, which already holds anything still queued.
     queued_data = nil
-    queued_rows = nil
+    pending_apply = nil
     read_status()
     if stamp_result_seq then
         last_result_seq = current_event_order()
@@ -1240,39 +1427,25 @@ refresh_after_click = function(turret_id, stamp_result_seq)
     if ok_list and list_res == nil then
         apply_list_state("reading", nil, READING_TEXT, true)
     else
-        apply_list_data(ok_list, list_res, true)
+        apply_list_data(ok_list, list_res, true, turret_id)
     end
     update_title_and_footer()
     record_step_time(start_t)
 end
 
--- F3: draws a finished pass outside the scan's think. The first call builds the row models and handles a structure
--- change (one full rebuild, F2); later calls update up to ROWS_PER_THINK rows in place.
-local function step_queued_rows()
-    if queued_data ~= nil then
-        local data = queued_data
-        queued_data = nil
-        local rows = panel_model.build_rows(data)
-        if list_mode == "rows" and #rows > 0 and panel_model.is_same_list_structure(rendered_models, rows) then
-            queued_rows = rows
-            queued_next = 1
-        elseif #rows == 0 then
-            apply_list_state("empty", nil, empty_message_for(data), false)
-        else
-            apply_list_state("rows", rows, nil, false)
-        end
-        update_title_and_footer()
-        return
+-- F3 & N1-N2: unpacks a finished pass outside the scan's think. For an unchanged turret list, classifies
+-- built rows into dirty_rebuild / dirty_update (later thinks build/rebuild <= ROWS_PER_BUILD or update
+-- <= ROWS_PER_THINK rows each); for a new turret list or initial draw, starts a spread build (first 2 rows).
+local function step_queued_data()
+    local data = queued_data
+    queued_data = nil
+    local rows = panel_model.build_rows(data)
+    if #rows == 0 then
+        apply_list_state("empty", nil, empty_message_for(data), false)
+    else
+        apply_list_state("rows", rows, nil, false)
     end
-    local last = math.min(queued_next + ROWS_PER_THINK - 1, rendered_count)
-    for i = queued_next, last do
-        update_row_in_place(rendered_rows[i], queued_rows[i])
-        rendered_models[i] = queued_rows[i]
-    end
-    queued_next = last + 1
-    if queued_next > rendered_count then
-        queued_rows = nil
-    end
+    update_title_and_footer()
 end
 
 local function step_refresh()
@@ -1282,16 +1455,29 @@ local function step_refresh()
     local start_t = get_real_clock()
     local did_work = false
 
-    -- Apply a deferred structure change as soon as all dropdowns close (F2).
+    -- Apply a deferred full rebuild or placeholder switch as soon as all dropdowns close (F2).
     if pending_apply ~= nil and not is_any_dropdown_open() then
         local deferred = pending_apply
         pending_apply = nil
         apply_list_state(deferred.mode, deferred.rows, deferred.message, false)
-        did_work = true
+        record_step_time(start_t)
+        return
     end
 
-    if queued_data ~= nil or queued_rows ~= nil then
-        step_queued_rows()
+    if queued_data ~= nil then
+        step_queued_data()
+        record_step_time(start_t)
+        return
+    end
+
+    if has_ready_build_work() then
+        step_row_builds()
+        record_step_time(start_t)
+        return
+    end
+
+    if has_dirty_update_work() then
+        step_row_updates()
         record_step_time(start_t)
         return
     end
@@ -1310,7 +1496,7 @@ local function step_refresh()
             update_title_and_footer()
             did_work = true
         elseif res.completed == true and res.data ~= nil then
-            -- H4: the finished pass is newer than any deferred structure change, so that change is dropped.
+            -- H4: the finished pass is newer than any deferred full rebuild, so that change is dropped.
             queued_data = res.data
             pending_apply = nil
             did_work = true
