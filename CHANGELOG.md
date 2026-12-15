@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (Barotrauma 1.15.38.1)
+
+- **Swap survives a new order (N5):** when a gunner gets an order again while swapping (KAIO's auto orders do this), the swap could hang on the old order until its 60 s timeout, with the box in the bot's hands. The swap now starts again as soon as the bot works the gun under the new order, with the box it already carries. If the new order is for another gun, the first gun is free again at once. F3 logs `swap abandoned (new order)`, with no back-off.
+
 ## 0.4.0 (Barotrauma 1.15.38.1)
 
 - **Out-of-ammo callout (O1):** a gunner whose turret goes over to another ammo type because no box of the old type is left aboard now says which type ran out and which one is loaded (three lines, picked at random). Nothing is said while a box of the old type is still aboard, for example after swapping a part-used box out. F3 and the panel footer log `out of <old>: <turret> now uses <new>`.

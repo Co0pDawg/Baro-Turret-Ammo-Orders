@@ -934,7 +934,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.0)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.1)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -1056,6 +1056,8 @@ main_sub_items = {
 }
 
 local gunner = make_bot("Artie Dolittle", true, true)
+-- Another bot that reads like this one, because one bot works one turret at a time.
+gunner.clone = function(id) return setmetatable({ ID = id }, { __index = gunner }) end
 local helper_bot = make_bot("Bob Security", true, true)
 local human_player = make_bot("Captain", false, true)
 local enemy_bot = make_bot("Pirate", true, false)
@@ -1088,9 +1090,10 @@ local run_cmd = function(args)
 end
 
 local function prime_gunner_scan(comp, bot, think_fn)
+    bot = bot or gunner.clone(9000)
     local pt = {
-        character = bot or gunner,
-        objective = make_operate_objective(bot or gunner),
+        character = bot,
+        objective = make_operate_objective(bot),
         PreventExecution = false,
     }
     local before = get_items_calls
@@ -1228,7 +1231,7 @@ check("swap start logged with [TurretAmmoOrders]", has_line(printed, "[TurretAmm
 -- Verify the exact return value is `false` on a second turret (chaingun).
 run_cmd({ "set", "2", "chaingunammoboxshredder" })
 local chain_op2 = make_operate_objective(gunner)
-local ptable2 = { character = gunner, objective = chain_op2, PreventExecution = false }
+local ptable2 = { character = gunner.clone(9002), objective = chain_op2, PreventExecution = false }
 clock = 12.0
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1241,7 +1244,7 @@ eq("chaingun picked shredder box", constructed_moves[2].box, shred_box)
 -- Flak and Pulse Laser (capacity 1) also trigger swaps cleanly.
 run_cmd({ "set", "3", "flakcannonammoboxexplosive" })
 local flak_op = make_operate_objective(gunner)
-local flak_pt = { character = gunner, objective = flak_op, PreventExecution = false }
+local flak_pt = { character = gunner.clone(9003), objective = flak_op, PreventExecution = false }
 clock = 13.0
 prime_gunner_scan(flak_comp)
 printed = {}
@@ -1252,7 +1255,7 @@ eq("flak picked explosive box", constructed_moves[3].box, flak_exp_box)
 
 run_cmd({ "set", "4", "pulselaserammobox_emp" })
 local laser_op = make_operate_objective(gunner)
-local laser_pt = { character = gunner, objective = laser_op, PreventExecution = false }
+local laser_pt = { character = gunner.clone(9004), objective = laser_op, PreventExecution = false }
 clock = 14.0
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1264,7 +1267,7 @@ eq("pulse laser picked EMP box", constructed_moves[4].box, laser_emp_box)
 lines = run_cmd({ "set", "5", "nuclearshell" })
 check("railgun set notes multi-slot", has_line(lines, "multi-slot"), table.concat(lines, "|"))
 local rail_op = make_operate_objective(gunner)
-local rail_pt = { character = gunner, objective = rail_op, PreventExecution = false }
+local rail_pt = { character = gunner.clone(9005), objective = rail_op, PreventExecution = false }
 clock = 15.0
 get_items_calls = 0
 eq("railgun cap 6: returns 0 values", select("#", crew_patch.callback(rail_comp, rail_pt)), 0)
@@ -1275,7 +1278,7 @@ eq("railgun cap 6: no MoveItem built", #constructed_moves, 4)
 -- Self-loading turret (Behaviour 2: turretammosource + ItemContainer on turret itself).
 run_cmd({ "set", "6", "physicoriumammobox" })
 local self_op = make_operate_objective(gunner)
-local self_pt = { character = gunner, objective = self_op, PreventExecution = false }
+local self_pt = { character = gunner.clone(9006), objective = self_op, PreventExecution = false }
 clock = 16.0
 prime_gunner_scan(self_comp)
 printed = {}
@@ -1286,8 +1289,7 @@ eq("self-loading turret targetContainer is self_container", constructed_moves[5]
 eq("self-loading turret skips box #403 reserved by coilgun and picks #402", constructed_moves[5].box, phys_box_far)
 
 -- Behaviour 7: one swap objective per turret at a time.
-local coil_op_second = make_operate_objective(gunner)
-local pt_dup = { character = gunner, objective = coil_op_second, PreventExecution = false }
+local pt_dup = { character = gunner, objective = coil_op, PreventExecution = false }
 clock = 16.5
 eq("pending swap blocks second objective on coilgun",
     select("#", crew_patch.callback(coil_comp, pt_dup)), 0)
@@ -1325,13 +1327,15 @@ check("abandon logged",
 check("back-off logged", has_line(printed, "[TurretAmmoOrders] back-off: Chaingun"), table.concat(printed, "|"))
 -- During 30 s back-off (21..51), chaingun gets no new objective.
 clock = 40.0
-local pt_bo = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+local pt_bo = { character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false }
 eq("during back-off: returns 0 values", select("#", crew_patch.callback(chain_comp, pt_bo)), 0)
 eq("during back-off: still 5 MoveItems", #constructed_moves, 5)
 -- After 30 s back-off expires (at 51.0), chaingun swaps again and skips excluded shred_box (#407) for shred_box_2.
 clock = 51.0
 prime_gunner_scan(chain_comp)
-local pt_after_bo = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+local pt_after_bo = {
+    character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false,
+}
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
 eq("after back-off expires: swaps again", crew_patch.callback(chain_comp, pt_after_bo), false)
@@ -1782,7 +1786,7 @@ do
     mv_pending.IsCompleted = true
     clock = 190.2
     local pt_pending_frame = {
-        character = gunner, objective = make_operate_objective(gunner), PreventExecution = false,
+        character = gunner, objective = pt_pending_start.objective, PreventExecution = false,
     }
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1892,7 +1896,9 @@ do
     crew_patch.callback(coil_comp, { character = gunner, objective = busy_res, PreventExecution = false })
     -- Cache for turret 1 now holds phys_box_near (#403). Turret 6 starts a swap and reserves #403.
     clock = 230.2
-    local pt_res_other = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+    local pt_res_other = {
+        character = gunner.clone(9006), objective = make_operate_objective(gunner), PreventExecution = false,
+    }
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     local res_other_ret = crew_patch.callback(self_comp, pt_res_other)
@@ -2097,6 +2103,101 @@ do
         think_hook()
         print = real_print
         eq("never-live parent stays pending", mv_never.Abandon, false)
+        round_end_hook()
+
+        ;(function()
+        -- N5: the order is given again while the swap runs. Here the swap began on an objective that was already
+        -- replaced, so the bot's manager never knew it as an order (seen in game with KAIO on 2026-12-15).
+        local function gunner_tick(comp, op)
+            local pt = { character = gunner, objective = op, PreventExecution = false }
+            printed = {}
+            print = function(line) printed[#printed + 1] = tostring(line) end
+            local ret = crew_patch.callback(comp, pt)
+            print = real_print
+            return ret
+        end
+        local function start_swap(at)
+            clock = at
+            prime_gunner_scan(coil_comp)
+            local op = make_operate_objective(gunner)
+            eq("N5: swap starts at " .. at, gunner_tick(coil_comp, op), false)
+            return op, constructed_moves[#constructed_moves]
+        end
+        local saved_inventory = gunner.Inventory
+        local op_old, mv_old = start_swap(540.0)
+        eq("N5: the swap goes for the best box", mv_old.box, phys_box_near)
+        clock = 541.0
+        eq("N5: the same order does not start a second swap", select("#", crew_patch.callback(coil_comp,
+            { character = gunner, objective = op_old, PreventExecution = false })), 0)
+        eq("N5: and leaves the first one running", mv_old.Abandon, false)
+        local old_x = phys_box_far.Condition
+        phys_box_far.Condition = 1
+        gunner.Inventory = { AllItems = { phys_box_far } }
+        eq("N5: the swap starts again in the tick the new order is worked",
+            gunner_tick(coil_comp, make_operate_objective(gunner)), false)
+        eq("N5: the dead swap is abandoned", mv_old.Abandon, true)
+        eq("N5: without dropping the box in hand", mv_old.DropIfFails, false)
+        check("N5: logged without a back-off", has_line(printed, "swap abandoned (new order): Coilgun")
+            and not has_line(printed, "back-off:"), table.concat(printed, "|"))
+        eq("N5: the new swap uses the box in hand, not a fuller one", constructed_moves[#constructed_moves].box,
+            phys_box_far)
+        phys_box_far.Condition = 0
+        eq("N5: an empty box in hand is not used", gunner_tick(coil_comp, make_operate_objective(gunner)), false)
+        eq("N5: the best box aboard is fetched instead", constructed_moves[#constructed_moves].box, phys_box_near)
+        phys_box_far.Condition = old_x
+        gunner.Inventory = saved_inventory
+        round_end_hook()
+
+        -- The new order puts the bot on another gun: the first gun is free again at once and the box is dropped.
+        local _, mv_moved = start_swap(560.0)
+        gunner_tick(chain_comp, make_operate_objective(gunner))
+        eq("N5: an order for another gun ends the swap", mv_moved.Abandon, true)
+        check("N5: and the box in hand is let go", mv_moved.DropIfFails ~= false, tostring(mv_moved.DropIfFails))
+        eq("N5: another gunner can swap the first gun right away", crew_patch.callback(coil_comp, {
+            character = gunner.clone(9011), objective = make_operate_objective(gunner), PreventExecution = false,
+        }), false)
+        local mv_other = constructed_moves[#constructed_moves]
+        gunner_tick(coil_comp, make_operate_objective(gunner))
+        eq("N5: another bot at the gun does not end a running swap", mv_other.Abandon, false)
+        round_end_hook()
+
+        -- Send puts its swap beside the gunner's order, so the bot may work the gun once more before it goes.
+        clock = 570.0
+        run_cmd({ "send", "Bob", "Security", "1" })
+        local bob_added = helper_bot.AIController.ObjectiveManager.added
+        local mv_sent = bob_added[#bob_added]
+        crew_patch.callback(coil_comp, {
+            character = helper_bot, objective = make_operate_objective(helper_bot), PreventExecution = false,
+        })
+        eq("N5: a sent bot still at the gun keeps its swap", mv_sent.Abandon, false)
+        round_end_hook()
+
+        -- A box this turret skips after a failed swap is skipped in the bot's hands too.
+        local op_fail, mv_fail = start_swap(572.0)
+        mv_fail.Abandon = true
+        clock = 573.5
+        print = function() end
+        think_hook()
+        clock = 604.0
+        print = real_print
+        prime_gunner_scan(coil_comp)
+        gunner.Inventory = { AllItems = { phys_box_near } }
+        op_fail.SubObjectives = {}
+        eq("N5: the gunner tries again after the back-off", gunner_tick(coil_comp, op_fail), false)
+        eq("N5: with another box than the skipped one", constructed_moves[#constructed_moves].box, phys_box_far)
+        gunner.Inventory = saved_inventory
+        round_end_hook()
+
+        -- A swap that finished just before the new order counts as finished.
+        local _, mv_done = start_swap(620.0)
+        local contained_before = coil_loader.ContainedItems
+        coil_loader.ContainedItems = { phys_box_near }
+        mv_done.IsCompleted = true
+        gunner_tick(coil_comp, make_operate_objective(gunner))
+        check("N5: a finished swap is logged as completed", has_line(printed, "swap completed: Coilgun")
+            and not has_line(printed, "abandoned"), table.concat(printed, "|"))
+        coil_loader.ContainedItems = contained_before
+        end)()
         mgr.IsOrder, mgr.Objectives = saved_is_order, saved_objectives
         round_end_hook()
     end
@@ -2277,7 +2378,7 @@ do
     local mv_shuttle = constructed_moves[#constructed_moves]
     eq("removed-turret candidate starts swap before removal",
         crew_patch.callback(removed_comp, {
-            character = gunner, objective = make_operate_objective(gunner), PreventExecution = false,
+            character = gunner.clone(9021), objective = make_operate_objective(gunner), PreventExecution = false,
         }), false)
     local mv_removed = constructed_moves[#constructed_moves]
     print = real_print
@@ -3535,7 +3636,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.0")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.1")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -5031,7 +5132,7 @@ end
         tostring(find_footer_text()))
     -- Disabled round suffix in footer.
     TurretAmmoOrders.status_data = function()
-        return true, { version = "0.4.0", mode = "disabled", disabled = true,
+        return true, { version = "0.4.1", mode = "disabled", disabled = true,
             patches = {}, pending = {}, backoffs = {}, events = {}, event_seq = 0 }
     end
     clock = 8.0
@@ -9827,11 +9928,12 @@ end)()
         items = { turret, loader, phys, std }
     end
     local function man(seconds, no_bot)
+        local op = make_operate_objective(bot)
         print = function(line) printed[#printed + 1] = tostring(line) end
         for _ = 1, seconds * 10 do
             clock = clock + 0.1
             if not no_bot then
-                patch(comp, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+                patch(comp, { character = bot, objective = op, PreventExecution = false })
             end
             think()
         end
