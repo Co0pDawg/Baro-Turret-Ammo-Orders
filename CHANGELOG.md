@@ -3,7 +3,9 @@
 ## 0.4.0 (Barotrauma 1.15.38.1)
 
 - **Out-of-ammo callout (O1):** a gunner whose turret goes over to another ammo type because no box of the old type is left aboard now says which type ran out and which one is loaded (three lines, picked at random). Nothing is said while a box of the old type is still aboard, for example after swapping a part-used box out. F3 and the panel footer log `out of <old>: <turret> now uses <new>`.
-- **Type mode (O2):** a header button switches what an ammo icon changes: only its own turret, or every turret of the same type. In type mode a click sets the ammo on all of them, and clears it when all already have it.
+- **Type mode (O2):** a header button switches what an ammo icon changes: only its own turret, or every turret of the same type. In type mode a click sets the ammo on all of them, and clears it when all already have it. Turrets that could not change are listed in the footer by console index.
+- **Order shout (O3):** closing the panel after changing any choice makes your own character call it out once (three lines, picked at random).
+- Shorter title notes so they fit beside the new button: `(using F6)`, `(no pause)`, `(pause failed)`.
 
 ## 0.3.0 (Barotrauma 1.15.38.1)
 

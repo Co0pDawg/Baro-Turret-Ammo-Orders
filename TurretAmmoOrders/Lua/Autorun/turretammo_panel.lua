@@ -37,11 +37,12 @@ local SETTING_NAME = "PanelKey"
 -- O2: header button texts: what a click on an ammo icon changes.
 local MODE_ONE_TEXT = "Change: this turret"
 local MODE_TYPE_TEXT = "Change: all of this type"
-local MODE_TOOLTIP = "Choose whether an ammo icon changes only its own turret or every turret of the same type."
+local MODE_TOOLTIP = "Choose whether an ammo icon changes only its own turret or every turret of the same type. "
+    .. "For a whole type, the icon clears only when all of them already have that ammo."
 local PAUSE_SETTING_NAME = "PauseOnOpen"
 local TITLE_DEFAULT = "Turret Ammo Orders"
-local TITLE_KEY_NOTE = "key setting unavailable: using F6"
-local TITLE_PAUSE_UNAVAILABLE_NOTE = "pause unavailable"
+local TITLE_KEY_NOTE = "using F6"
+local TITLE_PAUSE_UNAVAILABLE_NOTE = "no pause"
 local TITLE_PAUSE_FAILED_NOTE = "pause failed"
 local READING_TEXT = "Reading turrets..."
 local THINK_HOOK_ID = "turretammo.panel.think"
@@ -557,6 +558,12 @@ local function close_panel()
             worst_ms, steps, last_items, rebuilds, rebuild_word
         ))
     end
+end
+
+-- O3: a close during play, as opposed to a round end, Lua stop or GUI failure, also calls out the new orders.
+local function close_panel_and_announce()
+    close_panel()
+    api.announce_orders()
 end
 
 -- Q2: keep the first line of the last panel error so it shows in the footer on the next open.
@@ -1565,7 +1572,7 @@ local function open_panel()
 
         local initial_title = panel_title()
         title_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(0.36, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.40, 1.0), header.RectTransform),
             initial_title,
             COLOR_TEXT_MAIN,
             GUI.Style.SubHeadingFont or GUI.Style.Font,
@@ -1608,7 +1615,7 @@ local function open_panel()
 
         -- M7: header legend naming both marks ("Your choice" orange outline, "Loaded now" green bar).
         local legend_group = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(0.33, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.29, 1.0), header.RectTransform),
             true,
             GUI.Anchor.CenterLeft
         )
@@ -1682,7 +1689,7 @@ local function open_panel()
         close_btn.TextBlock.PressedTextColor = COLOR_TEXT_MAIN
         build_border_frames(close_btn.RectTransform, COLOR_PANEL_BORDER, 0.04, 0.04)
         close_btn.OnClicked = function()
-            close_panel()
+            close_panel_and_announce()
             return true
         end
 
@@ -1776,7 +1783,7 @@ local function on_escape(_, ptable)
         if not is_escape_hit() then
             return false
         end
-        close_panel()
+        close_panel_and_announce()
         return true
     end)
     if not ok then
@@ -1813,12 +1820,12 @@ local function on_think()
         -- Escape handling, so `routed` says whether the Before patch already saw this press, and `was_blocked`
         -- (Q10) keeps an Escape that closed chat or a text box from also closing the panel.
         if not routed and not was_blocked and not blocked_now and is_escape_hit() and not is_any_dropdown_open() then
-            close_panel()
+            close_panel_and_announce()
             return
         end
 
         if is_toggle_key_hit() and not blocked_now then
-            close_panel()
+            close_panel_and_announce()
             return
         end
 

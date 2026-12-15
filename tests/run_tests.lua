@@ -890,6 +890,9 @@ local function setup_stubs(opts)
     elseif controlled_char == false then
         controlled_char = nil
     end
+    if type(controlled_char) == "table" and rawget(controlled_char, "Speak") == nil then
+        controlled_char.Speak = function() end
+    end
     Character = { CharacterList = opts.characters or {}, Controlled = controlled_char }
 end
 
@@ -4847,7 +4850,7 @@ end
         press_key()
         eq("K1: a missing setting does not pause", console.Paused, false)
         eq("L5: missing pause setting shows note in title",
-            find_title_text(), "Turret Ammo Orders (pause unavailable)")
+            find_title_text(), "Turret Ammo Orders (no pause)")
         press_key()
 
         -- L4: pause_game does nothing when Character.Controlled is nil (not an error, no log line, no L5 note).
@@ -4914,7 +4917,7 @@ end
     key_hits[Keys.F6] = false
     eq("U1: fallback F6 key opens panel", #screen_frame_children, 1)
     eq("Q4/L5: fallback title shown when ConfigService unavailable",
-        find_title_text(), "Turret Ammo Orders (key setting unavailable: using F6; pause unavailable)")
+        find_title_text(), "Turret Ammo Orders (using F6; no pause)")
 
     -- Q4: Runtime PanelKey.IsHit throw logs once, falls back to F6, and shows fallback title.
     setup_panel_stubs({
@@ -4939,7 +4942,7 @@ end
         table.concat(printed, "|"))
     eq("Q4: throwing IsHit falls back to F6 and opens panel", #screen_frame_children, 1)
     eq("Q4: title shows key fallback after IsHit throws",
-        find_title_text(), "Turret Ammo Orders (key setting unavailable: using F6)")
+        find_title_text(), "Turret Ammo Orders (using F6)")
     eq("Q2/Q4/M9: footer shows PanelKey.IsHit error on open",
         find_footer_text(), "panel error (PanelKey.IsHit): simulated IsHit boom")
 
@@ -9524,12 +9527,109 @@ end)()
     eq("O2: unknown turret refused", toggle(123456, "depthcharge"), false)
 
     -- O2: a turret of another type on the same loader that wants something else still blocks the change.
+    local kd_torp_links = kd_torp.linkedTo
     kd_torp.linkedTo = dc1_links
     kd_wait(40)
     commands["turretammo"].fn({ "clear", "5" })
     local ok_blocked, msg_blocked = toggle(kd_dc1.ID, "depthcharge")
     check("O2: one blocked turret does not stop the others and is reported", ok_blocked == true
-        and string.find(msg_blocked, "1 not changed: loader ", 1, true) ~= nil, tostring(msg_blocked))
+        and string.find(msg_blocked, "; not changed: [4]: loader ", 1, true) ~= nil, tostring(msg_blocked))
+
+    -- O2: a click that cannot give the ammo to the last turret never clears the others instead.
+    kd_torp.linkedTo, kd_dc2.linkedTo = kd_torp_links, kd_torp_links
+    commands["turretammo"].fn({ "clear", "4" })
+    commands["turretammo"].fn({ "clear", "5" })
+    commands["turretammo"].fn({ "set", "4", "torp_exp" })
+    kd_dc2.linkedTo = dc2_links
+    commands["turretammo"].fn({ "set", "4", "nucleardepthcharge" })
+    commands["turretammo"].fn({ "set", "8", "torp_exp" })
+    kd_torp.linkedTo = dc2_links
+    kd_wait(40)
+    local ok_stuck, msg_stuck = toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a blocked set does not turn into a clear", dc_wants("nucleardepthcharge"), "true|false")
+    check("O2: a click that changed nothing fails and names the turret first", ok_stuck == false
+        and string.find(msg_stuck, "not changed: [5]: loader ", 1, true) == 1, tostring(msg_stuck))
+    kd_torp.linkedTo = kd_torp_links
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(40)
+
+    -- O3: the player's character calls out changed orders once, when the panel closes.
+    local shouts = {}
+    local real_controlled, real_text_manager = Character.Controlled, TextManager
+    local captain = { ID = 4242, IsDead = false, IsIncapacitated = false }
+    function captain:Speak(text, message_type, delay, id, min_duration)
+        shouts[#shouts + 1] = { self = self, text = text, type = message_type, delay = delay, id = id, min = min_duration }
+    end
+    Character.Controlled = captain
+    TextManager = { Get = function(key) return { Value = key == "turretammo.ordersupdated" and "New orders!" or "" } end }
+    if #kd_find("ListBox") == 0 then kd_toggle() end
+    if string.find(mode_button().Text, "all of", 1, true) then mode_button().OnClicked() end
+    kd_toggle()
+    shouts = {}
+    kd_toggle()
+    kd_toggle()
+    eq("O3: silent when nothing was clicked", #shouts, 0)
+    kd_toggle()
+    nuke_tiles()[2].OnClicked()
+    eq("O3: silent while the panel is open", #shouts, 0)
+    nuke_tiles()[1].OnClicked()
+    kd_toggle()
+    eq("O3: one shout for several changes", #shouts, 1)
+    eq("O3: the controlled character shouts the line from the text file",
+        shouts[1] and shouts[1].self == captain and shouts[1].text, "New orders!")
+    eq("O3: the shout has no delay and its own speech id",
+        shouts[1] and (tostring(shouts[1].delay) .. " " .. tostring(shouts[1].id)), "0 turretammoordersupdated")
+    kd_toggle()
+    kd_toggle()
+    eq("O3: the shout is not repeated", #shouts, 1)
+    kd_toggle()
+    nuke_tiles()[1].OnClicked()
+    nuke_tiles()[1].OnClicked()
+    kd_toggle()
+    eq("O3: silent when the clicks cancel out", #shouts, 1)
+    local function change_and_close(close)
+        kd_toggle()
+        nuke_tiles()[1].OnClicked()
+        close()
+    end
+    change_and_close(function()
+        kd_find("Button", function(w) return w.Text == "X" end)[1].OnClicked()
+    end)
+    eq("O3: the X button shouts too", #shouts, 2)
+    commands["turretammo"].fn({ "set", "5", "depthcharge" })
+    kd_toggle()
+    kd_toggle()
+    eq("O3: console commands do not shout", #shouts, 2)
+    TextManager = { Get = function() error("text boom") end }
+    change_and_close(kd_toggle)
+    eq("O3: built-in line when the text cannot be read", shouts[3] and shouts[3].text, "Ammo orders updated!")
+    captain.IsIncapacitated = true
+    change_and_close(kd_toggle)
+    captain.IsIncapacitated = false
+    captain.IsDead = true
+    change_and_close(kd_toggle)
+    captain.IsDead = false
+    Character.Controlled = nil
+    change_and_close(kd_toggle)
+    Character.Controlled = captain
+    eq("O3: silent without a character able to speak", #shouts, 3)
+    kd_toggle()
+    kd_toggle()
+    eq("O3: a skipped shout does not come later", #shouts, 3)
+    printed = {}
+    captain.Speak = function() error("speak boom") end
+    change_and_close(kd_toggle)
+    check("O3: a failing shout is logged", has_line(printed, "error in order shout: "), table.concat(printed, "|"))
+    eq("O3: a failing shout still closes the panel", #kd_find("ListBox"), 0)
+    captain.Speak = function() shouts[#shouts + 1] = {} end
+    change_and_close(function()
+        kd_roundend()
+        hook_adds["roundEnd/turretammo.roundend"]()
+    end)
+    eq("O3: a round end does not shout", #shouts, 3)
+    TurretAmmoOrders.announce_orders()
+    eq("O3: a round end forgets the changes", #shouts, 3)
+    Character.Controlled, TextManager = real_controlled, real_text_manager
     kd_roundend()
     print = real_print
 end)()

@@ -27,6 +27,9 @@ local CALLOUT_KEY = "turretammo.outofammo"
 local CALLOUT_FALLBACK = "That was our last [old]. Switching to [new]."
 local CALLOUT_SPEECH_ID = "turretammooutofammo"
 local CALLOUT_MIN_DURATION = 5
+local ORDER_KEY = "turretammo.ordersupdated"
+local ORDER_FALLBACK = "Ammo orders updated!"
+local ORDER_SPEECH_ID = "turretammoordersupdated"
 local CORE_SCAN_FALLBACK_SECONDS = 30.0
 local SLOW_CALL_THRESHOLD = 0.015
 local PREFIX = "[TurretAmmoOrders] "
@@ -60,6 +63,8 @@ local last_poll_time = -1
 local move_item_ctor = nil
 local callout_memory = {}
 local callout_checks = {}
+-- O3: turret id -> { before, after } wanted ammo (false = none) of the panel clicks not announced yet.
+local order_changes = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
 local panel_stepping = false
@@ -1514,6 +1519,7 @@ local function reset_runtime_state()
     state = logic.new_state()
     callout_memory = {}
     callout_checks = {}
+    order_changes = {}
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
@@ -1871,6 +1877,47 @@ local function resolve_cached_turret_for_click(turret_id)
     return rec, cached_index, tc, nil
 end
 
+-- O3: remembers a panel click for the shout; the first click keeps the ammo wanted before.
+local function note_order_change(turret_id, before, after)
+    local change = order_changes[turret_id]
+    if change == nil then
+        order_changes[turret_id] = { before = before or false, after = after or false }
+    else
+        change.after = after or false
+    end
+end
+
+-- O3: the player's own character calls out new ammo orders, once for all clicks since the last call. Silent when the
+-- clicks cancelled each other out, or when no character able to act is controlled.
+local function api_announce_orders()
+    local is_changed = false
+    for _, change in pairs(order_changes) do
+        is_changed = is_changed or change.before ~= change.after
+    end
+    order_changes = {}
+    if not is_changed then
+        return false
+    end
+    local ok, err = pcall(function()
+        local character = Character.Controlled
+        if character == nil or character.IsDead == true or character.IsIncapacitated == true then
+            return
+        end
+        local text = nil
+        if TextManager ~= nil then
+            local ok_text, value = pcall(function() return TextManager.Get(ORDER_KEY).Value end)
+            if ok_text and type(value) == "string" and value ~= "" and string.lower(value) ~= ORDER_KEY then
+                text = value
+            end
+        end
+        character:Speak(text or ORDER_FALLBACK, nil, 0, ORDER_SPEECH_ID, CALLOUT_MIN_DURATION)
+    end)
+    if not ok then
+        report_error("order shout", err, false)
+    end
+    return ok
+end
+
 local function api_set(index, raw_identifier, opts)
     local use_cached = type(opts) == "table" and opts.turret_id ~= nil
     if not use_cached and not is_turret_index(index) then
@@ -1961,6 +2008,9 @@ local function api_set(index, raw_identifier, opts)
     logic.invalidate_cache(state, turret_id)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
+    if use_cached then
+        note_order_change(turret_id, prev, identifier)
+    end
     if state.pending[turret_id] ~= nil and state.pending[turret_id].wanted ~= identifier then
         release_pending_swap(turret_id, now(), "set", false, false)
     end
@@ -2041,6 +2091,9 @@ local function api_clear(index_or_all, opts)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
     release_pending_swap(turret_id, now(), "clear", false, false)
+    if use_cached then
+        note_order_change(turret_id, prev, nil)
+    end
     if prev == nil then
         return true, string.format(
             "turret [%d] %s had no wanted ammo", display_index, item_display_name(turret_item)
@@ -2088,43 +2141,38 @@ local function api_toggle_type(turret_id, raw_identifier)
     end
     local type_name = item_display_name(clicked.item)
     local group, ids = find_type_group(clicked, clicked_index, turret_cache, prefab)
-    local row_ids, changed, first_error, failed = {}, 0, nil, 0
+    local row_ids, is_set_on_all = {}, true
     for i, member in ipairs(group) do
         row_ids[i] = member.id
-        local rec = turret_cache.turrets_by_id[member.id].record
-        if get_wanted_ammo(rec.item) ~= identifier then
-            local ok, message = api_set(member.index, identifier, { turret_id = member.id, group = ids })
-            if ok then
-                changed = changed + 1
-            else
-                failed = failed + 1
-                first_error = first_error or message
-            end
+        if get_wanted_ammo(turret_cache.turrets_by_id[member.id].record.item) ~= identifier then
+            is_set_on_all = false
         end
     end
-    local failed_note = failed > 0 and string.format("; %d not changed: %s", failed, tostring(first_error)) or ""
-    if changed > 0 then
-        return true, string.format("set %d x %s -> %s%s", changed, type_name, identifier, failed_note), row_ids
-    end
-    if get_wanted_ammo(clicked.item) ~= identifier then
-        return false, first_error, row_ids
-    end
-    local cleared = 0
+    local changed, failed_indexes, first_error = 0, {}, nil
     for _, member in ipairs(group) do
-        local rec = turret_cache.turrets_by_id[member.id].record
-        if get_wanted_ammo(rec.item) == identifier then
-            local ok, message = api_clear(member.index, { turret_id = member.id })
-            if ok then
-                cleared = cleared + 1
-            else
-                first_error = first_error or message
-            end
+        local ok, message
+        if is_set_on_all then
+            ok, message = api_clear(member.index, { turret_id = member.id })
+        elseif get_wanted_ammo(turret_cache.turrets_by_id[member.id].record.item) ~= identifier then
+            ok, message = api_set(member.index, identifier, { turret_id = member.id, group = ids })
+        end
+        if ok then
+            changed = changed + 1
+        elseif ok == false then
+            failed_indexes[#failed_indexes + 1] = "[" .. tostring(member.index) .. "]"
+            first_error = first_error or message
         end
     end
-    if cleared == 0 then
-        return false, first_error, row_ids
+    local failed_note = ""
+    if first_error ~= nil then
+        failed_note = string.format("not changed: %s: %s", table.concat(failed_indexes, ", "), first_error)
     end
-    return true, string.format("cleared %d x %s (was %s)", cleared, type_name, identifier), row_ids
+    if changed == 0 then
+        return false, failed_note, row_ids
+    end
+    local done = is_set_on_all and string.format("cleared %d x %s (was %s)", changed, type_name, identifier)
+        or string.format("set %d x %s -> %s", changed, type_name, identifier)
+    return true, done .. (failed_note ~= "" and ("; " .. failed_note) or ""), row_ids
 end
 
 -- Behaviour 6, Q8 & F5: turretammo send <bot name> <turret index> (panel passes exact character id + turret_id).
@@ -2670,6 +2718,7 @@ TurretAmmoOrders = {
     set = api_set,
     clear = api_clear,
     toggle_type = api_toggle_type,
+    announce_orders = api_announce_orders,
     send = api_send,
     list_data = api_list_data,
     status_data = api_status_data,
