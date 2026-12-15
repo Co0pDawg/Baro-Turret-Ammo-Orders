@@ -21,15 +21,18 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.2.1"
+local VERSION = "0.2.2"
+local GUNNER_SCAN_MAX_AGE = 2.0
 local PREFIX = "[TurretAmmoOrders] "
 local TURRET_CLASS = "Barotrauma.Items.Components.Turret"
 local MOVE_ITEM_CLASS = "Barotrauma.AIObjectiveMoveItem"
+local OBJECTIVE_LIST_CLASS = "System.Collections.Generic.List`1[[Barotrauma.AIObjective, "
+    .. (CLIENT and "Barotrauma" or "DedicatedServer") .. "]]"
 local OBJECTIVE_MANAGER_CLASS = "Barotrauma.AIObjectiveManager"
 local CREW_AI_OPERATE_TYPES = { "System.Single", "Barotrauma.Character", "Barotrauma.AIObjectiveOperateItem" }
 local TURRET_AMMO_SOURCE_TAG = "turretammosource"
 local DEPTH_CHARGE_AMMO_SOURCE_TAG = "depthchargeammosource"
--- Standalone AIObjectiveMoveItem added via ObjectiveManager.AddObjective does not override GetPriority
+-- Standalone AIObjectiveMoveItem added to ObjectiveManager.Objectives does not override GetPriority
 -- (AIObjective.cs:405 uses BasePriority + CumulatedDevotion). A fresh order gets ManualPriority =
 -- HighestManualOrderPriority -> priority 69 (AIObjectiveManager.cs:895), and CurrentOrder wins only
 -- when strictly higher than the top objective (AIObjectiveManager.cs:257). 75 sits in 71-89: above
@@ -47,6 +50,11 @@ local mod_clock = 0
 local last_wall_time = nil
 local last_poll_time = -1
 local move_item_ctor = nil
+local gunner_scan_requested = false
+local panel_stepping = false
+local core_stepped_this_frame = false
+local core_step_result = nil
+local step_core_scan
 
 local function log_line(message)
     print(PREFIX .. tostring(message))
@@ -189,29 +197,12 @@ local function to_list_checked(collection)
     if collection == nil then
         return out, true
     end
-    if type(collection) == "table" and collection.Count == nil then
+    if type(collection) == "table" then
         for _, value in ipairs(collection) do
             count = count + 1
             out[count] = value
         end
         return out, true
-    end
-    local ok_cnt, cnt = pcall(function() return collection.Count end)
-    if ok_cnt and type(cnt) == "number" then
-        local ok_idx = pcall(function()
-            for i = 0, cnt - 1 do
-                local value = collection[i]
-                if value ~= nil then
-                    count = count + 1
-                    out[count] = value
-                end
-            end
-        end)
-        if ok_idx then
-            return out, true
-        end
-        out = {}
-        count = 0
     end
     -- Deliberate bare `for ... in` for C# collections (LuaCs: pairs does not iterate them).
     local ok = pcall(function()
@@ -866,6 +857,8 @@ local function find_candidate_box(
             condition = match.condition,
             removed = false,
             same_submarine = is_same_submarine(item.Submarine, sub),
+            -- Send (and gunner search) re-checks CanBeContained on the real item; the panel uses
+            -- the ItemPrefab overload (cached per identifier).
             can_be_contained = can_loader_contain(loader_container, item),
             ignored_by_ai = is_ignored_by_ai(item, character),
             in_turret_loader = is_in_turret_loader(item, ids),
@@ -1003,6 +996,41 @@ local function is_pending_attached(entry)
     return true
 end
 
+-- J1: the manager's live Objectives list, with a callable Add. LuaCs hands the property over as a table copy unless
+-- its list type is registered. The type is registered only while the property is read: leaving it registered would
+-- change how every other mod sees these lists.
+local function read_live_objective_list(obj_mgr)
+    local function read()
+        local list = obj_mgr.Objectives
+        return list ~= nil and list.Add ~= nil and list or nil
+    end
+    local ok, list = pcall(read)
+    if ok and list ~= nil then
+        return list
+    end
+    LuaUserData.RegisterType(OBJECTIVE_LIST_CLASS)
+    ok, list = pcall(read)
+    LuaUserData.UnregisterType(OBJECTIVE_LIST_CLASS)
+    if not ok then
+        error(list, 0)
+    end
+    return list
+end
+
+-- J1: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
+-- MoonSharp calls it with a null objective, which the game ignores without an error. Raises when the bot did not
+-- get the objective.
+local function add_top_level_objective(obj_mgr, objective)
+    local list = read_live_objective_list(obj_mgr)
+    if list == nil then
+        error("the bot's objective list cannot be changed", 0)
+    end
+    list.Add(objective)
+    if not is_objective_in_collection(obj_mgr.Objectives, objective) then
+        error("the bot did not get the objective", 0)
+    end
+end
+
 local function is_move_item_objective(obj)
     if obj == nil then
         return false
@@ -1132,6 +1160,34 @@ local function poll_all_pending(t)
     end
 end
 
+local function get_main_sub()
+    if Submarine == nil then
+        return nil
+    end
+    local ok, sub = pcall(function() return Submarine.MainSub end)
+    if ok then
+        return sub
+    end
+    return nil
+end
+
+local function get_real_clock()
+    if TurretAmmoOrders ~= nil and type(TurretAmmoOrders.clock) == "function" then
+        return TurretAmmoOrders.clock()
+    end
+    return os.clock()
+end
+
+local function get_wall_clock()
+    if Timer ~= nil and Timer.GetTime ~= nil then
+        local ok, t = pcall(Timer.GetTime)
+        if ok and type(t) == "number" then
+            return t
+        end
+    end
+    return get_real_clock()
+end
+
 local function evaluate_turret(turret_item, character, t)
     local turret_id = turret_item.ID
     local bot_id = character.ID
@@ -1173,9 +1229,32 @@ local function evaluate_turret(turret_item, character, t)
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
     end
-    local box, used_loader_ids = find_candidate_box(
-        turret_item, loader_item, loader_container, wanted, character, nil, nil, t
-    )
+    local box, used_loader_ids
+    local main_sub = get_main_sub()
+    local main_sub_id = read_entity_id(main_sub)
+    local turret_sub = turret_item.Submarine
+    if main_sub ~= nil and main_sub_id ~= nil and turret_sub ~= nil and is_same_submarine(turret_sub, main_sub) then
+        -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate.
+        local pub = scan.get_published(panel_scan, main_sub_id)
+        local wall_now = get_wall_clock()
+        if pub == nil or type(pub.completed_at) ~= "number"
+            or wall_now < pub.completed_at
+            or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
+            gunner_scan_requested = true
+            scan.request_pass(panel_scan)
+            return { needs = false, reason = "searching" }
+        end
+        local pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
+        local tc = scan.get_turret_cache(panel_scan, main_sub_id)
+        local loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
+        box, used_loader_ids = find_candidate_box(
+            turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
+        )
+    else
+        box, used_loader_ids = find_candidate_box(
+            turret_item, loader_item, loader_container, wanted, character, nil, nil, t
+        )
+    end
     local needed, swap_reason = logic.is_swap_needed(wanted, loader_container.Capacity, contained, box)
     local decision = {
         needs = needed,
@@ -1264,6 +1343,14 @@ local function on_think()
     if is_paused() then
         return
     end
+    core_stepped_this_frame = false
+    core_step_result = nil
+    if gunner_scan_requested and not panel_stepping then
+        core_step_result = step_core_scan()
+        if core_step_result ~= nil and core_step_result.did_work then
+            core_stepped_this_frame = true
+        end
+    end
     if next(state.pending) == nil then
         return
     end
@@ -1277,6 +1364,10 @@ end
 local function reset_runtime_state()
     state = logic.new_state()
     scan.reset(panel_scan)
+    gunner_scan_requested = false
+    panel_stepping = false
+    core_stepped_this_frame = false
+    core_step_result = nil
     error_times = {}
     last_poll_time = -1
     mod_clock = 0
@@ -1322,17 +1413,6 @@ local function prefab_display_name(identifier)
         return pname
     end
     return identifier
-end
-
-local function get_main_sub()
-    if Submarine == nil then
-        return nil
-    end
-    local ok, sub = pcall(function() return Submarine.MainSub end)
-    if ok then
-        return sub
-    end
-    return nil
 end
 
 local function collect_player_bots()
@@ -1598,7 +1678,7 @@ local function cmd_list()
     end
 end
 
--- F5: resolve a cached turret by entity id (validated: not Removed, same sub) with no full item scan.
+-- F5 & H3: resolve a cached turret by entity id (validated: not Removed, same sub) with no full item scan.
 local function resolve_cached_turret_for_click(turret_id)
     local sub = get_main_sub()
     if sub == nil then
@@ -1606,7 +1686,16 @@ local function resolve_cached_turret_for_click(turret_id)
     end
     local sub_id = read_entity_id(sub)
     local rec, cached_index, tc = scan.get_cached_turret(panel_scan, turret_id, sub_id)
-    if rec == nil or rec.item == nil or is_entity_removed(rec.item)
+    if tc == nil then
+        -- H3: no turret cache for the current sub; leave any running pass alone.
+        return nil, nil, nil, "turret list is refreshing; try again in a moment"
+    end
+    if rec == nil then
+        -- H3: turret id missing from a present cache; request a pass without invalidating.
+        scan.request_pass(panel_scan)
+        return nil, nil, nil, "turret is no longer available"
+    end
+    if rec.item == nil or is_entity_removed(rec.item)
         or not is_same_submarine(rec.item.Submarine, sub) then
         scan.invalidate_turrets(panel_scan)
         return nil, nil, nil, "turret is no longer available"
@@ -1890,16 +1979,23 @@ local function api_send(bot_query, index, opts)
     local candidate_pool
     if use_cached then
         loader_ids = cached_tc.loader_ids
-        local pub = panel_scan.published
+        local pub = scan.get_published(panel_scan, cached_tc.sub_id)
         candidate_pool = (pub ~= nil and pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
     else
         loader_ids = collect_loader_ids(turrets)
         candidate_pool = sub_items
     end
+    -- Send re-checks CanBeContained on the real item inside find_candidate_box, while the panel uses
+    -- the ItemPrefab overload (cached per identifier).
     local box = find_candidate_box(
         turret_item, loader_item, loader_container, wanted, bot, candidate_pool, loader_ids, t
     )
     if box == nil then
+        if use_cached then
+            scan.request_pass(panel_scan)
+            return false, "no usable " .. wanted .. " box found for " .. entry.name
+                .. "; counting again, try again in a few seconds"
+        end
         return false, "no usable " .. wanted .. " box aboard for " .. entry.name
     end
     local ok_mgr, obj_mgr = pcall(function()
@@ -1918,9 +2014,7 @@ local function api_send(bot_query, index, opts)
     if not ok_obj then
         return false, "could not build swap objective: " .. tostring(move_obj)
     end
-    local ok_add, add_err = pcall(function()
-        obj_mgr.AddObjective(move_obj)
-    end)
+    local ok_add, add_err = pcall(add_top_level_objective, obj_mgr, move_obj)
     if not ok_add then
         return false, "could not add objective to " .. entry.name .. ": " .. tostring(add_err)
     end
@@ -2119,94 +2213,132 @@ for _, reg in ipairs(registrations) do
     patch_status[reg.name] = "on"
 end
 
-local function get_real_clock()
-    if TurretAmmoOrders ~= nil and type(TurretAmmoOrders.clock) == "function" then
-        return TurretAmmoOrders.clock()
-    end
-    return os.clock()
+local function is_panel_round_started()
+    local ok, started = pcall(function() return Game ~= nil and Game.RoundStarted == true end)
+    return ok and started == true
 end
 
-local function get_wall_clock()
-    if Timer ~= nil and Timer.GetTime ~= nil then
-        local ok, t = pcall(Timer.GetTime)
-        if ok and type(t) == "number" then
-            return t
+-- H5: built once at load time; on_before_build_entries (and is_round_started) are set per call.
+local scan_ops = {
+    real_clock = get_real_clock,
+    wall_clock = get_wall_clock,
+    is_round_started = nil,
+    get_main_sub = function()
+        local sub = get_main_sub()
+        if sub == nil then
+            return nil, nil
         end
-    end
-    return get_real_clock()
-end
+        return sub, read_entity_id(sub)
+    end,
+    get_sub_items_snapshot = function(sub)
+        local ok, items = pcall(function() return sub.GetItems(false) end)
+        if ok then
+            return items
+        end
+        return nil
+    end,
+    is_removed = is_entity_removed,
+    is_same_sub = function(item, sub)
+        local ok, item_sub = pcall(function() return item.Submarine end)
+        return ok and is_same_submarine(item_sub, sub)
+    end,
+    entity_id = read_entity_id,
+    get_turret_component = function(item)
+        return get_component(item, "Turret")
+    end,
+    find_loader = function(turret_item)
+        local loader_item, loader_container = find_loader(turret_item, nil)
+        if loader_item == nil or loader_container == nil then
+            return nil, nil, nil, nil, nil
+        end
+        return loader_item, loader_container, read_entity_id(loader_item),
+            item_display_name(loader_item), loader_container.Capacity
+    end,
+    collect_turret_loader_ids = collect_turret_loader_ids,
+    item_identifier_and_prefab = read_item_id_and_prefab,
+    -- Panel accept check uses the ItemPrefab overload (cached per identifier); Send re-checks the real item.
+    can_loader_contain_prefab = function(loader_container, prefab, identifier)
+        local target = prefab ~= nil and prefab or find_item_prefab(identifier)
+        return can_loader_contain(loader_container, target)
+    end,
+    item_condition = read_item_condition,
+    is_in_turret_loader = is_in_turret_loader,
+    prefab_display_name = function(item, prefab, identifier)
+        return read_prefab_name(prefab) or item_prefab_display_name(item) or prefab_display_name(identifier)
+    end,
+    on_before_build_entries = nil,
+    collect_player_bots = collect_player_bots,
+    build_turret_entry = function(index, rec, aboard_info, bots_raw)
+        return build_turret_list_entry(
+            index,
+            rec.item,
+            rec.turret_comp,
+            rec.loader_item,
+            rec.loader_container,
+            rec.loader_name,
+            rec.capacity,
+            aboard_info,
+            bots_raw,
+            now()
+        )
+    end,
+}
 
-local function build_scan_ops(on_before_build_entries)
-    return {
-        real_clock = get_real_clock,
-        wall_clock = get_wall_clock,
-        is_round_started = function()
-            local ok, started = pcall(function() return Game ~= nil and Game.RoundStarted == true end)
-            return ok and started == true
-        end,
-        get_main_sub = function()
-            local sub = get_main_sub()
-            if sub == nil then
-                return nil, nil
-            end
-            return sub, read_entity_id(sub)
-        end,
-        get_sub_items_snapshot = function(sub)
-            local ok, items = pcall(function() return sub.GetItems(false) end)
-            if ok then
-                return items
-            end
-            return nil
-        end,
-        is_removed = is_entity_removed,
-        is_same_sub = function(item, sub)
-            local ok, item_sub = pcall(function() return item.Submarine end)
-            return ok and is_same_submarine(item_sub, sub)
-        end,
-        entity_id = read_entity_id,
-        get_turret_component = function(item)
-            return get_component(item, "Turret")
-        end,
-        find_loader = function(turret_item)
-            local loader_item, loader_container = find_loader(turret_item, nil)
-            if loader_item == nil or loader_container == nil then
-                return nil, nil, nil, nil, nil
-            end
-            return loader_item, loader_container, read_entity_id(loader_item),
-                item_display_name(loader_item), loader_container.Capacity
-        end,
-        collect_turret_loader_ids = collect_turret_loader_ids,
-        item_identifier_and_prefab = read_item_id_and_prefab,
-        can_loader_contain_prefab = function(loader_container, prefab, identifier)
-            local target = prefab ~= nil and prefab or find_item_prefab(identifier)
-            return can_loader_contain(loader_container, target)
-        end,
-        item_condition = read_item_condition,
-        is_in_turret_loader = is_in_turret_loader,
-        prefab_display_name = function(item, prefab, identifier)
-            return read_prefab_name(prefab) or item_prefab_display_name(item) or prefab_display_name(identifier)
-        end,
-        on_before_build_entries = on_before_build_entries,
-        collect_player_bots = collect_player_bots,
-        build_turret_entry = function(index, rec, aboard_info, bots_raw)
-            return build_turret_list_entry(
-                index,
-                rec.item,
-                rec.turret_comp,
-                rec.loader_item,
-                rec.loader_container,
-                rec.loader_name,
-                rec.capacity,
-                aboard_info,
-                bots_raw,
-                now()
-            )
-        end,
-    }
+-- H7: core think steps the shared scan for gunner requests with no before-build callback and without
+-- depending on Game.RoundStarted reading true on a server. Errors are caught, rate-limited, and drop the pass.
+step_core_scan = function()
+    scan_ops.is_round_started = nil
+    scan_ops.on_before_build_entries = nil
+    local ok, res = pcall(scan.step, panel_scan, scan_ops)
+    if not ok then
+        scan.pause(panel_scan)
+        gunner_scan_requested = false
+        report_error("core_scan", res, false)
+        return nil
+    end
+    if type(res) == "table" and (res.completed == true or res.state == "error") then
+        gunner_scan_requested = false
+    end
+    return res
 end
 
 local function api_panel_step(on_before_build_entries)
-    return scan.step(panel_scan, build_scan_ops(on_before_build_entries))
+    panel_stepping = true
+    if core_stepped_this_frame then
+        local prev = core_step_result
+        core_stepped_this_frame = false
+        core_step_result = nil
+        if type(prev) == "table" and prev.completed == true and prev.data ~= nil then
+            if type(on_before_build_entries) == "function" then
+                on_before_build_entries()
+            end
+            return {
+                state = "ready",
+                did_work = false,
+                completed = true,
+                data = prev.data,
+                items_in_pass = prev.items_in_pass,
+            }
+        end
+        return {
+            state = type(prev) == "table" and prev.state or "working",
+            did_work = false,
+            completed = false,
+            items_in_pass = type(prev) == "table" and prev.items_in_pass or panel_scan.last_pass_items,
+            error = type(prev) == "table" and prev.error or nil,
+        }
+    end
+    scan_ops.is_round_started = is_panel_round_started
+    scan_ops.on_before_build_entries = on_before_build_entries
+    local ok, res = pcall(scan.step, panel_scan, scan_ops)
+    scan_ops.on_before_build_entries = nil
+    if not ok then
+        error(res, 0)
+    end
+    if type(res) == "table" and (res.completed == true or res.state == "error") then
+        gunner_scan_requested = false
+    end
+    return res
 end
 
 local function api_panel_snapshot()
@@ -2220,10 +2352,15 @@ local function api_panel_snapshot()
 end
 
 local function api_panel_pause()
-    scan.pause(panel_scan)
+    -- The core step's own marks stay: open_panel closes first, then steps, maybe in the think the core already used.
+    panel_stepping = false
+    -- H7: closing the panel during a gunner's request must not lose the request or drop its scan.
+    if not gunner_scan_requested then
+        scan.pause(panel_scan)
+    end
 end
 
--- F5: refresh a single cached turret row (and live bots) after a panel click using the last published counts.
+-- F5 & H1: refresh a single cached turret row (and live bots) after a panel click using the last published counts.
 local function api_panel_refresh_row(turret_id)
     local sub = get_main_sub()
     if sub == nil then
@@ -2241,7 +2378,7 @@ local function api_panel_refresh_row(turret_id)
         b_count = b_count + 1
         bot_list[b_count] = { id = bot_entry.id, name = bot_entry.name }
     end
-    pub.bots = bot_list
+    local entry = nil
     if turret_id ~= nil then
         local rec = scan.get_cached_turret(panel_scan, turret_id, sub_id)
         -- The turret cache can be newer than the published rows: find the row by turret id, not by cached index.
@@ -2255,7 +2392,7 @@ local function api_panel_refresh_row(turret_id)
         if row_idx ~= nil and rec ~= nil and rec.item ~= nil and not is_entity_removed(rec.item)
             and is_same_submarine(rec.item.Submarine, sub) then
             local aboard_info = rec.loader_id ~= nil and pub.aboard_by_loader_id[rec.loader_id] or nil
-            pub.turrets[row_idx] = build_turret_list_entry(
+            entry = build_turret_list_entry(
                 row_idx,
                 rec.item,
                 rec.turret_comp,
@@ -2269,7 +2406,7 @@ local function api_panel_refresh_row(turret_id)
             )
         end
     end
-    return true, pub
+    return true, scan.replace_row(panel_scan, turret_id, entry, bot_list)
 end
 
 TurretAmmoOrders = {

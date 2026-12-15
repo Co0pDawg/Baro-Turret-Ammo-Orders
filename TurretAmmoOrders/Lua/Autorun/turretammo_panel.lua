@@ -32,6 +32,7 @@ local api = TurretAmmoOrders
 local PREFIX = "[TurretAmmoOrders] "
 local PACKAGE_NAME = "Turret Ammo Orders"
 local SETTING_NAME = "PanelKey"
+local PAUSE_SETTING_NAME = "PauseOnOpen"
 local TITLE_DEFAULT = "Turret Ammo Orders"
 local TITLE_KEY_FALLBACK = "Turret Ammo Orders (key setting unavailable: using F6)"
 local READING_TEXT = "Reading turrets..."
@@ -43,6 +44,9 @@ local GAMESCREEN_PATCH_ID = "turretammo.panel.gamescreen"
 local ESCAPE_PATCH_ID = "turretammo.panel.escape"
 
 local key_setting = nil
+local pause_setting = nil
+-- K3: true while the game is paused because this panel paused it.
+local paused_by_panel = false
 local panel_frame = nil
 local panel_open = false
 local title_block = nil
@@ -216,27 +220,79 @@ local function is_toggle_key_hit()
     return ok and hit == true
 end
 
-local function load_key_setting()
-    if ConfigService == nil or SettingControl == nil or ContentPackageManager == nil then
+local function find_package()
+    if ConfigService == nil or ContentPackageManager == nil then
         error("Mod Settings ConfigService unavailable", 0)
     end
-    local package = nil
     for pkg in each(ContentPackageManager.EnabledPackages.All) do
         if pkg ~= nil and pkg.Name == PACKAGE_NAME then
-            package = pkg
-            break
+            return pkg
         end
     end
-    if package == nil then
-        error("package " .. PACKAGE_NAME .. " not found", 0)
+    error("package " .. PACKAGE_NAME .. " not found", 0)
+end
+
+local function get_setting(kind, package, name)
+    if kind == nil then
+        error("Mod Settings type unavailable", 0)
     end
-    local found, setting = ConfigService.TryGetConfig(SettingControl, package, SETTING_NAME)
+    local found, setting = ConfigService.TryGetConfig(kind, package, name)
     if not found or setting == nil then
-        error("setting " .. SETTING_NAME .. " not found", 0)
+        error("setting " .. name .. " not found", 0)
     end
+    return setting
+end
+
+local function load_key_setting(package)
+    local setting = get_setting(SettingControl, package, SETTING_NAME)
     -- Poll once at load time to verify the setting is usable (Hold Fire pattern).
     setting:IsHit()
     return setting
+end
+
+-- K1: read each time the panel opens, so a change on the Mod Settings page counts from the next open.
+local function is_pause_wanted()
+    if pause_setting == nil then
+        return false
+    end
+    local ok, value = pcall(function() return pause_setting.Value end)
+    if not ok then
+        log_panel_error("PauseOnOpen", value)
+        return false
+    end
+    return value == true
+end
+
+-- K2: DebugConsole.Paused is the field behind the game's own offline `pause` command; GameMain.Update turns it into
+-- the real pause every frame. A pause that is already on belongs to someone else and is left alone.
+local function pause_game()
+    if paused_by_panel or (Game ~= nil and Game.IsMultiplayer) or not is_pause_wanted() then
+        return
+    end
+    local ok, err = pcall(function()
+        local debug_console = LuaUserData.CreateStatic("Barotrauma.DebugConsole")
+        if debug_console.Paused ~= true then
+            debug_console.Paused = true
+            paused_by_panel = true
+        end
+    end)
+    if not ok then
+        log_panel_error("pause", err)
+    end
+end
+
+-- K3: lifts only the pause this panel made.
+local function unpause_game()
+    if not paused_by_panel then
+        return
+    end
+    paused_by_panel = false
+    local ok, err = pcall(function()
+        LuaUserData.CreateStatic("Barotrauma.DebugConsole").Paused = false
+    end)
+    if not ok then
+        log_panel_error("unpause", err)
+    end
 end
 
 local function reset_list_widget_state()
@@ -272,6 +328,7 @@ local function close_panel()
     events_block = nil
     shown_events_text = nil
     prev_input_blocked = false
+    unpause_game()
     reset_list_widget_state()
 
     if frame ~= nil then
@@ -791,11 +848,12 @@ local function step_queued_rows()
         queued_data = nil
         local rows = panel_model.build_rows(data)
         if list_mode == "rows" and #rows > 0 and panel_model.is_same_list_structure(rendered_models, rows) then
-            pending_apply = nil
             queued_rows = rows
             queued_next = 1
+        elseif #rows == 0 then
+            apply_list_state("empty", nil, EMPTY_TEXT, false)
         else
-            apply_list_data(true, data, false)
+            apply_list_state("rows", rows, nil, false)
         end
         update_title_and_footer()
         return
@@ -846,7 +904,9 @@ local function step_refresh()
             update_title_and_footer()
             did_work = true
         elseif res.completed == true and res.data ~= nil then
+            -- H4: the finished pass is newer than any deferred structure change, so that change is dropped.
             queued_data = res.data
+            pending_apply = nil
             did_work = true
         end
     end
@@ -983,6 +1043,7 @@ local function open_panel()
         handle_gui_failure("open_panel", err)
         return false
     end
+    pause_game()
     return true
 end
 
@@ -1112,11 +1173,27 @@ if not ok_stop then
     return
 end
 
-local ok_setting, loaded_key = pcall(load_key_setting)
+local ok_package, package_or_err = pcall(find_package)
+local ok_setting, loaded_key = ok_package, package_or_err
+if ok_package then
+    ok_setting, loaded_key = pcall(load_key_setting, package_or_err)
+end
 if ok_setting then
     key_setting = loaded_key
 else
     log_line("panel key setting unavailable (" .. tostring(loaded_key) .. "); falling back to F6")
+end
+
+local ok_pause, loaded_pause = ok_package, package_or_err
+if ok_package then
+    ok_pause, loaded_pause = pcall(function()
+        return get_setting(SettingBase ~= nil and SettingBase.Boolean or nil, package_or_err, PAUSE_SETTING_NAME)
+    end)
+end
+if ok_pause then
+    pause_setting = loaded_pause
+else
+    log_line("pause setting unavailable (" .. tostring(loaded_pause) .. "); the panel will not pause the game")
 end
 
 local ok_gs, gs_err = pcall(function()

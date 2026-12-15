@@ -223,7 +223,7 @@ function M.build_row(entry, sorted_bots)
     }
 end
 
--- U2-U4: builds the ordered row list from TurretAmmoOrders.list_data() payload.
+-- U2-U4: builds the ordered row list from a { turrets, bots } payload (list_data or the scan's published table).
 function M.build_rows(list_data)
     if type(list_data) ~= "table" or type(list_data.turrets) ~= "table" then
         return {}

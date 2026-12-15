@@ -23,6 +23,7 @@ local luacs_globals = {
     "Keys",
     "ConfigService",
     "SettingControl",
+    "SettingBase",
     "ContentPackageManager",
 }
 

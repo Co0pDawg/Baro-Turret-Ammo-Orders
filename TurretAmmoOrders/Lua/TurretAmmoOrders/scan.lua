@@ -71,6 +71,7 @@ function M.new_state(opts)
         accept_cache = {},
         any_loader_accepts = {},
         pass = nil,
+        pass_requested = false,
         published = nil,
         last_pass_end = nil,
         last_pass_items = 0,
@@ -85,12 +86,13 @@ function M.reset(state)
     state.accept_cache = {}
     state.any_loader_accepts = {}
     state.pass = nil
+    state.pass_requested = false
     state.published = nil
     state.last_pass_end = nil
     state.last_pass_items = 0
 end
 
--- F6: stop any unfinished pass when the panel closes; keep caches and last published rows for reopen.
+-- F6: stop any unfinished pass when the panel closes; keep caches, last published rows, and any request.
 function M.pause(state)
     state.pass = nil
 end
@@ -99,6 +101,23 @@ function M.invalidate_turrets(state)
     state.turret_cache = nil
     state.any_loader_accepts = {}
     state.pass = nil
+    state.pass_requested = true
+end
+
+-- H2: start a pass on the next step without waiting for PASS_INTERVAL, or right after a running pass finishes.
+function M.request_pass(state)
+    state.pass_requested = true
+end
+
+function M.get_turret_cache(state, current_sub_id)
+    if current_sub_id == nil then
+        return nil
+    end
+    local tc = state.turret_cache
+    if tc ~= nil and tc.sub_id == current_sub_id then
+        return tc
+    end
+    return nil
 end
 
 function M.get_published(state, current_sub_id)
@@ -112,18 +131,41 @@ function M.get_published(state, current_sub_id)
 end
 
 function M.get_cached_turret(state, turret_id, current_sub_id)
-    if turret_id == nil or current_sub_id == nil then
+    local tc = M.get_turret_cache(state, current_sub_id)
+    if tc == nil then
         return nil, nil, nil
     end
-    local tc = state.turret_cache
-    if tc == nil or tc.sub_id ~= current_sub_id then
-        return nil, nil, nil
+    if turret_id == nil then
+        return nil, nil, tc
     end
     local hit = tc.turrets_by_id[turret_id]
     if hit == nil then
-        return nil, nil, nil
+        return nil, nil, tc
     end
     return hit.record, hit.index, tc
+end
+
+-- H1: patch the published row (by turret id) and bots, and mark turret_id dirty on any running pass
+-- without dropping the pass so fast clicking never undoes a click or stops counts from finishing.
+function M.replace_row(state, turret_id, entry, bots)
+    local pub = state.published
+    if pub ~= nil then
+        if bots ~= nil then
+            pub.bots = bots
+        end
+        if turret_id ~= nil and entry ~= nil and type(pub.turrets) == "table" then
+            for i, row in ipairs(pub.turrets) do
+                if row.turret_id == turret_id then
+                    pub.turrets[i] = entry
+                    break
+                end
+            end
+        end
+    end
+    if state.pass ~= nil and turret_id ~= nil then
+        state.pass.dirty_turrets[turret_id] = true
+    end
+    return pub
 end
 
 local function is_turret_cache_stale(state, ops, sub, sub_id, wall_now)
@@ -254,11 +296,13 @@ local function start_new_pass(state, ops, sub, sub_id, wall_now)
         entry_idx = 1,
         entries = {},
         entry_count = 0,
+        dirty_turrets = {},
         bots_raw = nil,
         status_ok = nil,
         status_data = nil,
     }
     state.pass = pass
+    state.pass_requested = false
     return pass
 end
 
@@ -294,7 +338,8 @@ function M.step(state, ops)
     local wall_now = wall_clock()
     local pass = state.pass
     if pass == nil then
-        if state.published ~= nil and state.last_pass_end ~= nil
+        if not state.pass_requested
+            and state.published ~= nil and state.last_pass_end ~= nil
             and (wall_now - state.last_pass_end) < state.config.pass_interval then
             return {
                 state = "idle",
@@ -348,7 +393,7 @@ function M.step(state, ops)
         end)
         pass.stage = "resolve_loaders"
         pass.resolve_idx = 1
-        if did_any and real_clock() >= deadline then
+        if did_any and (real_clock() - start_real) >= (pass.budget * 0.5) then
             return { state = "working", did_work = true, completed = false, items_in_pass = pass.items_total }
         end
     end
@@ -417,7 +462,7 @@ function M.step(state, ops)
         state.any_loader_accepts = {}
         pass.stage = "count_boxes"
         pass.idx = 1
-        if did_any and real_clock() >= deadline then
+        if did_any and (real_clock() - start_real) >= (pass.budget * 0.5) then
             return { state = "working", did_work = true, completed = false, items_in_pass = pass.items_total }
         end
     end
@@ -481,7 +526,7 @@ function M.step(state, ops)
         end
         pass.stage = "build_entries"
         pass.entry_idx = 1
-        if did_any and real_clock() >= deadline then
+        if did_any and (real_clock() - start_real) >= (pass.budget * 0.5) then
             return { state = "working", did_work = true, completed = false, items_in_pass = pass.items_total }
         end
     end
@@ -524,6 +569,39 @@ function M.step(state, ops)
             did_any = true
         end
 
+        -- H1: rebuild each turret clicked during this pass from live state before publishing.
+        if next(pass.dirty_turrets) ~= nil then
+            for i = 1, pass.entry_count do
+                local rec = tc.turrets[i]
+                if rec ~= nil and rec.id ~= nil and pass.dirty_turrets[rec.id] then
+                    if (built_this_step > 0 or (did_any and items_done > 0))
+                        and (built_this_step >= pass.turret_cap or budget_exceeded()) then
+                        return {
+                            state = "working",
+                            did_work = true,
+                            completed = false,
+                            items_in_pass = pass.items_total,
+                        }
+                    end
+                    if ops.is_removed(rec.item) or not ops.is_same_sub(rec.item, sub)
+                        or (rec.loader_item ~= nil and ops.is_removed(rec.loader_item)) then
+                        M.invalidate_turrets(state)
+                        return {
+                            state = "working",
+                            did_work = true,
+                            completed = false,
+                            items_in_pass = pass.items_total,
+                        }
+                    end
+                    local aboard_info = rec.loader_id ~= nil and pass.aboard_by_loader_id[rec.loader_id] or nil
+                    pass.entries[i] = ops.build_turret_entry(i, rec, aboard_info, pass.bots_raw)
+                    pass.dirty_turrets[rec.id] = nil
+                    built_this_step = built_this_step + 1
+                    did_any = true
+                end
+            end
+        end
+
         local bot_list = {}
         local b_count = 0
         for _, bot_entry in ipairs(pass.bots_raw) do
@@ -536,18 +614,21 @@ function M.step(state, ops)
             boxes_by_id[bid] = pass.buckets[bid].boxes
         end
 
+        local completed_at = wall_clock()
         local published = {
             sub_id = sub_id,
+            completed_at = completed_at,
             turrets = pass.entries,
             bots = bot_list,
             aboard_by_loader_id = pass.aboard_by_loader_id,
             boxes_by_id = boxes_by_id,
+            loader_ids = tc.loader_ids,
             status_ok = pass.status_ok,
             status_data = pass.status_data,
             items_in_pass = pass.items_total,
         }
         state.published = published
-        state.last_pass_end = wall_clock()
+        state.last_pass_end = completed_at
         state.last_pass_items = pass.items_total
         state.pass = nil
 

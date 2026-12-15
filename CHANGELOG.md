@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 (Barotrauma 1.15.38.1)
+
+Slice 3a review fixes and gunner scan budgeting (rules H1–H9).
+
+- **Pause while the panel is open (new setting, off by default):** Settings -> Mod Settings -> Turret Ammo Orders. Opening the panel pauses the game, closing it by any route unpauses. A pause that was already on is left alone. The game's free camera is active meanwhile, as with the console's `pause` command.
+- **J1 (Send works):** Send told a bot to swap the box, but the bot never got the job. `AIObjectiveManager.AddObjective<T>` is generic, and MoonSharp calls it with a null objective, which the game ignores without an error. The objective now goes into `ObjectiveManager.Objectives` directly, and Send reports an error when the bot did not get it.
+- **H1 (`scan.replace_row`):** added `scan.replace_row(state, turret_id, entry, bots)` in `TurretAmmoOrders/Lua/TurretAmmoOrders/scan.lua` so panel clicks patch `published` through `scan.lua` only and mark the clicked turret dirty on any running pass without dropping it; dirty turrets are rebuilt from live state before publishing so an older in-flight pass never undoes a click.
+- **H2 (`scan.request_pass` & honest Send refusal):** added `scan.request_pass(state)` to start a pass without waiting for `PASS_INTERVAL` (or right after a running pass finishes); panel `Send` now reads published data via `scan.get_published`, requests a recount when no box is in its cached pool, and returns `no usable <id> box found for <bot>; counting again, try again in a few seconds` (console message unchanged).
+- **H3 (empty/missing turret cache clicks):** clicks while no turret cache exists for the current sub return `turret list is refreshing; try again in a moment` without disturbing the running pass; missing turret IDs in a present cache return `turret is no longer available` and only request a pass; removed/moved cached turrets still invalidate.
+- **H4 (newest data wins):** queuing a finished pass in `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` drops any older deferred `pending_apply` while still obeying F2 when a dropdown is open.
+- **H5 & H6:** built the scan ops table once at load time in `TurretAmmoOrders/Lua/Autorun/turretammo.lua` (setting `on_before_build_entries` per call) and restored `to_list_checked` to its `82dcf73` body without `.Count` indexing.
+- **H7 (no whole-sub scan on a gunner's decision):** `evaluate_turret` on the main sub reads candidate boxes from the shared `panel_scan` when completed within 2 s, otherwise calls `scan.request_pass` and returns uncached `{ needs = false, reason = "searching" }`; the core `think` hook steps `panel_scan` while a gunner's request is outstanding and the panel is closed (never double-stepping with the panel, keeping gunner requests across panel close, passing no before-build callback, working on servers regardless of `Game.RoundStarted`, and catching/rate-limiting core step errors without disabling the mod). Turrets off the main sub keep direct search.
+- **H8 & H9:** bumped version strings (`turretammo.lua`, `filelist.xml`, `README.md`, `TESTING.md`) to `0.2.2`, updated docs and comments, and added H1–H9 and panel/scan gap tests (including 3,000-item / 15-turret gunner tests with the panel closed) in `tests/run_tests.lua`.
+
 ## 0.2.1 (Barotrauma 1.15.38.1)
 
 Slice 3a flicker & freeze fix (rules F1–F7).
