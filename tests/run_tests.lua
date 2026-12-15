@@ -4427,6 +4427,36 @@ end)()
         check("K5: a failed pause is logged", has_line(printed, "panel error (pause)"), table.concat(printed, "|"))
         press_key()
 
+        local throwing = setmetatable({}, { __index = function() error("value boom") end })
+        start_pause_panel({ pause_setting = throwing })
+        press_key()
+        eq("K1: an unreadable setting leaves the panel open", #screen_frame_children, 1)
+        eq("K1: an unreadable setting does not pause", console.Paused, false)
+        check("K1: an unreadable setting is logged", has_line(printed, "panel error (PauseOnOpen)"),
+            table.concat(printed, "|"))
+        press_key()
+
+        local stuck = setmetatable({}, {
+            __index = function() return false end,
+            __newindex = function(_, _, value)
+                if value == false then
+                    error("unpause boom")
+                end
+            end,
+        })
+        start_pause_panel({ debug_console = stuck })
+        press_key()
+        press_key()
+        eq("K5: a failed unpause still closes the panel", #screen_frame_children, 0)
+        check("K5: a failed unpause is logged", has_line(printed, "panel error (unpause)"), table.concat(printed, "|"))
+
+        start_pause_panel()
+        local saved_screen = GUI.Screen
+        GUI.Screen = nil
+        press_key()
+        GUI.Screen = saved_screen
+        eq("K2: no screen to open on, no pause", console.Paused, false)
+
         start_pause_panel({ pause_setting = false })
         print = function(line) printed[#printed + 1] = tostring(line) end
         check("K1: a missing setting is logged", has_line(printed, "the panel will not pause the game"),
@@ -6563,6 +6593,33 @@ end)()
         f_core_think()
         f_think()
         eq("H7: the next think steps once too", steps, 1)
+        -- The panel's think runs first (LuaCs fixes no order) and fails after its step: the core must not step again.
+        clock = clock + (1 / 60)
+        f_crew_patch.callback(t1_comp, h7_no_pt)
+        steps = 0
+        local counting_step = scan.step
+        scan.step = function(scan_st, ops)
+            counting_step(scan_st, ops)
+            error("step boom")
+        end
+        local frames_print = print
+        print = function() end
+        f_think()
+        scan.step = counting_step
+        f_core_think()
+        print = frames_print
+        eq("H7: a panel error in its own step leaves the core no second step", steps, 1)
+        clock = clock + (1 / 60)
+        f_core_think()
+        eq("H7: the core takes over in the next frame", steps, 2)
+        -- The panel opens first in a frame after a core step: last frame's mark must not cost it its step.
+        clock = clock + (1 / 60)
+        steps = 0
+        setting_hit_f = true
+        f_think()
+        setting_hit_f = false
+        f_core_think()
+        eq("H7: panel first after a core frame still steps once", steps, 1)
         scan.step = orig_step
         setting_hit_f = true
         f_think()

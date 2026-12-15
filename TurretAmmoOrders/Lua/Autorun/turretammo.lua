@@ -52,8 +52,11 @@ local last_poll_time = -1
 local move_item_ctor = nil
 local gunner_scan_requested = false
 local panel_stepping = false
-local core_stepped_this_frame = false
+-- H7: the frame (game clock, which stands still within one) of the last scan step by the core and by the panel, so
+-- the two never both step in one frame. LuaCs runs think hooks in no fixed order, so each side checks the other.
+local core_step_frame = nil
 local core_step_result = nil
+local panel_step_frame = nil
 local step_core_scan
 
 local function log_line(message)
@@ -1343,12 +1346,13 @@ local function on_think()
     if is_paused() then
         return
     end
-    core_stepped_this_frame = false
-    core_step_result = nil
     if gunner_scan_requested and not panel_stepping then
-        core_step_result = step_core_scan()
-        if core_step_result ~= nil and core_step_result.did_work then
-            core_stepped_this_frame = true
+        local frame = get_wall_clock()
+        if panel_step_frame == frame then
+            panel_step_frame = nil
+        else
+            core_step_frame = frame
+            core_step_result = step_core_scan()
         end
     end
     if next(state.pending) == nil then
@@ -1366,8 +1370,9 @@ local function reset_runtime_state()
     scan.reset(panel_scan)
     gunner_scan_requested = false
     panel_stepping = false
-    core_stepped_this_frame = false
+    core_step_frame = nil
     core_step_result = nil
+    panel_step_frame = nil
     error_times = {}
     last_poll_time = -1
     mod_clock = 0
@@ -2304,10 +2309,11 @@ end
 
 local function api_panel_step(on_before_build_entries)
     panel_stepping = true
-    if core_stepped_this_frame then
-        local prev = core_step_result
-        core_stepped_this_frame = false
-        core_step_result = nil
+    local frame = get_wall_clock()
+    local prev, has_core_stepped = core_step_result, core_step_frame == frame
+    core_step_frame = nil
+    core_step_result = nil
+    if has_core_stepped then
         if type(prev) == "table" and prev.completed == true and prev.data ~= nil then
             if type(on_before_build_entries) == "function" then
                 on_before_build_entries()
@@ -2328,6 +2334,7 @@ local function api_panel_step(on_before_build_entries)
             error = type(prev) == "table" and prev.error or nil,
         }
     end
+    panel_step_frame = frame
     scan_ops.is_round_started = is_panel_round_started
     scan_ops.on_before_build_entries = on_before_build_entries
     local ok, res = pcall(scan.step, panel_scan, scan_ops)
@@ -2352,7 +2359,7 @@ local function api_panel_snapshot()
 end
 
 local function api_panel_pause()
-    -- The core step's own marks stay: open_panel closes first, then steps, maybe in the think the core already used.
+    -- The frame marks stay: the panel may open or close in a frame whose one scan step is already used.
     panel_stepping = false
     -- H7: closing the panel during a gunner's request must not lose the request or drop its scan.
     if not gunner_scan_requested then
