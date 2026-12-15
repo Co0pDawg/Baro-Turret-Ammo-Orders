@@ -765,9 +765,9 @@ local function make_operate_objective(bot)
         SubObjectives = {},
         added_subs = {},
     }
-    function obj.AddSubObjective(sub_obj)
+    function obj.AddSubObjective(sub_obj, add_first)
         obj.added_subs[#obj.added_subs + 1] = sub_obj
-        obj.SubObjectives[#obj.SubObjectives + 1] = sub_obj
+        table.insert(obj.SubObjectives, add_first and 1 or #obj.SubObjectives + 1, sub_obj)
     end
     return obj
 end
@@ -775,7 +775,7 @@ end
 local function make_move_ctor(direct_call_only, fail_fn)
     local function create(via)
         return function(character, box, objective_manager, source_container, target_container)
-            if fail_fn ~= nil and fail_fn(character, box, target_container) then
+            if constructed_moves.fail or fail_fn ~= nil and fail_fn(character, box, target_container) then
                 error("move_item ctor boom")
             end
             local m = {
@@ -938,6 +938,7 @@ eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
+eq("AIObjectiveOperateItem registered", registered_types["Barotrauma.AIObjectiveOperateItem"], true)
 local crew_patch = patches["turretammo.crewaioperate.before"]
 check("CrewAIOperate patch registered", crew_patch ~= nil)
 eq("CrewAIOperate class", crew_patch.class_name, "Barotrauma.Items.Components.Turret")
@@ -2106,63 +2107,182 @@ do
         round_end_hook()
 
         ;(function()
-        -- N5: the order is given again while the swap runs. Here the swap began on an objective that was already
-        -- replaced, so the bot's manager never knew it as an order (seen in game with KAIO on 2026-12-15).
-        local function gunner_tick(comp, op)
-            local pt = { character = gunner, objective = op, PreventExecution = false }
+        -- N5: the order is given again while the swap runs (seen in game with KAIO on 2026-12-15). As in the game, a
+        -- new order replaces the old one at once, but the bot runs the old objective until its next sort.
+        local order = nil
+        mgr.IsOrder = function(o) return o == order end
+        local function operate(comp)
+            local op = make_operate_objective(gunner)
+            op.Component = comp
+            return op
+        end
+        local function sort() rawset(mgr, "CurrentObjective", order) end
+        local function quietly(fn, ...)
             printed = {}
             print = function(line) printed[#printed + 1] = tostring(line) end
-            local ret = crew_patch.callback(comp, pt)
+            local ret = fn(...)
             print = real_print
+            -- MoonSharp keeps "no value" apart from nil.
+            if ret == nil then return nil end
             return ret
         end
-        local function start_swap(at)
+        local function gunner_tick(comp, op)
+            return quietly(crew_patch.callback, comp, { character = gunner, objective = op, PreventExecution = false })
+        end
+        local function poll(at)
+            clock = at
+            quietly(think_hook)
+        end
+        -- early: the order is already given again when the swap begins on the old objective.
+        local function start_swap(at, early)
             clock = at
             prime_gunner_scan(coil_comp)
-            local op = make_operate_objective(gunner)
+            local op = operate(coil_comp)
+            order = op
+            sort()
+            if early then
+                order = operate(coil_comp)
+            end
             eq("N5: swap starts at " .. at, gunner_tick(coil_comp, op), false)
             return op, constructed_moves[#constructed_moves]
         end
-        local saved_inventory = gunner.Inventory
-        local op_old, mv_old = start_swap(540.0)
-        eq("N5: the swap goes for the best box", mv_old.box, phys_box_near)
-        clock = 541.0
-        eq("N5: the same order does not start a second swap", select("#", crew_patch.callback(coil_comp,
-            { character = gunner, objective = op_old, PreventExecution = false })), 0)
-        eq("N5: and leaves the first one running", mv_old.Abandon, false)
-        local old_x = phys_box_far.Condition
-        phys_box_far.Condition = 1
-        gunner.Inventory = { AllItems = { phys_box_far } }
-        eq("N5: the swap starts again in the tick the new order is worked",
-            gunner_tick(coil_comp, make_operate_objective(gunner)), false)
-        eq("N5: the dead swap is abandoned", mv_old.Abandon, true)
-        eq("N5: without dropping the box in hand", mv_old.DropIfFails, false)
-        check("N5: logged without a back-off", has_line(printed, "swap abandoned (new order): Coilgun")
-            and not has_line(printed, "back-off:"), table.concat(printed, "|"))
-        eq("N5: the new swap uses the box in hand, not a fuller one", constructed_moves[#constructed_moves].box,
-            phys_box_far)
-        phys_box_far.Condition = 0
-        eq("N5: an empty box in hand is not used", gunner_tick(coil_comp, make_operate_objective(gunner)), false)
-        eq("N5: the best box aboard is fetched instead", constructed_moves[#constructed_moves].box, phys_box_near)
-        phys_box_far.Condition = old_x
-        gunner.Inventory = saved_inventory
+        local function carried_over(label, mv_old, op_new)
+            local mv_new = constructed_moves[#constructed_moves]
+            check(label .. ": a new move is made", mv_new ~= mv_old)
+            eq(label .. ": the old move is dead", mv_old.Abandon, true)
+            eq(label .. ": the box in hand is not dropped", mv_old.DropIfFails, false)
+            eq(label .. ": the same box goes on", mv_new.box, mv_old.box)
+            eq(label .. ": it runs before the walk to the gun", op_new.SubObjectives[1], mv_new)
+            check(label .. ": logged, and not as abandoned",
+                has_line(printed, "swap goes on under a new order: Coilgun")
+                and not has_line(printed, "abandoned") and not has_line(printed, "back-off:"),
+                table.concat(printed, "|"))
+            return mv_new
+        end
+
+        for _, early in ipairs({ true, false }) do
+            local label = early and "N5 order replaced before the swap" or "N5 order replaced during the swap"
+            local base = early and 540.0 or 570.0
+            local op_old, mv_1 = start_swap(base, early)
+            poll(base + 1.5)
+            eq(label .. ": the swap runs", mv_1.Abandon, false)
+            if not early then
+                order = operate(coil_comp)
+            end
+            poll(base + 3.0)
+            eq(label .. ": left alone until the bot has changed over", mv_1.Abandon, false)
+            eq(label .. ": the old objective starts no second swap", gunner_tick(coil_comp, op_old), nil)
+            sort()
+            order.SubObjectives = { { Identifier = { Value = "go to" } } }
+            poll(base + 4.5)
+            local mv_2 = carried_over(label, mv_1, order)
+            -- KAIO gives the order again and again: the swap goes on each time.
+            order = operate(coil_comp)
+            poll(base + 6.0)
+            eq(label .. ": second new order, left alone at first", mv_2.Abandon, false)
+            sort()
+            poll(base + 7.5)
+            local mv_3 = carried_over(label .. ", again", mv_2, order)
+            poll(base + 9.0)
+            eq(label .. ": then it stays with that order", constructed_moves[#constructed_moves], mv_3)
+            eq(label .. ": one swap only", gunner_tick(coil_comp, order), nil)
+            poll(base + 61.0)
+            check(label .. ": the 60 s limit counts from the first start", has_line(printed, "timeout 60 s"),
+                table.concat(printed, "|"))
+            round_end_hook()
+        end
+
+        -- The bot is at the gun before the poll sees the new order.
+        local _, mv_hook = start_swap(640.0)
+        order = operate(coil_comp)
+        sort()
+        clock = 640.2
+        eq("N5: the gun is not worked in the tick the swap moves over", gunner_tick(coil_comp, order), false)
+        carried_over("N5 at the gun", mv_hook, order)
         round_end_hook()
 
-        -- The new order puts the bot on another gun: the first gun is free again at once and the box is dropped.
-        local _, mv_moved = start_swap(560.0)
-        gunner_tick(chain_comp, make_operate_objective(gunner))
-        eq("N5: an order for another gun ends the swap", mv_moved.Abandon, true)
-        check("N5: and the box in hand is let go", mv_moved.DropIfFails ~= false, tostring(mv_moved.DropIfFails))
+        -- The same when the bot's current objective cannot be read.
+        local _, mv_blind = start_swap(650.0)
+        rawset(mgr, "IsOrder", function() return true end)
+        rawset(mgr, "CurrentObjective", nil)
+        local op_blind = operate(coil_comp)
+        eq("N5: current objective unreadable, at the gun", gunner_tick(coil_comp, op_blind), false)
+        carried_over("N5 unreadable", mv_blind, op_blind)
+        mgr.IsOrder = function(o) return o == order end
+        round_end_hook()
+
+        -- The box is gone, empty, ignored or in someone else's hands: the swap starts over with another one.
+        local cases = {
+            { "empty", function() phys_box_near.Condition = 0 end },
+            { "removed", function() phys_box_near.Removed = true end },
+            { "ignored", function() phys_box_near._ignored_by_ai = true end },
+            { "taken", function() phys_box_near.ParentInventory = { Owner = gunner.clone(9012) } end },
+            { "construct", function() constructed_moves.fail = true end },
+        }
+        for i, case in ipairs(cases) do
+            local at = 650.0 + i * 10
+            local _, mv_bad = start_swap(at)
+            local saved_condition, saved_parent = phys_box_near.Condition, phys_box_near.ParentInventory
+            order = operate(coil_comp)
+            sort()
+            case[2]()
+            poll(at + 1.5)
+            constructed_moves.fail = nil
+            eq("N5 " .. case[1] .. ": the swap ends", mv_bad.Abandon, true)
+            check("N5 " .. case[1] .. ": logged as interrupted",
+                has_line(printed, "swap abandoned (interrupted): Coilgun")
+                and not has_line(printed, "back-off:"), table.concat(printed, "|"))
+            check("N5 " .. case[1] .. ": the box is let go", mv_bad.DropIfFails ~= false)
+            phys_box_near.Condition, phys_box_near.Removed = saved_condition, false
+            phys_box_near._ignored_by_ai, phys_box_near.ParentInventory = false, saved_parent
+            round_end_hook()
+        end
+
+        -- The new order is for something else: the gun is free for another gunner, also when the swap began on an
+        -- objective that was already replaced.
+        for i, early in ipairs({ true, false }) do
+            for j, new_order in ipairs({ operate(chain_comp), make_operate_objective(gunner) }) do
+                local at = 700.0 + i * 20 + j * 5
+                local _, mv_moved = start_swap(at, early)
+                order = new_order
+                sort()
+                poll(at + 1.5)
+                eq("N5: an order for something else ends the swap", mv_moved.Abandon, true)
+                check("N5: and the box in hand is let go", mv_moved.DropIfFails ~= false)
+                eq("N5: nothing is added to that order", #new_order.SubObjectives, 0)
+                round_end_hook()
+            end
+        end
+        local _, mv_chain = start_swap(760.0)
+        order = operate(chain_comp)
+        sort()
+        gunner_tick(chain_comp, order)
+        eq("N5: the same at the other gun", mv_chain.Abandon, true)
         eq("N5: another gunner can swap the first gun right away", crew_patch.callback(coil_comp, {
-            character = gunner.clone(9011), objective = make_operate_objective(gunner), PreventExecution = false,
+            character = gunner.clone(9011), objective = operate(coil_comp), PreventExecution = false,
         }), false)
         local mv_other = constructed_moves[#constructed_moves]
-        gunner_tick(coil_comp, make_operate_objective(gunner))
+        gunner_tick(coil_comp, operate(coil_comp))
         eq("N5: another bot at the gun does not end a running swap", mv_other.Abandon, false)
         round_end_hook()
 
+        -- An emergency (find safety) takes over for a while: the order still stands, so the swap waits.
+        local _, mv_safety = start_swap(770.0)
+        rawset(mgr, "CurrentObjective", make_operate_objective(gunner))
+        poll(771.5)
+        eq("N5: an emergency does not end the swap", mv_safety.Abandon, false)
+        round_end_hook()
+
+        -- A swap that lost its place in the objective the bot still runs is not carried over.
+        local op_lost, mv_lost = start_swap(780.0)
+        op_lost.SubObjectives = {}
+        poll(781.5)
+        check("N5: a move the game dropped is released", mv_lost.Abandon == true
+            and has_line(printed, "swap abandoned (interrupted)"), table.concat(printed, "|"))
+        round_end_hook()
+
         -- Send puts its swap beside the gunner's order, so the bot may work the gun once more before it goes.
-        clock = 570.0
+        clock = 790.0
         run_cmd({ "send", "Bob", "Security", "1" })
         local bob_added = helper_bot.AIController.ObjectiveManager.added
         local mv_sent = bob_added[#bob_added]
@@ -2172,31 +2292,18 @@ do
         eq("N5: a sent bot still at the gun keeps its swap", mv_sent.Abandon, false)
         round_end_hook()
 
-        -- A box this turret skips after a failed swap is skipped in the bot's hands too.
-        local op_fail, mv_fail = start_swap(572.0)
-        mv_fail.Abandon = true
-        clock = 573.5
-        print = function() end
-        think_hook()
-        clock = 604.0
-        print = real_print
-        prime_gunner_scan(coil_comp)
-        gunner.Inventory = { AllItems = { phys_box_near } }
-        op_fail.SubObjectives = {}
-        eq("N5: the gunner tries again after the back-off", gunner_tick(coil_comp, op_fail), false)
-        eq("N5: with another box than the skipped one", constructed_moves[#constructed_moves].box, phys_box_far)
-        gunner.Inventory = saved_inventory
-        round_end_hook()
-
         -- A swap that finished just before the new order counts as finished.
-        local _, mv_done = start_swap(620.0)
+        local _, mv_done = start_swap(800.0)
         local contained_before = coil_loader.ContainedItems
         coil_loader.ContainedItems = { phys_box_near }
         mv_done.IsCompleted = true
-        gunner_tick(coil_comp, make_operate_objective(gunner))
+        order = operate(coil_comp)
+        sort()
+        gunner_tick(coil_comp, order)
         check("N5: a finished swap is logged as completed", has_line(printed, "swap completed: Coilgun")
-            and not has_line(printed, "abandoned"), table.concat(printed, "|"))
+            and not has_line(printed, "abandoned") and not has_line(printed, "goes on"), table.concat(printed, "|"))
         coil_loader.ContainedItems = contained_before
+        rawset(mgr, "CurrentObjective", nil)
         end)()
         mgr.IsOrder, mgr.Objectives = saved_is_order, saved_objectives
         round_end_hook()

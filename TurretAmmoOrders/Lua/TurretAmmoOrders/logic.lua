@@ -392,6 +392,7 @@ function M.start_pending_swap(state, turret_id, now, info)
         bot_id = info.bot_id,
         bot_name = info.bot_name,
         bot = info.bot,
+        box = info.box,
         box_id = info.box_id,
         via = info.via,
         objective = info.objective,
