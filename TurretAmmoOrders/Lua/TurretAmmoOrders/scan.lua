@@ -289,6 +289,7 @@ local function start_new_pass(state, ops, sub, sub_id, wall_now)
         snap = snap,
         items_total = snap.count,
         first_scan = first_scan,
+        started_at = wall_now,
         budget = first_scan and cfg.first_scan_budget or cfg.steady_budget,
         item_cap = first_scan and cfg.first_scan_item_cap or cfg.steady_item_cap,
         turret_cap = first_scan and cfg.first_scan_turret_cap or cfg.steady_turret_cap,
@@ -624,6 +625,7 @@ function M.step(state, ops)
         local completed_at = wall_clock()
         local published = {
             sub_id = sub_id,
+            started_at = pass.started_at,
             completed_at = completed_at,
             turrets = pass.entries,
             bots = bot_list,

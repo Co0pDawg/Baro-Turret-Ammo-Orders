@@ -931,7 +931,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.3.0)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.0)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -3508,7 +3508,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.3.0")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.0")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -5004,7 +5004,7 @@ end
         tostring(find_footer_text()))
     -- Disabled round suffix in footer.
     TurretAmmoOrders.status_data = function()
-        return true, { version = "0.3.0", mode = "disabled", disabled = true,
+        return true, { version = "0.4.0", mode = "disabled", disabled = true,
             patches = {}, pending = {}, backoffs = {}, events = {}, event_seq = 0 }
     end
     clock = 8.0
@@ -9440,6 +9440,180 @@ end)()
     kd_wait(retry_seconds() + 3)
     eq("retry: Send is offered again once the first box may be tried", tube_status(), "Send a bot: Explosive Torpedo")
     kd_roundend()
+    print = real_print
+end)()
+
+-- Part 9: out-of-ammo callout (rule O1) ------------------------------------------------------
+
+;(function()
+    eq("O1: callout fills both names as plain text",
+        logic.callout_text("No [old] left! Switching to [new]. [x]", "100% AP", "Box %1"),
+        "No 100% AP left! Switching to Box %1. [x]")
+
+    local o_sub = { ID = 9900 }
+    local far_sub = { ID = 9901 }
+    local items = {}
+    o_sub.GetItems = function() return items end
+    far_sub.GetItems = o_sub.GetItems
+    local spoken, text_calls, text_fails = {}, 0, false
+    local bot = make_bot("Artie Dolittle", true, true)
+    bot.Speak = function(_, text, message_type, delay, id, min_duration)
+        spoken[#spoken + 1] = { text = text, message_type = message_type, delay = delay, id = id, min = min_duration }
+    end
+    local phys = make_ammo_box(9911, "physicoriumammobox", 100, o_sub, 10, 0)
+    local std = make_ammo_box(9912, "coilgunammobox", 100, o_sub, 10, 0)
+    local spare_phys = make_ammo_box(9913, "physicoriumammobox", 100, o_sub, 12, 0)
+    local loader = make_loader(9914, "Coilgun Loader", "coilgunloader",
+        { "coilgunequipment", "coilgunammosource", "turretammosource" }, 2, "coilgunammo", o_sub, 10, 0, { phys })
+    local turret, comp = make_turret(9915, "Coilgun", "coilgun", { "turret" }, o_sub, { loader })
+    local patch, think
+
+    local function start()
+        setup_stubs({ client = true, is_multiplayer = false, main_sub = o_sub, characters = { bot } })
+        TextManager = {
+            Get = function(key)
+                text_calls = text_calls + 1
+                if text_fails then error("text boom") end
+                return { Value = key == "turretammo.outofammo" and "No [old] left! Switching to [new]." or "" }
+            end,
+        }
+        load_autorun()
+        patch = patches["turretammo.crewaioperate.before"].callback
+        think = hook_adds["think/turretammo.think"]
+        printed = {}
+        spoken = {}
+        turret.Submarine = o_sub
+        loader.Submarine = o_sub
+        phys.Condition = 100
+        phys.Container = loader
+        loader.ContainedItems = { phys }
+        items = { turret, loader, phys, std }
+    end
+    local function man(seconds, no_bot)
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        for _ = 1, seconds * 10 do
+            clock = clock + 0.1
+            if not no_bot then
+                patch(comp, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+            end
+            think()
+        end
+        print = real_print
+    end
+    -- The loaded box runs dry, the loader stands empty for a while, then the bot loads the standard box.
+    local function run_dry_and_reload()
+        phys.Condition = 0
+        man(5)
+        loader.ContainedItems = { std }
+        man(5)
+    end
+
+    start()
+    man(3)
+    eq("O1: silent while the same type stays loaded", #spoken, 0)
+    phys.Condition = 0
+    man(5)
+    eq("O1: silent while the loader is empty", #spoken, 0)
+    loader.ContainedItems = { std }
+    man(5)
+    eq("O1: one callout when the last box is gone and another type is loaded", #spoken, 1)
+    eq("O1: callout names both types", spoken[1] and spoken[1].text,
+        "No " .. prefab_map["physicoriumammobox"].Name.Value .. " left! Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+    eq("O1: callout goes out without delay", spoken[1] and spoken[1].delay, 0)
+    eq("O1: callout has its own speech id", spoken[1] and spoken[1].id, "turretammooutofammo")
+    check("O1: callout is logged", has_line(printed, "out of "), table.concat(printed, "|"))
+    man(30)
+    eq("O1: the callout is not repeated", #spoken, 1)
+
+    start()
+    items[#items + 1] = spare_phys
+    man(3)
+    run_dry_and_reload()
+    man(20)
+    eq("O1: silent while a box of the old type is still aboard", #spoken, 0)
+
+    -- The player swaps a part-used box out: it is still aboard.
+    start()
+    man(3)
+    loader.ContainedItems = { std }
+    phys.Container = nil
+    man(20)
+    eq("O1: silent when the old box was only taken out", #spoken, 0)
+
+    -- The same swap while a count is running that already skipped the box as loaded: that count must not be used.
+    start()
+    for i = 1, 400 do
+        items[#items + 1] = make_item({ id = 20000 + i, name = "filler", prefab_id = "filler", submarine = o_sub })
+    end
+    for _ = 1, 50 do
+        clock = clock + 0.1
+        if TurretAmmoOrders.panel_step().completed then break end
+    end
+    man(3)
+    clock = clock + 2.0
+    eq("O1 setup: a count is under way", TurretAmmoOrders.panel_step().state, "working")
+    loader.ContainedItems = { std }
+    phys.Container = nil
+    clock = clock + 1.0
+    patch(comp, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+    TurretAmmoOrders.panel_pause()
+    man(20)
+    eq("O1: a count started before the change is not used", #spoken, 0)
+
+    start()
+    loader.ContainedItems = { phys, std }
+    man(3)
+    loader.ContainedItems = { std }
+    items = { turret, loader, std }
+    man(5)
+    eq("O1: multi-slot loader calls out once its first type is used up", #spoken, 1)
+
+    start()
+    loader.ContainedItems = { std, phys }
+    std.Container = loader
+    man(3)
+    loader.ContainedItems = { phys, std }
+    man(5)
+    eq("O1: silent while the old type is still in another slot", #spoken, 0)
+    std.Container = nil
+
+    start()
+    man(3)
+    phys.Condition = 0
+    loader.ContainedItems = { std }
+    man(130, true)
+    man(10)
+    eq("O1: an ammo type seen over 120 s ago is forgotten", #spoken, 0)
+
+    start()
+    turret.Submarine = far_sub
+    loader.Submarine = far_sub
+    items = { std } -- the main sub's own list
+    man(3)
+    run_dry_and_reload()
+    eq("O1: silent off the main submarine", #spoken, 0)
+
+    start()
+    text_fails = true
+    man(3)
+    run_dry_and_reload()
+    text_fails = false
+    eq("O1: built-in line when the text cannot be read", spoken[1] and spoken[1].text,
+        "That was our last " .. prefab_map["physicoriumammobox"].Name.Value .. ". Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+
+    start()
+    local real_speak = bot.Speak
+    bot.Speak = function() error("speak boom") end
+    man(3)
+    run_dry_and_reload()
+    bot.Speak = real_speak
+    check("O1: a failing callout is logged", has_line(printed, "error in callout: "), table.concat(printed, "|"))
+    eq("O1: a failing callout leaves swaps on", select(2, TurretAmmoOrders.status_data()).mode, "active")
+    TextManager = nil
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
     print = real_print
 end)()
 

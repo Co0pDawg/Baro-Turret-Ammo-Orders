@@ -21,8 +21,12 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.3.0"
+local VERSION = "0.4.0"
 local GUNNER_SCAN_MAX_AGE = 2.0
+local CALLOUT_KEY = "turretammo.outofammo"
+local CALLOUT_FALLBACK = "That was our last [old]. Switching to [new]."
+local CALLOUT_SPEECH_ID = "turretammooutofammo"
+local CALLOUT_MIN_DURATION = 5
 local CORE_SCAN_FALLBACK_SECONDS = 30.0
 local SLOW_CALL_THRESHOLD = 0.015
 local PREFIX = "[TurretAmmoOrders] "
@@ -54,6 +58,7 @@ local mod_clock = 0
 local last_wall_time = nil
 local last_poll_time = -1
 local move_item_ctor = nil
+local callout_memory = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
 local panel_stepping = false
@@ -1332,6 +1337,63 @@ local function evaluate_turret(turret_item, character, t)
     return decision
 end
 
+local function speak_out_of_ammo(character, turret_item, old_name, new_name, t)
+    local template = nil
+    if TextManager ~= nil then
+        local ok, text = pcall(function() return TextManager.Get(CALLOUT_KEY).Value end)
+        if ok and type(text) == "string" and string.find(text, "[old]", 1, true) ~= nil then
+            template = text
+        end
+    end
+    character:Speak(
+        logic.callout_text(template or CALLOUT_FALLBACK, old_name, new_name),
+        nil, 0, CALLOUT_SPEECH_ID, CALLOUT_MIN_DURATION
+    )
+    log_event(t, "callout", string.format(
+        "out of %s: %s now uses %s", old_name, item_display_name(turret_item), new_name
+    ))
+end
+
+-- O1: the gunner says so when its turret went over to another ammo type because no box of the old type is left.
+-- Main sub only, because the count comes from the shared scan; the scan must have started after the change, or a
+-- box just taken out of the loader would be missing from it.
+local function check_ammo_callout(character, turret_item)
+    local turret_id = turret_item.ID
+    local t = now()
+    if not logic.is_callout_check_due(callout_memory, turret_id, t) then
+        return
+    end
+    local main_sub = get_main_sub()
+    if main_sub == nil or not is_same_submarine(turret_item.Submarine, main_sub) then
+        return
+    end
+    local loader_item = find_loader(turret_item, character)
+    if loader_item == nil then
+        return
+    end
+    local wall_now = get_wall_clock()
+    local rec = logic.observe_loaded_ammo(
+        callout_memory, turret_id, read_contained_descriptors(loader_item), t, wall_now
+    )
+    if rec == nil then
+        return
+    end
+    local pub = scan.get_published(panel_scan, read_entity_id(main_sub))
+    if pub ~= nil and type(pub.started_at) == "number" and pub.started_at >= rec.change.wall then
+        local boxes = pub.boxes_by_id[rec.id]
+        local old_name, new_name = rec.name or rec.id, rec.change.name or rec.change.id
+        logic.finish_ammo_change(rec)
+        if boxes == nil or #boxes == 0 then
+            speak_out_of_ammo(character, turret_item, old_name, new_name, t)
+        end
+    elseif t - rec.change.at > logic.CALLOUT_WAIT_SECONDS then
+        logic.finish_ammo_change(rec)
+    else
+        gunner_scan_requested = true
+        scan.request_pass(panel_scan)
+    end
+end
+
 -- Behaviour 5: Before Turret.CrewAIOperate.
 local function before_crew_ai_operate_body(instance, ptable)
     if disabled_for_round or not is_ai_side() then
@@ -1350,6 +1412,11 @@ local function before_crew_ai_operate_body(instance, ptable)
     end
     local turret_item = instance.Item
     local turret_id = turret_item.ID
+    -- A failing callout is logged and never stops a swap.
+    local ok_callout, callout_err = pcall(check_ammo_callout, character, turret_item)
+    if not ok_callout then
+        report_error("callout", callout_err, false)
+    end
     if logic.has_pending_swap(state, turret_id) then
         return
     end
@@ -1442,6 +1509,7 @@ end
 
 local function reset_runtime_state()
     state = logic.new_state()
+    callout_memory = {}
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false

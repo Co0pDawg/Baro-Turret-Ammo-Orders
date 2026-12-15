@@ -9,6 +9,11 @@ M.NO_CANDIDATE_CACHE_TTL = 5.0
 M.SWAP_TIMEOUT = 60.0
 M.BACKOFF_SECONDS = 30.0
 M.BOX_EXCLUSION_SECONDS = 180.0
+-- O1: how often a manned turret's loader is read for callouts, how long its last type is remembered while no bot
+-- mans it, and how long a callout waits for a fresh count of the boxes aboard.
+M.CALLOUT_INTERVAL = 1.0
+M.CALLOUT_MEMORY_SECONDS = 120.0
+M.CALLOUT_WAIT_SECONDS = 15.0
 M.ERROR_INTERVAL = 10.0
 M.MAX_EVENTS = 10
 
@@ -268,6 +273,52 @@ function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate
         return false, "no_candidate"
     end
     return true, "needs_swap"
+end
+
+-- O1: remembers the ammo type each manned turret last held. Returns the turret's record while its type has changed to
+-- another one and none of the old type is left in the loader (record.change = { id, name, at, wall }); the caller then
+-- checks the boxes aboard and calls M.finish_ammo_change. Looks at a turret at most once per CALLOUT_INTERVAL.
+function M.is_callout_check_due(memory, turret_id, now)
+    local rec = memory[turret_id]
+    return rec == nil or now < rec.seen_at or now - rec.seen_at >= M.CALLOUT_INTERVAL
+end
+
+function M.observe_loaded_ammo(memory, turret_id, contained, now, wall)
+    local rec = memory[turret_id]
+    if rec ~= nil and (now < rec.seen_at or now - rec.seen_at > M.CALLOUT_MEMORY_SECONDS) then
+        rec = nil
+    end
+    local shown = M.first_usable_item(contained)
+    if rec == nil then
+        memory[turret_id] = { id = shown and shown.identifier, name = shown and shown.name, seen_at = now }
+        return nil
+    end
+    rec.seen_at = now
+    if shown == nil then
+        return nil
+    end
+    if rec.id == nil or M.has_wanted_loaded(rec.id, contained) then
+        rec.id = rec.id or shown.identifier
+        rec.name = rec.name or shown.name
+        rec.change = nil
+        return nil
+    end
+    if rec.change == nil or rec.change.id ~= shown.identifier then
+        rec.change = { id = shown.identifier, name = shown.name, at = now, wall = wall }
+    end
+    return rec
+end
+
+function M.finish_ammo_change(rec)
+    rec.id = rec.change.id
+    rec.name = rec.change.name
+    rec.change = nil
+end
+
+-- Fills [old] and [new] in a callout line; the names are inserted as plain text.
+function M.callout_text(template, old_name, new_name)
+    local names = { old = old_name, new = new_name }
+    return (string.gsub(template, "%[(%a+)%]", names))
 end
 
 -- Per-round state (cache, pending swaps, back-offs, abandoned-box exclusions, last 10 events).

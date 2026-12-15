@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (Barotrauma 1.15.38.1)
+
+- **Out-of-ammo callout (O1):** a gunner whose turret goes over to another ammo type because no box of the old type is left aboard now says which type ran out and which one is loaded (three lines, picked at random). Nothing is said while a box of the old type is still aboard, for example after swapping a part-used box out. F3 and the panel footer log `out of <old>: <turret> now uses <new>`.
+
 ## 0.3.0 (Barotrauma 1.15.38.1)
 
 Icon-menu picker panel, draw-cost budgeting, and offline benchmark (rules M1–M12, N1–N4).

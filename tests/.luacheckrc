@@ -16,6 +16,7 @@ local luacs_globals = {
     "Character",
     "ItemPrefab",
     "Identifier",
+    "TextManager",
     -- Client GUI, input, and Mod Settings globals (LuaCs LibClient / LibShared / ConfigService).
     "GUI",
     "Vector2",
