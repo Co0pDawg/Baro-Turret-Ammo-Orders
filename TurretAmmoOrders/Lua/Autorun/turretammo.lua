@@ -1626,6 +1626,19 @@ local function build_turret_list_entry(
     if turret_id ~= nil then
         backed_off, remaining = logic.is_backed_off(state, turret_id, t)
     end
+    local retry_seconds = backed_off and remaining or 0
+    -- While every spare box of the chosen type is skipped for this turret, no swap can start: count down to the first
+    -- one that may be tried again. Only the panel's scan passes the boxes (aboard_info from api_list_data has none).
+    if turret_id ~= nil and wanted ~= nil and aboard_info ~= nil and not logic.has_wanted_loaded(wanted, contained) then
+        for _, agg in ipairs(aboard_info.aboard) do
+            if agg.identifier == wanted then
+                retry_seconds = math.max(
+                    retry_seconds, logic.seconds_until_box_allowed(state, turret_id, agg.boxes, read_entity_id, t)
+                )
+                break
+            end
+        end
+    end
     return {
         index = index,
         turret_id = turret_id,
@@ -1643,7 +1656,7 @@ local function build_turret_list_entry(
         aboard_text = aboard_text,
         manned_by = detect_turret_gunner(turret_item, turret_comp, bots),
         pending_bot = pending_entry ~= nil and pending_entry.bot_name or nil,
-        backoff_seconds = backed_off and remaining or 0,
+        backoff_seconds = retry_seconds,
     }
 end
 

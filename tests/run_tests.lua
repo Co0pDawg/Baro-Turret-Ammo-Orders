@@ -405,6 +405,21 @@ eq("timeout sets 30 s back-off", logic.is_backed_off(st, 200, 289.9), true)
 eq("timeout back-off ends at +30 s", logic.is_backed_off(st, 200, 290.0), false)
 eq("timeout excludes box for 180 s", logic.is_box_excluded(st, 200, 407, 439.9), true)
 logic.clear_box_exclusions(st, 200)
+;(function()
+    local function id_of(box) return box.ID end
+    local rst = logic.new_state()
+    eq("retry: 0 with no skipped boxes", logic.seconds_until_box_allowed(rst, 1, { { ID = 5 } }, id_of, 10), 0)
+    logic.exclude_box(rst, 1, 5, 10, 180)
+    logic.exclude_box(rst, 1, 6, 50, 180)
+    eq("retry: counts down to the first skipped box",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 6 }, { ID = 5 } }, id_of, 60), 130)
+    eq("retry: 0 when another box may be tried",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 5 }, { ID = 7 } }, id_of, 60), 0)
+    eq("retry: 0 once the first skip ends",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 5 }, { ID = 6 } }, id_of, 190), 0)
+    eq("retry: 0 for another turret", logic.seconds_until_box_allowed(rst, 2, { { ID = 5 } }, id_of, 60), 0)
+    eq("retry: 0 with no boxes", logic.seconds_until_box_allowed(rst, 1, {}, id_of, 60), 0)
+end)()
 eq("clear_box_exclusions clears turret exclusion", logic.is_box_excluded(st, 200, 407, 261.0), false)
 
 -- Events capped at last 10.
@@ -9378,6 +9393,52 @@ end)()
     find_kd_tile("Explosive Swarm Torpedoes").OnClicked()
     check("Q2: the next click replaces the panel error",
         string.find(kd_footer_text(), "[3]", 1, true) ~= nil, kd_footer_text())
+
+    -- After a bot gives up on a box, the row says "Retrying" for as long as every spare box is skipped.
+    local function kd_wait(seconds)
+        for _ = 1, seconds do
+            clock = clock + 1.0
+            kd_step_draw()
+            hook_adds["think/turretammo.think"]()
+        end
+    end
+    local function tube_status()
+        for _, prefix in ipairs({ "Retrying in ", "Send a bot: Explosive Torpedo", "Ready: Explosive Torpedo",
+            "Artie Dolittle is swapping" }) do
+            local tb = kd_find("TextBlock", function(w)
+                return string.sub(tostring(w.Text), 1, #prefix) == prefix
+            end)[1]
+            if tb ~= nil then return tb.Text end
+        end
+        return "none"
+    end
+    local function retry_seconds()
+        return tonumber(string.match(tube_status(), "^Retrying in (%d+) s$")) or 0
+    end
+    kd_wait(62)
+    check("retry: the timed-out Send starts the 30 s back-off", retry_seconds() > 20 and retry_seconds() <= 30,
+        tube_status())
+    kd_wait(32)
+    eq("retry: with another spare box the row offers Send after the back-off", tube_status(),
+        "Send a bot: Explosive Torpedo")
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    kd_wait(62)
+    local both_skipped = retry_seconds()
+    check("retry: with every spare box skipped the row counts down to the first one",
+        both_skipped > 30 and both_skipped <= 180, tube_status())
+    kd_wait(35)
+    check("retry: still retrying after the 30 s back-off", retry_seconds() > 0 and retry_seconds() < both_skipped,
+        tube_status())
+    eq("retry: no Send button can be pressed meanwhile",
+        #kd_find("Button", function(w) return w.Text == "Send" and w.Enabled == true end), 0)
+    local hand_loaded = make_kd_box("torp_exp", 100, 50)
+    kd_torp_loader.ContainedItems[1] = hand_loaded
+    kd_wait(3)
+    eq("retry: a turret that already holds the chosen type says Ready", tube_status(), "Ready: Explosive Torpedo")
+    kd_torp_loader.ContainedItems[1] = kd_torp_loaded
+    kd_wait(3)
+    kd_wait(retry_seconds() + 3)
+    eq("retry: Send is offered again once the first box may be tried", tube_status(), "Send a bot: Explosive Torpedo")
     kd_roundend()
     print = real_print
 end)()

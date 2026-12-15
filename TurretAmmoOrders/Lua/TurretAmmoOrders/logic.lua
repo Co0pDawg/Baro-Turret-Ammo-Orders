@@ -448,6 +448,26 @@ function M.is_box_excluded(state, turret_id, box_id, now)
     return false
 end
 
+-- Seconds until the first of these boxes may be tried again for this turret, or 0 when one of them already may be
+-- (or there are none). read_id(box) returns a box's entity id.
+function M.seconds_until_box_allowed(state, turret_id, boxes, read_id, now)
+    local map = type(state.excluded_boxes) == "table" and state.excluded_boxes[turret_id] or nil
+    if map == nil or boxes == nil then
+        return 0
+    end
+    local soonest = nil
+    for _, box in ipairs(boxes) do
+        local until_time = map[read_id(box)]
+        if until_time == nil or until_time <= now then
+            return 0
+        end
+        if soonest == nil or until_time < soonest then
+            soonest = until_time
+        end
+    end
+    return soonest ~= nil and soonest - now or 0
+end
+
 function M.clear_box_exclusions(state, turret_id)
     if type(state) ~= "table" or type(state.excluded_boxes) ~= "table" then
         return

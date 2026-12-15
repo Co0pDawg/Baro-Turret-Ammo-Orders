@@ -21,6 +21,7 @@ Icon-menu picker panel, draw-cost budgeting, and offline benchmark (rules M1–M
 - **N3 (per-row dropdown deferral):** an open bot dropdown defers only its own row's rebuild without blocking other rows, and rebuilding a row removes its discarded dropdown widget from the tracked dropdown table.
 - **N4 (benchmark & tests):** updated `tests/bench.lua` to report scan steps and draw steps apart (worst think of each), opening with data as worst single think plus think count, and a click that shows Send on row 3; added N1–N3 tests (including all mid-build interruptions) in `tests/run_tests.lua` and updated `README.md`, `TESTING.md`, and `CHANGELOG.md` (version stays `0.3.0`).
 - **Review fixes:** a **Send** whose objective cannot be confirmed now abandons that objective, so the bot never runs an untracked swap; a panel error stays in the footer until the next click instead of being replaced by a newer swap event; a full rebuild that interrupts another keeps the scroll position; an ammo type with no prefab logs `prefab not found`.
+- **Retry countdown:** after a bot gives up on a box, the row now shows `Retrying in <n> s` (and **Send** stays disabled) until a spare box of that type may be tried again, up to 180 s. It used to switch to `Waiting for <bot>` or `Send a bot` after 30 s while the only box was still skipped.
 
 ## 0.2.3 (Barotrauma 1.15.38.1)
 

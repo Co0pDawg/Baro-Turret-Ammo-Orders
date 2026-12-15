@@ -259,6 +259,7 @@ local function build_aboard_by_loader_id(state, ops, tc, pass)
                         identifier = bucket.identifier,
                         name = bucket.name,
                         count = bucket.count,
+                        boxes = bucket.boxes,
                     }
                     parts[a_count] = bucket.identifier .. " x " .. tostring(bucket.count)
                 end
