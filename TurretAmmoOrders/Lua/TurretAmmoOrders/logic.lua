@@ -656,6 +656,19 @@ function M.resolve_bot_name(query, bots)
     return nil, "not_found"
 end
 
+-- Resolves a bot by exact character ID against living player-team bots (Q8: never falls back to name/prefix).
+function M.resolve_bot_by_id(bot_id, bots)
+    if type(bot_id) ~= "number" or type(bots) ~= "table" then
+        return nil, "not_found"
+    end
+    for _, bot in ipairs(bots) do
+        if type(bot) == "table" and bot.id == bot_id then
+            return bot, "id"
+        end
+    end
+    return nil, "not_found"
+end
+
 -- Aggregates usable ammo boxes aboard (outside turret loaders) as "identifier x count", sorted by identifier.
 function M.count_ammo_aboard(boxes)
     local counts = {}

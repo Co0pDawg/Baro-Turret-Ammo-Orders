@@ -8,6 +8,12 @@ if not CLIENT or SERVER or Game == nil or Game.IsMultiplayer or not Game.IsSingl
     return
 end
 
+local ok_logic, logic = pcall(require, "TurretAmmoOrders.logic")
+if not ok_logic or type(logic) ~= "table" then
+    print("[TurretAmmoOrders] panel off: could not load TurretAmmoOrders.logic: " .. tostring(logic))
+    return
+end
+
 local ok_model, panel_model = pcall(require, "TurretAmmoOrders.panel_model")
 if not ok_model or type(panel_model) ~= "table" then
     print("[TurretAmmoOrders] panel off: could not load TurretAmmoOrders.panel_model: " .. tostring(panel_model))
@@ -24,6 +30,8 @@ local api = TurretAmmoOrders
 local PREFIX = "[TurretAmmoOrders] "
 local PACKAGE_NAME = "Turret Ammo Orders"
 local SETTING_NAME = "PanelKey"
+local TITLE_DEFAULT = "Turret Ammo Orders"
+local TITLE_KEY_FALLBACK = "Turret Ammo Orders (key setting unavailable: using F6)"
 local REFRESH_INTERVAL = 1.0
 local THINK_HOOK_ID = "turretammo.panel.think"
 local ROUND_END_HOOK_ID = "turretammo.panel.roundend"
@@ -33,6 +41,7 @@ local ESCAPE_PATCH_ID = "turretammo.panel.escape"
 
 local key_setting = nil
 local panel_frame = nil
+local title_block = nil
 local list_box = nil
 local result_block = nil
 local events_block = nil
@@ -43,21 +52,44 @@ local last_refresh_time = nil
 local escape_patch_active = false
 -- True when the game routed this frame's Escape to GUI.TogglePauseMenu (set by the Before patch, cleared each think).
 local escape_routed = false
+-- True when input was blocked at the end of the previous think (Q10: Esc closing chat/text box does not close panel).
+local prev_input_blocked = false
 local gamescreen_patch_active = false
-local logged_errors = {}
+local error_times = {}
 
 local function log_line(message)
     print(PREFIX .. tostring(message))
 end
 
-local function log_panel_error(context, err)
-    local first = string.match(tostring(err), "^[^\r\n]*") or ""
-    local key = context .. ": " .. first
-    if logged_errors[key] then
-        return
+local function get_wall_time()
+    if Timer ~= nil and Timer.GetTime ~= nil then
+        local ok, t = pcall(Timer.GetTime)
+        if ok and type(t) == "number" then
+            return t
+        end
     end
-    logged_errors[key] = true
-    log_line("panel error (" .. context .. "): " .. first)
+    return os.clock()
+end
+
+local function first_error_line(err)
+    return string.match(tostring(err), "^[^\r\n]*") or ""
+end
+
+-- Q2: rate-limited at once per 10 s (logic.ERROR_INTERVAL), not session-deduplicated.
+local function log_panel_error(context, err)
+    local first = first_error_line(err)
+    local key = context .. ": " .. first
+    if logic.is_report_due(error_times, key, get_wall_time(), logic.ERROR_INTERVAL) then
+        log_line("panel error (" .. context .. "): " .. first)
+    end
+    return first
+end
+
+local function panel_title()
+    if key_setting == nil then
+        return TITLE_KEY_FALLBACK
+    end
+    return TITLE_DEFAULT
 end
 
 -- Safe iterator for C# IEnumerable or Lua tables (never uses pairs on C# collections).
@@ -73,16 +105,6 @@ local function each(collection)
         end
     end
     return collection
-end
-
-local function get_wall_time()
-    if Timer ~= nil and Timer.GetTime ~= nil then
-        local ok, t = pcall(Timer.GetTime)
-        if ok and type(t) == "number" then
-            return t
-        end
-    end
-    return os.clock()
 end
 
 local function is_round_running()
@@ -129,14 +151,18 @@ local function is_toggle_key_hit()
         if ok then
             return hit == true
         end
-        log_panel_error("PanelKey.IsHit", hit)
+        local first = log_panel_error("PanelKey.IsHit", hit)
+        last_result = "panel error (PanelKey.IsHit): " .. first
         key_setting = nil
+        if title_block ~= nil then
+            pcall(function() title_block.Text = panel_title() end)
+        end
     end
     if PlayerInput == nil or Keys == nil then
         return false
     end
     local ok, hit = pcall(function()
-        return PlayerInput.KeyHit(Keys.F7) == true
+        return PlayerInput.KeyHit(Keys.F6) == true
     end)
     return ok and hit == true
 end
@@ -165,14 +191,16 @@ local function load_key_setting()
 end
 
 local function close_panel()
-    if panel_frame ~= nil then
-        local frame = panel_frame
-        panel_frame = nil
-        list_box = nil
-        result_block = nil
-        events_block = nil
-        active_dropdowns = {}
-        last_refresh_time = nil
+    local frame = panel_frame
+    panel_frame = nil
+    title_block = nil
+    list_box = nil
+    result_block = nil
+    events_block = nil
+    active_dropdowns = {}
+    last_refresh_time = nil
+    prev_input_blocked = false
+    if frame ~= nil then
         pcall(function()
             if frame.ClearChildren ~= nil then
                 frame.ClearChildren()
@@ -181,17 +209,13 @@ local function close_panel()
                 frame.Parent.RemoveChild(frame)
             end
         end)
-    else
-        list_box = nil
-        result_block = nil
-        events_block = nil
-        active_dropdowns = {}
-        last_refresh_time = nil
     end
 end
 
+-- Q2: keep the first line of the last panel error so it shows in the footer result on the next open.
 local function handle_gui_failure(context, err)
-    log_panel_error(context, err)
+    local first = log_panel_error(context, err)
+    last_result = "panel error (" .. context .. "): " .. first
     close_panel()
 end
 
@@ -208,13 +232,14 @@ end
 
 local refresh_panel
 
+-- Q3: an API throw on a click logs one line, shows "<action> error: <first line>" in the footer,
+-- keeps the panel open, and refreshes. Only build/refresh failures close the panel.
 local function run_action(context, fn)
     local ok_call, action_ok, message = pcall(fn)
     if not ok_call then
-        handle_gui_failure(context, action_ok)
-        return
-    end
-    if message ~= nil then
+        local first = log_panel_error(context, action_ok)
+        last_result = context .. " error: " .. first
+    elseif message ~= nil then
         last_result = tostring(message)
     elseif action_ok == false then
         last_result = context .. " failed"
@@ -342,27 +367,30 @@ local function build_row_widgets(parent_rt, row)
         send_row.RelativeSpacing = 0.02
 
         local turret_key = row.turret_id ~= nil and row.turret_id or row.index
-        local sel_idx, sel_name = panel_model.pick_selected_bot(row.send_bots, selected_bots[turret_key])
-        if sel_name ~= nil then
-            selected_bots[turret_key] = sel_name
+        local sel_idx, sel_bot = panel_model.pick_selected_bot(row.send_bots, selected_bots[turret_key])
+        if sel_bot ~= nil then
+            selected_bots[turret_key] = sel_bot.id
+        else
+            selected_bots[turret_key] = nil
         end
 
         local elem_count = math.min(6, math.max(2, #row.send_bots))
         local dd = GUI.DropDown(
             GUI.RectTransform(Vector2(0.76, 1.0), send_row.RectTransform),
-            sel_name or "No bots",
+            sel_bot ~= nil and sel_bot.label or "No bots",
             elem_count
         )
-        for _, bot_name in ipairs(row.send_bots) do
-            dd.AddItem(bot_name, bot_name)
+        for _, bot in ipairs(row.send_bots) do
+            dd.AddItem(bot.label, bot.id)
         end
         if sel_idx ~= nil then
             dd.Select(sel_idx - 1)
         end
         dd.ButtonEnabled = row.send_enabled == true
         dd.OnSelected = function(_, obj)
-            if obj ~= nil then
-                selected_bots[turret_key] = tostring(obj)
+            local id = tonumber(obj)
+            if id ~= nil then
+                selected_bots[turret_key] = id
             end
             return true
         end
@@ -377,9 +405,15 @@ local function build_row_widgets(parent_rt, row)
         )
         send_btn.Enabled = row.send_enabled == true
         send_btn.OnClicked = function()
-            local chosen_bot = selected_bots[turret_key] or dd.SelectedData or row.send_bots[1]
+            local chosen_id = selected_bots[turret_key]
+            if chosen_id == nil then
+                chosen_id = tonumber(dd.SelectedData)
+            end
+            if chosen_id == nil and row.send_bots[1] ~= nil then
+                chosen_id = row.send_bots[1].id
+            end
             run_action("send", function()
-                return api.send(chosen_bot, send_index)
+                return api.send(chosen_id, send_index)
             end)
             return true
         end
@@ -393,9 +427,11 @@ refresh_panel = function(force)
     if not force and is_any_dropdown_open() then
         return
     end
-    local ok_list, list_res = api.list_data()
+    -- Q6: read status (which may settle swaps) before list_data so rows and footer agree in one refresh.
     local ok_status, status_res = api.status_data()
+    local ok_list, list_res = api.list_data()
     local events = (ok_status and type(status_res) == "table") and status_res.events or {}
+    local swap_disabled = (ok_status and type(status_res) == "table") and status_res.disabled == true
     local prev_scroll = 0
     local ok_sc, sc = pcall(function() return list_box.BarScroll end)
     if ok_sc and type(sc) == "number" then
@@ -440,7 +476,10 @@ refresh_panel = function(force)
         list_box.BarScroll = prev_scroll
     end)
 
-    local footer = panel_model.build_footer(last_result, events, panel_model.MAX_FOOTER_EVENTS)
+    if title_block ~= nil then
+        title_block.Text = panel_title()
+    end
+    local footer = panel_model.build_footer(last_result, events, panel_model.MAX_FOOTER_EVENTS, swap_disabled)
     if result_block ~= nil then
         result_block.Text = footer.result_text
     end
@@ -478,15 +517,15 @@ local function open_panel()
         )
         header.Stretch = true
 
-        local title = GUI.TextBlock(
+        title_block = GUI.TextBlock(
             GUI.RectTransform(Vector2(0.84, 1.0), header.RectTransform),
-            "Turret Ammo Orders",
+            panel_title(),
             nil,
             GUI.Style.SubHeadingFont or GUI.Style.Font,
             GUI.Alignment.CenterLeft,
             false
         )
-        title.CanBeFocused = false
+        title_block.CanBeFocused = false
 
         local close_btn = GUI.Button(
             GUI.RectTransform(Vector2(0.16, 1.0), header.RectTransform),
@@ -581,6 +620,7 @@ end
 local function on_think()
     local routed = escape_routed
     escape_routed = false
+    local was_blocked = prev_input_blocked
     local ok, err = pcall(function()
         if panel_frame == nil then
             -- Closed: zero work beyond reading the toggle key (U1, U5).
@@ -595,15 +635,17 @@ local function on_think()
             return
         end
 
+        local blocked_now = is_input_blocked()
         -- Escape the game did not route to the pause menu (the player is on a periscope, has a container or
         -- the health window open: GameMain.cs:937-942) still closes the panel. Think runs after the game's own
-        -- Escape handling, so `routed` says whether the Before patch already saw this press.
-        if not routed and is_escape_hit() and not is_input_blocked() and not is_any_dropdown_open() then
+        -- Escape handling, so `routed` says whether the Before patch already saw this press, and `was_blocked`
+        -- (Q10) keeps an Escape that closed chat or a text box from also closing the panel.
+        if not routed and not was_blocked and not blocked_now and is_escape_hit() and not is_any_dropdown_open() then
             close_panel()
             return
         end
 
-        if is_toggle_key_hit() and not is_input_blocked() then
+        if is_toggle_key_hit() and not blocked_now then
             close_panel()
             return
         end
@@ -616,18 +658,25 @@ local function on_think()
     if not ok then
         handle_gui_failure("think", err)
     end
+    if panel_frame ~= nil then
+        prev_input_blocked = is_input_blocked()
+    else
+        prev_input_blocked = false
+    end
 end
 
 local function on_round_end()
     close_panel()
     last_result = ""
     selected_bots = {}
+    error_times = {}
 end
 
 local function on_stop()
     close_panel()
     last_result = ""
     selected_bots = {}
+    error_times = {}
     if gamescreen_patch_active then
         pcall(function()
             Hook.RemovePatch(
@@ -659,7 +708,7 @@ local ok_setting, loaded_key = pcall(load_key_setting)
 if ok_setting then
     key_setting = loaded_key
 else
-    log_line("panel key setting unavailable (" .. tostring(loaded_key) .. "); falling back to F7")
+    log_line("panel key setting unavailable (" .. tostring(loaded_key) .. "); falling back to F6")
 end
 
 local ok_gs, gs_err = pcall(function()

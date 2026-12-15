@@ -26,15 +26,7 @@ function M.format_loader_state(entry)
     end
     local display = non_empty(entry.loaded_name) and entry.loaded_name or tostring(entry.loaded_id)
     local pct = entry.loaded_condition_pct
-    if type(pct) ~= "number" then
-        pct = entry.loaded_condition
-    end
     if type(pct) == "number" then
-        if pct < 0 then
-            pct = 0
-        elseif pct > 100 then
-            pct = 100
-        end
         return string.format("loaded: %s %.0f%%", display, pct)
     end
     return "loaded: " .. display
@@ -68,30 +60,46 @@ function M.format_swap_state(entry)
     return ""
 end
 
--- U4: living player-team bot names, sorted deterministically (case-insensitive, then exact).
-function M.sort_bot_names(bots)
+-- U4 & Q8: living player-team bots ({name, id}), sorted deterministically by name then id,
+-- with duplicate names labelled "Name", "Name (2)", ... in id order.
+function M.sort_bots(bots)
     local out = {}
     local count = 0
     if type(bots) == "table" then
         for _, bot in ipairs(bots) do
-            local name = type(bot) == "string" and bot or (type(bot) == "table" and bot.name or nil)
-            if non_empty(name) then
-                local trimmed = logic.trim(name)
+            if type(bot) == "table" and type(bot.id) == "number" and non_empty(bot.name) then
+                local trimmed = logic.trim(bot.name)
                 if trimmed ~= "" then
                     count = count + 1
-                    out[count] = trimmed
+                    out[count] = {
+                        id = bot.id,
+                        name = trimmed,
+                        label = trimmed,
+                    }
                 end
             end
         end
     end
     table.sort(out, function(a, b)
-        local la = string.lower(a)
-        local lb = string.lower(b)
+        local la = string.lower(a.name)
+        local lb = string.lower(b.name)
         if la ~= lb then
             return la < lb
         end
-        return a < b
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.id < b.id
     end)
+    local seen_name = {}
+    for i = 1, count do
+        local b = out[i]
+        local n = (seen_name[b.name] or 0) + 1
+        seen_name[b.name] = n
+        if n > 1 then
+            b.label = b.name .. " (" .. tostring(n) .. ")"
+        end
+    end
     return out
 end
 
@@ -108,19 +116,11 @@ function M.build_ammo_buttons(entry)
                 local id = logic.normalize_identifier(item.identifier)
                 local qty = type(item.count) == "number" and item.count or 0
                 if id ~= nil and qty > 0 then
-                    local existing = by_id[id]
-                    if existing == nil then
-                        by_id[id] = {
-                            identifier = id,
-                            name = non_empty(item.name) and item.name or id,
-                            count = qty,
-                        }
-                    else
-                        existing.count = existing.count + qty
-                        if existing.name == id and non_empty(item.name) then
-                            existing.name = item.name
-                        end
-                    end
+                    by_id[id] = {
+                        identifier = id,
+                        name = non_empty(item.name) and item.name or id,
+                        count = qty,
+                    }
                 end
             end
         end
@@ -175,24 +175,15 @@ function M.is_send_offered(entry, manned_kind)
     if wanted == nil then
         return false
     end
-    local contained = entry.contained
-    if type(contained) ~= "table" then
-        if entry.loaded_id ~= nil then
-            contained = { { identifier = entry.loaded_id, condition = entry.loaded_condition } }
-        else
-            contained = {}
-        end
-    end
-    return not logic.has_wanted_loaded(wanted, contained)
+    return not logic.has_wanted_loaded(wanted, entry.contained or {})
 end
 
--- U2-U4: builds one UI row model from a turret entry and the sorted list of living player-team bot names.
+-- U2-U4, Q7, Q8, Q11: builds one UI row model from a turret entry and sorted {id, name, label} bots.
 function M.build_row(entry, sorted_bots)
     local bots = type(sorted_bots) == "table" and sorted_bots or {}
     local index = entry.index
     local turret_name = non_empty(entry.turret_name) and entry.turret_name or "turret"
-    local is_single_slot = entry.loader_name ~= nil and entry.capacity == 1
-    local is_multi_slot = entry.loader_name ~= nil and type(entry.capacity) == "number" and entry.capacity > 1
+    local show_buttons = entry.loader_name ~= nil and entry.capacity == 1
     local loader_state = M.format_loader_state(entry)
     local wanted = logic.normalize_identifier(entry.wanted)
     local choice_text = wanted ~= nil and (non_empty(entry.wanted_name) and entry.wanted_name or wanted) or "none"
@@ -221,15 +212,12 @@ function M.build_row(entry, sorted_bots)
         manned_kind = manned_kind,
         manned_text = manned_text,
         swap_state = swap_state,
-        is_single_slot = is_single_slot,
-        is_multi_slot = is_multi_slot,
-        show_buttons = is_single_slot,
+        show_buttons = show_buttons,
         ammo_buttons = ammo_buttons,
-        show_clear = is_single_slot,
-        clear_enabled = is_single_slot and wanted ~= nil,
+        clear_enabled = show_buttons and wanted ~= nil,
         show_send = show_send,
         send_bots = send_bots,
-        send_enabled = show_send and #send_bots > 0,
+        send_enabled = show_send and #send_bots > 0 and swap_state == "",
         header_text = header_text,
         detail_text = detail_text,
     }
@@ -240,7 +228,7 @@ function M.build_rows(list_data)
     if type(list_data) ~= "table" or type(list_data.turrets) ~= "table" then
         return {}
     end
-    local sorted_bots = M.sort_bot_names(list_data.bots)
+    local sorted_bots = M.sort_bots(list_data.bots)
     local rows = {}
     for i, entry in ipairs(list_data.turrets) do
         rows[i] = M.build_row(entry, sorted_bots)
@@ -248,26 +236,29 @@ function M.build_rows(list_data)
     return rows
 end
 
--- Keeps a row's selected bot stable across refreshes: returns (1-based index, name) or (nil, nil).
-function M.pick_selected_bot(send_bots, preferred_name)
+-- Q8: keeps a row's selected bot stable across refreshes by exact character ID.
+-- Falls back to the first bot when gone (never prefix-matches). Returns (1-based index, bot) or (nil, nil).
+function M.pick_selected_bot(send_bots, preferred_id)
     if type(send_bots) ~= "table" or #send_bots == 0 then
         return nil, nil
     end
-    if non_empty(preferred_name) then
-        local norm_pref = logic.normalize_identifier(preferred_name)
-        for i, name in ipairs(send_bots) do
-            if logic.normalize_identifier(name) == norm_pref then
-                return i, name
+    if type(preferred_id) == "number" then
+        for i, bot in ipairs(send_bots) do
+            if type(bot) == "table" and bot.id == preferred_id then
+                return i, bot
             end
         end
     end
     return 1, send_bots[1]
 end
 
--- U5: builds footer text from the last action result and the last max_events (default 5) events.
-function M.build_footer(last_result, events, max_events)
+-- U5 & Q6: builds footer text from the last action result, disabled flag, and last max_events (default 5) events.
+function M.build_footer(last_result, events, max_events, swap_disabled)
     local limit = type(max_events) == "number" and max_events or M.MAX_FOOTER_EVENTS
     local result_text = non_empty(last_result) and ("Result: " .. last_result) or "Result: -"
+    if swap_disabled == true then
+        result_text = result_text .. " | swap logic disabled this round"
+    end
     local recent = {}
     local r_count = 0
     if type(events) == "table" and limit > 0 then

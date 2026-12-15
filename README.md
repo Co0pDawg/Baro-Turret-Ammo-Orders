@@ -2,7 +2,7 @@
 
 **Turret Ammo Orders** is a standalone MIT Barotrauma mod (Lua only, through LuaCsForBarotrauma; no C# required). Set a wanted ammo type on a turret and crew bots swap its loader's box straight away — pulling any part-used box, storing it, and loading the chosen type.
 
-Drive choices, clears, and sends from the in-game **picker panel** (**F7** by default, singleplayer) or from the `turretammo` F3 console command.
+Drive choices, clears, and sends from the in-game **picker panel** (**F6** by default, singleplayer) or from the `turretammo` F3 console command.
 
 ## Requirements
 
@@ -18,11 +18,11 @@ Drive choices, clears, and sends from the in-game **picker panel** (**F7** by de
 
 ## In-game picker panel (singleplayer)
 
-- **Open / close:** press **F7** (rebindable under **Settings -> Mod Settings -> Turret Ammo Orders** -> `PanelKey`). **Esc** or the **Close** button closes the panel. The panel does not pause the game, and the key does nothing while typing in a text box, in a blocking menu, or outside a round.
+- **Open / close:** press **F6** (rebindable under **Settings -> Mod Settings -> Turret Ammo Orders -> Open the ammo panel** (`PanelKey`); press **Apply** for changes to take effect — note that LuaCs's Mod Settings **Reset** button sets control bindings to `NumLock`, not `F6`). **Esc** or the **Close** button closes the panel. The panel does not pause the game, and the key does nothing while typing in a text box, in a blocking menu, or outside a round. If the Mod Settings key is unavailable, the panel falls back to **F6** and shows `(key setting unavailable: using F6)` in its title.
 - **Rows:** one row per turret on the main submarine (same order as `turretammo list`), showing the turret name, loader state (`loaded: <ammo display name> <pct>%`, `empty`, `no loader`, or `multi-slot: not yet`), current choice, who mans the turret (bot name, `player`, or `unmanned`), and swap state (`swapping: <bot>`, `paused <n> s`, or blank).
 - **Ammo buttons & Clear:** single-slot loaders show one button per accepted ammo type aboard (`<display name> x<count>`, boxes outside loaders with `Condition > 0`), marking the chosen type with `* `. A chosen type with none aboard still shows as `* <display name> x0`. Click any ammo button to set the choice, or **Clear** to remove it. Multi-slot loaders show no buttons.
-- **Send:** when a single-slot turret has no bot gunner and its loader does not hold the chosen type, a dropdown of living player-team bots and a **Send** button appear on that row.
-- **Feedback & refresh:** the footer displays the last action result and the last 5 events. Rows refresh once per second while open and immediately after any click; no panel work runs while closed. Any GUI error closes the panel, logs one `[TurretAmmoOrders]` line, and leaves console commands and bot swaps working.
+- **Send:** when a single-slot turret has no bot gunner and its loader does not hold the chosen type, a dropdown of living player-team bots (selected by character ID, with duplicate names labelled `Name`, `Name (2)`, ...) and a **Send** button appear on that row. **Send** is disabled while a swap is pending or the turret is backed off, or when no living bots exist.
+- **Feedback & refresh:** the footer displays the last action result (plus ` | swap logic disabled this round` if swap logic is disabled) and the last 5 events. Rows refresh once per second while open (settling status before building rows) and immediately after any click; no panel work runs while closed. An API error on a click stays visible in the footer without closing the panel; a GUI build/refresh error closes the panel, logs one rate-limited `[TurretAmmoOrders]` line, carries the error's first line to the next open, and leaves console commands and bot swaps working.
 
 ## Console commands (`turretammo`)
 
@@ -33,8 +33,19 @@ Console commands share the exact same code path as the picker panel and remain a
 | `turretammo list` | Lists each turret on the main submarine with its index, name, loader (`multi-slot: not yet` for capacity > 1), loaded identifier and condition, wanted identifier, and usable ammo aboard outside turret loaders (`identifier x count`). |
 | `turretammo set <index> <identifier>` | Validates that `<identifier>` is accepted by that turret's loader, refuses if another turret sharing the same loader wants a different type, and writes tag `ammowant:<identifier>` (Rule R1) onto the turret item (replaces any previous `ammowant:` tag; on a multi-slot loader this stores a choice that stays inactive until slice 2). |
 | `turretammo clear <index\|all>` | Removes the `ammowant:` tag from one turret or all turrets on the main sub (`clear all` releases pending swaps only for turrets whose tag it cleared plus removed turrets). |
-| `turretammo send <bot name> <turret index>` | Test aid for unmanned turrets: matches living player-team bots by exact case-insensitive name, then unique prefix, builds the same `AIObjectiveMoveItem` swap objective at `BasePriority = 75`, and adds it via `ObjectiveManager.AddObjective`. |
+| `turretammo send <bot name> <turret index>` | Test aid for unmanned turrets: matches living player-team bots by exact case-insensitive name, then unique prefix, builds the same `AIObjectiveMoveItem` swap objective at `BasePriority = 75`, adds it via `ObjectiveManager.AddObjective`, and prints `sent <bot name> to [<index>] <turret> (<identifier>)` on success (or the refusal reason). |
 | `turretammo status` | Prints registered patches/hooks, pending swaps, active back-offs, and the last 10 events. |
+
+## Shared Lua API (`TurretAmmoOrders`, unstable)
+
+In singleplayer and on servers, `turretammo.lua` publishes one global table `TurretAmmoOrders` (not exposed on multiplayer clients) shared by the console commands and the picker panel. **This table is internal and unstable for other mods** — its shape may change between versions. Other mods that only need a turret's chosen ammo should read the persistent Rule R1 item tag `ammowant:<identifier>` directly.
+
+- `TurretAmmoOrders.version` — mod version string (`"0.2.0"`).
+- `TurretAmmoOrders.set(index, identifier)` -> `(ok, message)`
+- `TurretAmmoOrders.clear(index_or_all)` -> `(ok, message)`
+- `TurretAmmoOrders.send(bot_id_or_name, index)` -> `(ok, message)` (accepts an exact living player-team character ID or a console bot name query)
+- `TurretAmmoOrders.list_data()` -> `(ok, data_or_message)`
+- `TurretAmmoOrders.status_data()` -> `(ok, data)`
 
 ## How it works
 
@@ -51,7 +62,7 @@ Console commands share the exact same code path as the picker panel and remain a
 
 ## Development
 
-- Packaging & settings: `TurretAmmoOrders/ModConfig.xml`, `TurretAmmoOrders/Config/Settings.xml`, `TurretAmmoOrders/filelist.xml`.
+- Packaging & settings: `TurretAmmoOrders/ModConfig.xml`, `TurretAmmoOrders/Config/Settings.xml`, `TurretAmmoOrders/Texts/English.xml`, `TurretAmmoOrders/filelist.xml`.
 - Pure logic: `TurretAmmoOrders/Lua/TurretAmmoOrders/logic.lua` and `TurretAmmoOrders/Lua/TurretAmmoOrders/panel_model.lua` (no game globals, Lua 5.2 / MoonSharp).
 - Game glue: `TurretAmmoOrders/Lua/Autorun/turretammo.lua` (swap logic, console command, shared `TurretAmmoOrders` API) and `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` (client-only singleplayer GUI).
 - Offline tests (PUC-Rio Lua 5.4): `lua tests/run_tests.lua`

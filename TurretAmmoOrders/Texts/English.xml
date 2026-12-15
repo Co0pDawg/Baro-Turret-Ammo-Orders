@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<infotexts language="English" nowhitespace="false" translatedname="English">
+  <!-- Mod Settings page (LuaCs): <package name with each space encoded as _x0020_>.<setting>.<field> (SettingsFileParserService.cs:79,101-105). -->
+  <Turret_x0020_Ammo_x0020_Orders.PanelKey.DisplayName>Open the ammo panel</Turret_x0020_Ammo_x0020_Orders.PanelKey.DisplayName>
+  <Turret_x0020_Ammo_x0020_Orders.PanelKey.Tooltip>Opens and closes the turret ammo picker panel (singleplayer). Press Apply to save changes. The page's Reset button sets NumLock, not F6.</Turret_x0020_Ammo_x0020_Orders.PanelKey.Tooltip>
+  <Turret_x0020_Ammo_x0020_Orders.PanelKey.DisplayCategory>Picker panel</Turret_x0020_Ammo_x0020_Orders.PanelKey.DisplayCategory>
+</infotexts>
