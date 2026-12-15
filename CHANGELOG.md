@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 (Barotrauma 1.15.38.1)
+
+Slice 3a flicker & freeze fix (rules F1–F7).
+
+- Added pure resumable scan module `TurretAmmoOrders/Lua/TurretAmmoOrders/scan.lua` (listed in `TurretAmmoOrders/ModConfig.xml` at `LoadPriority="0"`): takes one `Submarine.GetItems(false)` snapshot per pass (LuaCs hands it over as a Lua table) and reads it by index, budgets each think with `os.clock()` (~2 ms steady / ~6 ms first scan) plus item/turret caps across turret discovery, free-box counting, and turret-entry building, caches turrets/loaders for up to 30 s (invalidating on sub change or `Removed`), caches `CanBeContained(ItemPrefab)` per `(loader_id, identifier)` for the round, drops non-accepted items after reading only their identifier, and publishes counts only on pass completion (~1 s after the previous pass ended).
+- Added pure structure comparison helpers (`is_same_row_structure`, `is_same_list_structure`) to `TurretAmmoOrders/Lua/TurretAmmoOrders/panel_model.lua`.
+- Updated `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` to update existing row widgets, title, and footer in place writing only changed properties (scroll position, hover, and open dropdowns survive refreshes), defer structure rebuilds while a dropdown is open (except after a click), lay out every created `GUILayoutGroup` top-down via `Recalculate()` in the same tick on open and structure rebuilds, show `"Reading turrets..."` on first open and last known rows immediately on reopen with zero work while closed, and log `[TurretAmmoOrders] panel closed: worst step <ms> ms, <steps> steps, <items> items, <n> rebuild(s)` on close.
+- A finished scan is drawn in its own thinks (models first, then up to 4 rows each), never in the think that scanned. A structure change still rebuilds all rows in one think so no half-laid-out frame is drawn.
+- Updated `TurretAmmoOrders/Lua/Autorun/turretammo.lua` (bumped to `0.2.1` along with `TurretAmmoOrders/filelist.xml`) so panel clicks (`set`, `clear`, `send`) resolve cached turrets by ID and refresh that row immediately from published counts with zero item scans while console commands keep their own full scan and exact output; cleared all scan caches on `roundEnd` and `stop`.
+- Added F1–F7 tests in `tests/run_tests.lua` on a 3,000-item / 15-turret submarine fixture (shared loader, multi-slot railgun, no-loader hardpoint, 8+ real ammo types, tracked non-ammo proxies, 0-based C# list mock, and fake intra-frame clock); updated `README.md` and `TESTING.md`.
+
 ## 0.2.0 (Barotrauma 1.15.38.1)
 
 Slice 3a: in-game singleplayer picker panel.

@@ -284,4 +284,61 @@ function M.build_footer(last_result, events, max_events, swap_disabled)
     }
 end
 
+-- F1: two row models share one widget structure when turret id, index, show_buttons, show_send,
+-- ordered ammo identifiers, and ordered send-bot ids and labels all match.
+function M.is_same_row_structure(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    if a.turret_id ~= b.turret_id or a.index ~= b.index then
+        return false
+    end
+    if (a.show_buttons == true) ~= (b.show_buttons == true) then
+        return false
+    end
+    if (a.show_send == true) ~= (b.show_send == true) then
+        return false
+    end
+    local ab_a = a.ammo_buttons or {}
+    local ab_b = b.ammo_buttons or {}
+    local ab_len = #ab_a
+    if ab_len ~= #ab_b then
+        return false
+    end
+    for i = 1, ab_len do
+        if ab_a[i].identifier ~= ab_b[i].identifier then
+            return false
+        end
+    end
+    local sb_a = a.send_bots or {}
+    local sb_b = b.send_bots or {}
+    local sb_len = #sb_a
+    if sb_len ~= #sb_b then
+        return false
+    end
+    for i = 1, sb_len do
+        if sb_a[i].id ~= sb_b[i].id or sb_a[i].label ~= sb_b[i].label then
+            return false
+        end
+    end
+    return true
+end
+
+-- F1: two ordered row lists share one widget structure when every row matches in order.
+function M.is_same_list_structure(a_rows, b_rows)
+    if type(a_rows) ~= "table" or type(b_rows) ~= "table" then
+        return false
+    end
+    local n = #a_rows
+    if n ~= #b_rows then
+        return false
+    end
+    for i = 1, n do
+        if not M.is_same_row_structure(a_rows[i], b_rows[i]) then
+            return false
+        end
+    end
+    return true
+end
+
 return M

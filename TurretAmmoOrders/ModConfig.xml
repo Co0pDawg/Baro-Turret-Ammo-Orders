@@ -7,6 +7,7 @@
 <ModConfig>
   <Lua File="%ModDir%/Lua/TurretAmmoOrders/logic.lua" LoadPriority="0" />
   <Lua File="%ModDir%/Lua/TurretAmmoOrders/panel_model.lua" LoadPriority="0" />
+  <Lua File="%ModDir%/Lua/TurretAmmoOrders/scan.lua" LoadPriority="0" />
   <Lua File="%ModDir%/Lua/Autorun/turretammo.lua" IsAutorun="true" LoadPriority="1" />
   <Lua File="%ModDir%/Lua/Autorun/turretammo_panel.lua" IsAutorun="true" LoadPriority="2" Target="Client" />
   <Config File="%ModDir%/Config/Settings.xml" Target="Client" />
