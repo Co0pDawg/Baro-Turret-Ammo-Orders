@@ -9558,10 +9558,14 @@ end)()
     local real_controlled, real_text_manager = Character.Controlled, TextManager
     local captain = { ID = 4242, IsDead = false, IsIncapacitated = false }
     function captain:Speak(text, message_type, delay, id, min_duration)
-        shouts[#shouts + 1] = { self = self, text = text, type = message_type, delay = delay, id = id, min = min_duration }
+        shouts[#shouts + 1] = {
+            self = self, text = text, type = message_type, delay = delay, id = id, min = min_duration,
+        }
     end
     Character.Controlled = captain
-    TextManager = { Get = function(key) return { Value = key == "turretammo.ordersupdated" and "New orders!" or "" } end }
+    TextManager = {
+        Get = function(key) return { Value = key == "turretammo.ordersupdated" and "New orders!" or "" } end,
+    }
     if #kd_find("ListBox") == 0 then kd_toggle() end
     if string.find(mode_button().Text, "all of", 1, true) then mode_button().OnClicked() end
     kd_toggle()
@@ -9629,6 +9633,20 @@ end)()
     eq("O3: a round end does not shout", #shouts, 3)
     TurretAmmoOrders.announce_orders()
     eq("O3: a round end forgets the changes", #shouts, 3)
+    local real_key_hit = PlayerInput.KeyHit
+    local function press_escape(fn)
+        PlayerInput.KeyHit = function(key) return key == Keys.Escape end
+        fn()
+        PlayerInput.KeyHit = real_key_hit
+    end
+    kd_wait(3)
+    change_and_close(function()
+        press_escape(function() patches["turretammo.panel.escape"].callback(nil, {}) end)
+    end)
+    eq("O3: Escape shouts too", #shouts, 4)
+    kd_think()
+    change_and_close(function() press_escape(kd_think) end)
+    eq("O3: Escape the game did not route shouts too", #shouts, 5)
     Character.Controlled, TextManager = real_controlled, real_text_manager
     kd_roundend()
     print = real_print
