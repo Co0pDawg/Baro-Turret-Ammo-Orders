@@ -538,12 +538,18 @@ local function close_panel()
     reset_list_widget_state()
 
     if frame ~= nil then
+        -- Taken off the screen first and on its own, so a failing clean-up cannot leave the panel showing.
+        local ok_detach, detach_err = pcall(function()
+            if frame.Parent ~= nil then
+                frame.Parent.RemoveChild(frame)
+            end
+        end)
+        if not ok_detach then
+            log_panel_error("close", detach_err)
+        end
         pcall(function()
             if frame.ClearChildren ~= nil then
                 frame.ClearChildren()
-            end
-            if frame.Parent ~= nil then
-                frame.Parent.RemoveChild(frame)
             end
         end)
     end
@@ -1550,10 +1556,11 @@ local function open_panel()
             nil,
             COLOR_PANEL_BG
         )
+        -- Already attached to the screen, so known to close_panel before anything else here can fail.
+        panel_frame = frame
         frame.CanBeFocused = true
         set_all_state_colors(frame, COLOR_PANEL_BG)
         build_border_frames(frame.RectTransform, COLOR_PANEL_BORDER, 0.002, 0.003)
-        panel_frame = frame
 
         local root = GUI.LayoutGroup(
             GUI.RectTransform(Vector2(0.95, 0.94), frame.RectTransform, GUI.Anchor.Center),
@@ -1824,6 +1831,12 @@ local function on_think()
             return
         end
 
+        -- Without the Before patch the same Escape has already opened the pause menu: close the panel under it.
+        if not escape_patch_active and not was_blocked and is_escape_hit() and GUI.PauseMenuOpen == true then
+            close_panel_and_announce()
+            return
+        end
+
         if is_toggle_key_hit() and not blocked_now then
             close_panel_and_announce()
             return
@@ -1938,7 +1951,8 @@ end)
 if ok_esc then
     escape_patch_active = true
 else
-    log_line("panel Escape patch unavailable (" .. tostring(esc_err) .. "); using think fallback")
+    log_line("panel Escape patch unavailable ("
+        .. tostring(esc_err) .. "); Escape closes the panel but also opens the pause menu")
 end
 
 local ok_hooks, hook_err = pcall(function()

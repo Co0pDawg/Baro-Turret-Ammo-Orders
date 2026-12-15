@@ -2442,7 +2442,9 @@ local function handle_command_guarded(raw_args)
     end
 end
 
--- Registrations: a failure logs one line, switches behaviour off for the round and leaves vanilla behaviour.
+-- Registrations: a failure logs one line and switches swaps off until Lua restarts, leaving vanilla behaviour. After it
+-- the swap hooks (is_swap_hook) are skipped, but clean-up and the console command still register, so that
+-- `turretammo status` can show what failed.
 local registrations = {
     {
         name = "register_move_item",
@@ -2468,6 +2470,7 @@ local registrations = {
     },
     {
         name = "crew_ai_operate",
+        is_swap_hook = true,
         register = function()
             Hook.Patch(
                 "turretammo.crewaioperate.before",
@@ -2481,6 +2484,7 @@ local registrations = {
     },
     {
         name = "think",
+        is_swap_hook = true,
         register = function()
             Hook.Add("think", "turretammo.think", guarded("think", on_think, true))
         end,
@@ -2503,15 +2507,19 @@ local registrations = {
 }
 
 for _, reg in ipairs(registrations) do
-    local ok, err = pcall(reg.register)
-    if not ok then
-        patch_status[reg.name] = "FAILED: " .. tostring(err)
-        registration_failed = true
-        disabled_for_round = true
-        log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; mod is off")
-        return
+    if registration_failed and reg.is_swap_hook then
+        patch_status[reg.name] = "skipped"
+    else
+        local ok, err = pcall(reg.register)
+        if ok then
+            patch_status[reg.name] = "on"
+        else
+            patch_status[reg.name] = "FAILED: " .. tostring(err)
+            registration_failed = true
+            disabled_for_round = true
+            log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; bot swaps are off")
+        end
     end
-    patch_status[reg.name] = "on"
 end
 
 local function is_panel_round_started()
@@ -2733,4 +2741,4 @@ TurretAmmoOrders = {
     panel_refresh_row = api_panel_refresh_row,
 }
 
-log_line("loaded (v" .. VERSION .. ")")
+log_line("loaded (v" .. VERSION .. ")" .. (registration_failed and ", bot swaps are off" or ""))

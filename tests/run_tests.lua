@@ -3073,14 +3073,38 @@ do
     check("reload starts with empty events", has_line(printed, "events: none"), table.concat(printed, "\n"))
 end
 
--- Registration failure: logs one line and stops further registrations.
+-- Registration failure: swaps stay off, but the command and the API work and say what failed.
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub, fail_patch = true })
 load_autorun()
-eq("patch registration failure: prints one line", #printed, 1)
-check("patch registration failure: names crew_ai_operate and says mod is off",
-    has_line(printed, "could not register crew_ai_operate") and has_line(printed, "mod is off"),
+eq("patch registration failure: prints the failure and the load line", #printed, 2)
+check("patch registration failure: names crew_ai_operate and says swaps are off",
+    has_line(printed, "could not register crew_ai_operate") and has_line(printed, "; bot swaps are off")
+    and has_line(printed, "), bot swaps are off"),
     table.concat(printed, "|"))
 eq("patch registration failure: think hook never registered", hook_adds["think/turretammo.think"], nil)
+check("patch registration failure: clean-up hooks still registered",
+    hook_adds["stop/turretammo.stop"] ~= nil and hook_adds["roundEnd/turretammo.roundend"] ~= nil)
+;(function()
+    local function status_text()
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        commands["turretammo"].fn({ "status" })
+        print = real_print
+        return table.concat(printed, "|")
+    end
+    local text = status_text()
+    check("patch registration failure: status shows what failed", string.find(text, "(disabled)", 1, true) ~= nil
+        and string.find(text, "crew_ai_operate=FAILED: ", 1, true) ~= nil, text)
+    eq("patch registration failure: the API is there for the panel", type(TurretAmmoOrders), "table")
+    local ok_send, msg_send = TurretAmmoOrders.send("Artie", 1)
+    eq("patch registration failure: Send is refused", tostring(ok_send) .. " " .. tostring(msg_send),
+        "false mod behaviour is disabled for this round")
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
+    print = real_print
+    check("patch registration failure: swaps stay off after a round end",
+        string.find(status_text(), "(disabled)", 1, true) ~= nil)
+end)()
 
 -- require failure: logs one line and registers nothing.
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
@@ -5180,6 +5204,58 @@ end
     drawn(hook_adds["think/turretammo.panel.think"])()
     key_hits[Keys.Escape] = false
     eq("Q12: think Escape fallback closes panel without Escape patch", #screen_frame_children, 0)
+    check("Q12: the log says what Escape does without the patch",
+        has_line(printed, "Escape closes the panel but also opens the pause menu"), table.concat(printed, "|"))
+    local q12_think = hook_adds["think/turretammo.panel.think"]
+    local function q12_press_escape()
+        key_hits[Keys.Escape] = true
+        drawn(q12_think)()
+        key_hits[Keys.Escape] = false
+    end
+    setting_hit = true
+    drawn(q12_think)()
+    setting_hit = false
+    GUI.PauseMenuOpen = true
+    q12_press_escape()
+    eq("Q12: without the patch Escape closes the panel under the pause menu it opened", #screen_frame_children, 0)
+    GUI.PauseMenuOpen = false
+    setting_hit = true
+    drawn(q12_think)()
+    setting_hit = false
+    GUI.PauseMenuOpen = true
+    drawn(q12_think)()
+    q12_press_escape()
+    eq("Q12: Escape on a pause menu that was already open leaves the panel", #screen_frame_children, 1)
+    GUI.PauseMenuOpen = false
+
+    -- A build error right after the frame is on screen, or a failing clean-up, leaves nothing behind.
+    setup_panel_stubs({ client = true, is_multiplayer = false, main_sub = main_sub, characters = { q8p_alice } })
+    load_autorun()
+    load_panel()
+    local q12_frame_ctor = GUI.Frame
+    local q12_first
+    GUI.Frame = function(...)
+        if q12_first ~= nil then error("border boom") end
+        q12_first = q12_frame_ctor(...)
+        return q12_first
+    end
+    setting_hit = true
+    q12_think = hook_adds["think/turretammo.panel.think"]
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    q12_think()
+    print = real_print
+    setting_hit = false
+    GUI.Frame = q12_frame_ctor
+    check("Q12: the border error is logged", has_line(printed, "border boom"), table.concat(printed, "|"))
+    eq("Q12: an early build error leaves no box on screen", #screen_frame_children, 0)
+    setting_hit = true
+    drawn(q12_think)()
+    eq("Q12: the panel opens again after it", #screen_frame_children, 1)
+    local q12_open = screen_frame_children[1]
+    q12_open.ClearChildren = function() error("clear boom") end
+    drawn(q12_think)()
+    setting_hit = false
+    eq("Q12: a failing clean-up still takes the panel off the screen", #screen_frame_children, 0)
 
     -- Branch 4: think/roundEnd hook registration fails -> calls on_stop and removes both panel patches.
     setup_panel_stubs({
