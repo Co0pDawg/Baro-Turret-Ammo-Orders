@@ -2266,6 +2266,48 @@ do
         eq("N5: another bot at the gun does not end a running swap", mv_other.Abandon, false)
         round_end_hook()
 
+        -- Choosing another type in the moment after a new order, before the bot has changed over: abandoning the move
+        -- there would make the old objective dismiss the new order.
+        local _, mv_set = start_swap(762.0)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        check("N5: the swap is off when the type changes", has_line(printed, "swap abandoned (set)"),
+            table.concat(printed, "|"))
+        eq("N5: the move of a replaced order that still runs is not abandoned", mv_set.Abandon, false)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+        local _, mv_set_live = start_swap(765.0)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        eq("N5: under a standing order it is", mv_set_live.Abandon, true)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+
+        -- A bot that died does not take the swap along, and the old box is stored only when it is usable.
+        local _, mv_dead = start_swap(767.0)
+        order = operate(coil_comp)
+        sort()
+        gunner.IsDead = true
+        poll(768.5)
+        gunner.IsDead = false
+        check("N5: a dead bot's swap is not carried over", mv_dead.Abandon == true
+            and constructed_moves[#constructed_moves] == mv_dead)
+        round_end_hook()
+        local contained_saved = coil_loader.ContainedItems
+        for _, condition in ipairs({ 0, 60 }) do
+            local _, mv_store = start_swap(768.0 + condition / 100)
+            local old_box = make_ammo_box(398, "coilgunammobox", condition, main_sub, 10, 0)
+            old_box.Container = coil_loader
+            coil_loader.ContainedItems = { old_box }
+            order = operate(coil_comp)
+            sort()
+            gunner_tick(coil_comp, order)
+            check("N5: moved over", constructed_moves[#constructed_moves] ~= mv_store)
+            eq("N5: old box stored at condition " .. condition,
+                constructed_moves[#constructed_moves].StoreRemovedItems, condition > 0)
+            coil_loader.ContainedItems = contained_saved
+            round_end_hook()
+        end
+
         -- An emergency (find safety) takes over for a while: the order still stands, so the swap waits.
         local _, mv_safety = start_swap(770.0)
         rawset(mgr, "CurrentObjective", make_operate_objective(gunner))

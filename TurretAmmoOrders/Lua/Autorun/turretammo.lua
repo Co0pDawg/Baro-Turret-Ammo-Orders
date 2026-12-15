@@ -133,13 +133,18 @@ local function read_objective_flags(obj)
     return completed, abandoned
 end
 
+local is_parent_replaced -- set below, next to is_parent_current
+
 local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude_box)
     local entry = state.pending[turret_id]
     if entry == nil then
         return nil
     end
     local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
-    if entry.objective ~= nil and not obj_completed and not obj_abandoned then
+    -- A replaced objective that still runs would dismiss the new order if its move were abandoned; the game drops both
+    -- at its next sort (up to 1 s).
+    if entry.objective ~= nil and not obj_completed and not obj_abandoned
+        and not is_parent_replaced(entry.parent_objective) then
         pcall(function()
             entry.objective.Abandon = true
         end)
@@ -993,6 +998,12 @@ local function is_parent_current(parent)
     return current == parent
 end
 
+-- After a new order the bot runs the old objective until its next sort (up to 1 s). Abandoning a move inside it then
+-- makes it dismiss the new order, because AIObjectiveManager.DismissSelf matches by order type only.
+function is_parent_replaced(parent)
+    return parent ~= nil and is_parent_live(parent) == false and is_parent_current(parent) == true
+end
+
 -- What can be known about the parent when a swap begins on it: only a parent that was a live order or the bot's
 -- current objective then can be judged orphaned later.
 local function note_parent(entry)
@@ -1015,9 +1026,7 @@ local function is_pending_attached(entry)
         if not is_objective_in_collection(subs, entry.objective) then
             return false
         end
-        -- After a new order the bot runs the old objective until its next sort (up to 1 s). Until then the swap is
-        -- left alone: abandoning it would make the old objective dismiss the new order (AIObjectiveManager.DismissSelf
-        -- matches by order type only).
+        -- A replaced parent that still runs is left alone until the bot has changed over (is_parent_replaced).
         if entry.parent_was_known == true and is_parent_live(entry.parent_objective) == false
             and is_parent_current(entry.parent_objective) ~= true then
             return false

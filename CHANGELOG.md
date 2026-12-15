@@ -2,7 +2,7 @@
 
 ## 0.4.1 (Barotrauma 1.15.38.1)
 
-- **Swap survives a new order (N5):** when a gunner got an order again while swapping (KAIO's auto orders do this), the swap could hang on the old order until its 60 s timeout, with the box in the bot's hands. The swap now goes on under the new order, with the same box, within about a second of the bot taking up that order. If the new order is for something else, the swap ends and the gun is free for another gunner. F3 logs `swap goes on under a new order`.
+- **Swap survives a new order (N5):** when a gunner got an order again while swapping (KAIO's auto orders do this), the swap could hang on the old order until its 60 s timeout, with the box in the bot's hands. The swap now goes on under the new order, with the same box, within about a second of the bot taking up that order. If the new order is for another gun, the swap ends and the first gun is free for another gunner. F3 logs `swap goes on under a new order`.
 
 ## 0.4.0 (Barotrauma 1.15.38.1)
 
