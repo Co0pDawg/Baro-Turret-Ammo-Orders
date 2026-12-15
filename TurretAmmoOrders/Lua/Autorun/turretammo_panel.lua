@@ -34,6 +34,10 @@ local api = TurretAmmoOrders
 local PREFIX = "[TurretAmmoOrders] "
 local PACKAGE_NAME = "Turret Ammo Orders"
 local SETTING_NAME = "PanelKey"
+-- O2: header button texts: what a click on an ammo icon changes.
+local MODE_ONE_TEXT = "Change: this turret"
+local MODE_TYPE_TEXT = "Change: all of this type"
+local MODE_TOOLTIP = "Choose whether an ammo icon changes only its own turret or every turret of the same type."
 local PAUSE_SETTING_NAME = "PauseOnOpen"
 local TITLE_DEFAULT = "Turret Ammo Orders"
 local TITLE_KEY_NOTE = "key setting unavailable: using F6"
@@ -614,10 +618,13 @@ end
 
 local refresh_after_click
 
+-- O2: true while a click on an ammo icon changes every turret of that type; kept until the game or Lua restarts.
+local is_type_mode = false
+
 -- Q3 & F5: an API throw on a click logs one line, shows "<action> error: <first line>" in the footer,
 -- keeps the panel open, and refreshes that row in the same tick with no item scan.
 local function run_action(context, turret_id, fn)
-    local ok_call, action_ok, message = pcall(fn)
+    local ok_call, action_ok, message, changed_ids = pcall(fn)
     if not ok_call then
         local first = log_panel_error(context, action_ok)
         last_result = context .. " error: " .. first
@@ -626,7 +633,7 @@ local function run_action(context, turret_id, fn)
     elseif action_ok == false then
         last_result = context .. " failed"
     end
-    local ok_ref, ref_err = pcall(refresh_after_click, turret_id)
+    local ok_ref, ref_err = pcall(refresh_after_click, turret_id, ok_call and changed_ids or nil)
     if not ok_ref then
         handle_gui_failure("refresh after " .. context, ref_err)
     end
@@ -762,7 +769,11 @@ local function build_tile_widget(parent_rt, spec, tile_layout, row_index, row_tu
     -- Reads widget.is_chosen dynamically so in-place toggles stay accurate without a rebuild.
     btn.OnClicked = function()
         local opts = row_turret_id ~= nil and { turret_id = row_turret_id } or nil
-        if widget.is_chosen then
+        if is_type_mode and row_turret_id ~= nil then
+            run_action("set type", row_turret_id, function()
+                return api.toggle_type(row_turret_id, ammo_id)
+            end)
+        elseif widget.is_chosen then
             run_action("clear", row_turret_id, function()
                 return api.clear(row_index, opts)
             end)
@@ -1412,7 +1423,7 @@ local function apply_list_data(ok_list, list_res, force, priority_turret_id)
     apply_list_state("rows", rows, nil, force, priority_turret_id)
 end
 
-refresh_after_click = function(turret_id)
+refresh_after_click = function(turret_id, changed_ids)
     if panel_frame == nil or list_box == nil then
         return
     end
@@ -1422,6 +1433,12 @@ refresh_after_click = function(turret_id)
     pending_apply = nil
     read_status()
     last_result_seq = last_event_seq or 0
+    -- O2: the other changed rows first; they are drawn in later thinks, the clicked row in this one.
+    for _, id in ipairs(changed_ids or {}) do
+        if id ~= turret_id then
+            api.panel_refresh_row(id)
+        end
+    end
     local ok_list, list_res = api.panel_refresh_row(turret_id)
     if ok_list and list_res == nil then
         apply_list_state("reading", nil, READING_TEXT, true)
@@ -1548,7 +1565,7 @@ local function open_panel()
 
         local initial_title = panel_title()
         title_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(0.56, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.36, 1.0), header.RectTransform),
             initial_title,
             COLOR_TEXT_MAIN,
             GUI.Style.SubHeadingFont or GUI.Style.Font,
@@ -1559,9 +1576,39 @@ local function open_panel()
         title_block.OverflowClip = true
         shown_title = initial_title
 
+        local mode_btn = GUI.Button(
+            GUI.RectTransform(Vector2(0.23, 0.88), header.RectTransform, GUI.Anchor.CenterLeft),
+            "",
+            GUI.Alignment.Center,
+            nil,
+            COLOR_CLOSE_BG
+        )
+        mode_btn.ToolTip = MODE_TOOLTIP
+        mode_btn.Font = GUI.Style.SmallFont or GUI.Style.Font
+        mode_btn.HoverColor = COLOR_CLOSE_HOVER
+        mode_btn.PressedColor = COLOR_CLOSE_PRESSED
+        mode_btn.TextColor = COLOR_TEXT_MAIN
+        mode_btn.HoverTextColor = COLOR_TEXT_MAIN
+        mode_btn.SelectedTextColor = COLOR_TEXT_MAIN
+        mode_btn.TextBlock.PressedTextColor = COLOR_TEXT_MAIN
+        local mode_borders = build_border_frames(mode_btn.RectTransform, COLOR_PANEL_BORDER, 0.012, 0.05)
+        local function show_mode()
+            mode_btn.Text = is_type_mode and MODE_TYPE_TEXT or MODE_ONE_TEXT
+            local bg = is_type_mode and COLOR_TILE_CHOSEN_BG or COLOR_CLOSE_BG
+            mode_btn.Color = bg
+            mode_btn.SelectedColor = bg
+            set_border_color(mode_borders, is_type_mode and COLOR_CHOSEN_BORDER or COLOR_PANEL_BORDER)
+        end
+        show_mode()
+        mode_btn.OnClicked = function()
+            is_type_mode = not is_type_mode
+            show_mode()
+            return true
+        end
+
         -- M7: header legend naming both marks ("Your choice" orange outline, "Loaded now" green bar).
         local legend_group = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(0.36, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.33, 1.0), header.RectTransform),
             true,
             GUI.Anchor.CenterLeft
         )

@@ -1915,7 +1915,8 @@ local function api_set(index, raw_identifier, opts)
                 if other_loader == nil or is_entity_removed(other_loader) then
                     other_loader = find_loader(other_turret, nil)
                 end
-                if other_loader ~= nil and is_same_entity(other_loader, loader_item) then
+                local is_in_group = type(opts.group) == "table" and opts.group[other_rec.id] == true
+                if not is_in_group and other_loader ~= nil and is_same_entity(other_loader, loader_item) then
                     local other_wanted = get_wanted_ammo(other_turret)
                     if other_wanted ~= nil and other_wanted ~= identifier then
                         return false, string.format(
@@ -2049,6 +2050,77 @@ end
 local function cmd_clear(parsed)
     local _, message = api_clear(parsed.all and "all" or parsed.index)
     log_line(message)
+end
+
+-- O2: the cached turrets of the clicked one's type (same item identifier) that have a single-slot loader accepting
+-- this ammo, as { id, index } in row order plus a set of their ids. The clicked turret comes first.
+local function find_type_group(clicked, clicked_index, turret_cache, ammo_prefab)
+    local group = { { id = clicked.id, index = clicked_index } }
+    local ids = { [clicked.id] = true }
+    local type_id = item_identifier(clicked.item)
+    for i = 1, turret_cache.count do
+        local rec = turret_cache.turrets[i]
+        if rec.id ~= nil and not ids[rec.id] and rec.item ~= nil and not is_entity_removed(rec.item)
+            and item_identifier(rec.item) == type_id and rec.capacity == 1 and rec.loader_container ~= nil
+            and can_loader_contain(rec.loader_container, ammo_prefab) then
+            group[#group + 1] = { id = rec.id, index = i }
+            ids[rec.id] = true
+        end
+    end
+    return group, ids
+end
+
+-- O2: one click for every turret of a type. Sets the type on all of them; when all already have it, clears it on all.
+-- Returns ok, message and the list of turret ids whose rows need a refresh.
+local function api_toggle_type(turret_id, raw_identifier)
+    local clicked, clicked_index, turret_cache, resolve_err = resolve_cached_turret_for_click(turret_id)
+    if clicked == nil then
+        return false, resolve_err
+    end
+    local identifier = logic.normalize_identifier(raw_identifier)
+    local prefab = identifier ~= nil and find_item_prefab(identifier) or nil
+    if prefab == nil then
+        return false, "unknown item identifier: " .. tostring(raw_identifier)
+    end
+    local type_name = item_display_name(clicked.item)
+    local group, ids = find_type_group(clicked, clicked_index, turret_cache, prefab)
+    local row_ids, changed, first_error, failed = {}, 0, nil, 0
+    for i, member in ipairs(group) do
+        row_ids[i] = member.id
+        local rec = turret_cache.turrets_by_id[member.id].record
+        if get_wanted_ammo(rec.item) ~= identifier then
+            local ok, message = api_set(member.index, identifier, { turret_id = member.id, group = ids })
+            if ok then
+                changed = changed + 1
+            else
+                failed = failed + 1
+                first_error = first_error or message
+            end
+        end
+    end
+    local failed_note = failed > 0 and string.format("; %d not changed: %s", failed, tostring(first_error)) or ""
+    if changed > 0 then
+        return true, string.format("set %d x %s -> %s%s", changed, type_name, identifier, failed_note), row_ids
+    end
+    if get_wanted_ammo(clicked.item) ~= identifier then
+        return false, first_error, row_ids
+    end
+    local cleared = 0
+    for _, member in ipairs(group) do
+        local rec = turret_cache.turrets_by_id[member.id].record
+        if get_wanted_ammo(rec.item) == identifier then
+            local ok, message = api_clear(member.index, { turret_id = member.id })
+            if ok then
+                cleared = cleared + 1
+            else
+                first_error = first_error or message
+            end
+        end
+    end
+    if cleared == 0 then
+        return false, first_error, row_ids
+    end
+    return true, string.format("cleared %d x %s (was %s)", cleared, type_name, identifier), row_ids
 end
 
 -- Behaviour 6, Q8 & F5: turretammo send <bot name> <turret index> (panel passes exact character id + turret_id).
@@ -2593,6 +2665,7 @@ TurretAmmoOrders = {
     clock = os.clock,
     set = api_set,
     clear = api_clear,
+    toggle_type = api_toggle_type,
     send = api_send,
     list_data = api_list_data,
     status_data = api_status_data,

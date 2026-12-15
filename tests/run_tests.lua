@@ -9151,7 +9151,7 @@ end)()
 
     -- Verify every child of every tile has CanBeFocused = false!
     local all_tiles = kd_find("Button", function(w)
-        return w.Text ~= "X" and w.Text ~= "Send"
+        return w.Text ~= "X" and w.Text ~= "Send" and string.sub(tostring(w.Text), 1, 8) ~= "Change: "
     end)
     check("M4: Knuckle Duster rendered 17 tiles total", #all_tiles == 17, tostring(#all_tiles))
     local all_children_unfocused = true
@@ -9439,6 +9439,97 @@ end)()
     kd_wait(3)
     kd_wait(retry_seconds() + 3)
     eq("retry: Send is offered again once the first box may be tried", tube_status(), "Send a bot: Explosive Torpedo")
+
+    -- O2: type mode. One click sets every Depth Charge Tube, the next one clears them all.
+    local function mode_button()
+        return kd_find("Button", function(w) return string.sub(tostring(w.Text), 1, 8) == "Change: " end)[1]
+    end
+    local function nuke_tiles()
+        return kd_find("Button", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+        end)
+    end
+    local function dc_wants(tag)
+        return tostring(kd_dc1.HasTag("ammowant:" .. tag)) .. "|" .. tostring(kd_dc2.HasTag("ammowant:" .. tag))
+    end
+    local function orange_nukes()
+        local n = 0
+        for _, tile in ipairs(nuke_tiles()) do
+            if tile.Children[#tile.Children].Color.R == 240 then n = n + 1 end
+        end
+        return n
+    end
+    commands["turretammo"].fn({ "clear", "4" })
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(2)
+    eq("O2: starts by changing one turret", mode_button().Text, "Change: this turret")
+    nuke_tiles()[1].OnClicked()
+    eq("O2: with the mode off only the clicked turret changes", dc_wants("nucleardepthcharge"), "true|false")
+    local tag_of_swarm = kd_swarm.HasTag("ammowant:swarm_he")
+    mode_button().OnClicked()
+    eq("O2: button shows the mode", mode_button().Text, "Change: all of this type")
+    nuke_tiles()[1].OnClicked()
+    eq("O2: a click on a choice only one turret has gives it to all", dc_wants("nucleardepthcharge"), "true|true")
+    check("O2: footer says how many changed",
+        string.find(kd_footer_text(), "set 1 x Depth Charge Tube -> nucleardepthcharge", 1, true) ~= nil,
+        kd_footer_text())
+    kd_step_draw()
+    eq("O2: both rows show the orange border without a new count", orange_nukes(), 2)
+    eq("O2: other turret types keep their choice", kd_swarm.HasTag("ammowant:swarm_he"), tag_of_swarm)
+    kd_toggle()
+    kd_toggle()
+    eq("O2: the mode survives closing the panel", mode_button().Text, "Change: all of this type")
+    nuke_tiles()[2].OnClicked()
+    eq("O2: a click on a choice every turret has clears it on all", dc_wants("nucleardepthcharge"), "false|false")
+    check("O2: footer says how many were cleared",
+        string.find(kd_footer_text(), "cleared 2 x Depth Charge Tube", 1, true) ~= nil, kd_footer_text())
+    kd_step_draw()
+    eq("O2: both rows lose the orange border", orange_nukes(), 0)
+    nuke_tiles()[2].OnClicked()
+    eq("O2: a click sets every turret of the type", dc_wants("nucleardepthcharge"), "true|true")
+    mode_button().OnClicked()
+    nuke_tiles()[2].OnClicked()
+    eq("O2: with the mode off again one click clears one turret", dc_wants("nucleardepthcharge"), "true|false")
+
+    -- O2: a turret of the type that cannot take the ammo is left out; a shared loader inside the group is no conflict.
+    local toggle = TurretAmmoOrders.toggle_type
+    local dc1_links, dc2_links = kd_dc1.linkedTo, kd_dc2.linkedTo
+    kd_dc2.linkedTo = dc1_links
+    kd_wait(40)
+    commands["turretammo"].fn({ "set", "5", "nucleardepthcharge" })
+    local ok_shared = toggle(kd_dc1.ID, "depthcharge")
+    eq("O2: turrets of one type sharing a loader change together", ok_shared, true)
+    eq("O2: both sharing turrets want the new type", dc_wants("depthcharge"), "true|true")
+    kd_dc2.linkedTo = kd_torp.linkedTo
+    kd_wait(40)
+    local _, msg_left_out = toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a turret that cannot take the ammo is not reported as a failure", msg_left_out,
+        "set 1 x Depth Charge Tube -> nucleardepthcharge")
+    eq("O2: a turret whose loader refuses the ammo is left alone",
+        dc_wants("nucleardepthcharge") .. " " .. dc_wants("depthcharge"), "true|false false|true")
+    local ok_again, msg_again = toggle(kd_dc1.ID, "nucleardepthcharge")
+    check("O2: it does not stop the rest from being cleared",
+        ok_again == true and string.find(msg_again, "cleared 1 x ", 1, true) ~= nil, tostring(msg_again))
+    kd_dc2.linkedTo = dc2_links
+    local dc2_container = kd_dc2_loader.GetComponentString("ItemContainer")
+    dc2_container.Capacity = 2
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(40)
+    toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a multi-slot turret of the type is left alone", dc_wants("nucleardepthcharge"), "true|false")
+    dc2_container.Capacity = 1
+    local ok_unknown, msg_unknown = toggle(kd_dc1.ID, "no_such_ammo")
+    eq("O2: unknown ammo refused", tostring(ok_unknown) .. " " .. tostring(msg_unknown),
+        "false unknown item identifier: no_such_ammo")
+    eq("O2: unknown turret refused", toggle(123456, "depthcharge"), false)
+
+    -- O2: a turret of another type on the same loader that wants something else still blocks the change.
+    kd_torp.linkedTo = dc1_links
+    kd_wait(40)
+    commands["turretammo"].fn({ "clear", "5" })
+    local ok_blocked, msg_blocked = toggle(kd_dc1.ID, "depthcharge")
+    check("O2: one blocked turret does not stop the others and is reported", ok_blocked == true
+        and string.find(msg_blocked, "1 not changed: loader ", 1, true) ~= nil, tostring(msg_blocked))
     kd_roundend()
     print = real_print
 end)()
