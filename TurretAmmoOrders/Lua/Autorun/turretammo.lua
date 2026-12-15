@@ -1892,14 +1892,14 @@ local function note_order_change(turret_id, before, after)
 end
 
 -- O3: the player's own character calls out new ammo orders, once for all clicks since the last call. Silent when the
--- clicks cancelled each other out, or when no character able to act is controlled.
+-- clicks cancelled each other out, when swaps are off, or when no character able to act is controlled.
 local function api_announce_orders()
     local is_changed = false
     for _, change in pairs(order_changes) do
         is_changed = is_changed or change.before ~= change.after
     end
     order_changes = {}
-    if not is_changed then
+    if not is_changed or disabled_for_round then
         return false
     end
     local ok, err = pcall(function()

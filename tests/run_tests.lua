@@ -9719,6 +9719,15 @@ end)()
     eq("O3: a round end does not shout", #shouts, 3)
     TurretAmmoOrders.announce_orders()
     eq("O3: a round end forgets the changes", #shouts, 3)
+    kd_wait(3)
+    kd_toggle()
+    nuke_tiles()[1].OnClicked()
+    local kd_core_patch = patches["turretammo.crewaioperate.before"].callback
+    kd_core_patch(setmetatable({}, { __index = function() error("crew boom") end }), {})
+    eq("O3: an error in the swap hook turned swaps off", select(2, TurretAmmoOrders.status_data()).mode, "disabled")
+    kd_toggle()
+    eq("O3: no shout while swaps are off", #shouts, 3)
+    hook_adds["roundEnd/turretammo.roundend"]()
     captain.Speak = function(_, text) shouts[#shouts + 1] = { text = text } end
     local before_count = #shouts
     kd_wait(3)
