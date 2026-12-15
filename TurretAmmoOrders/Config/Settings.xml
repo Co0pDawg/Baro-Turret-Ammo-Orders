@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Turret Ammo Orders page in Settings > Mod Settings (LuaCs). Shape: SettingsFileParserService.cs:72-109. -->
+<Configuration>
+  <Settings>
+    <Setting Name="PanelKey" Type="control" Value="F6" />
+    <Setting Name="PauseOnOpen" Type="bool" Value="false" />
+  </Settings>
+</Configuration>

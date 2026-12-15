@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LuaCs mod config, read by path (ModConfigService.cs:135-140), so filelist.xml does not list it.
+     With this file LuaCs no longer scans Lua/Autorun (ModConfigService.cs:98-103), so every Lua file is listed.
+     Load order is by LoadPriority: pure modules first (0), shared swap logic/API next (1), client picker panel
+     last (2). The panel script and Mod Settings file are client-only: the "control" setting type exists only on
+     the client (LuaScriptManagementService.cs:423-426). -->
+<ModConfig>
+  <Lua File="%ModDir%/Lua/TurretAmmoOrders/logic.lua" LoadPriority="0" />
+  <Lua File="%ModDir%/Lua/TurretAmmoOrders/panel_model.lua" LoadPriority="0" />
+  <Lua File="%ModDir%/Lua/TurretAmmoOrders/scan.lua" LoadPriority="0" />
+  <Lua File="%ModDir%/Lua/Autorun/turretammo.lua" IsAutorun="true" LoadPriority="1" />
+  <Lua File="%ModDir%/Lua/Autorun/turretammo_panel.lua" IsAutorun="true" LoadPriority="2" Target="Client" />
+  <Config File="%ModDir%/Config/Settings.xml" Target="Client" />
+</ModConfig>

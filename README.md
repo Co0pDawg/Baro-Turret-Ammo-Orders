@@ -1,2 +1,77 @@
-# Baro-Turret-Ammo-Orders
-Barotrauma mod: pick a turret's ammo type and crew bots swap the loader to it
+# Turret Ammo Orders
+
+**Turret Ammo Orders** is a standalone MIT Barotrauma mod (Lua only, through LuaCsForBarotrauma; no C# required). Set a wanted ammo type on a turret and crew bots swap its loader's box straight away — pulling any part-used box, storing it, and loading the chosen type.
+
+Drive choices, clears, and sends from the in-game **picker panel** (**F6** by default, singleplayer) or from the `turretammo` F3 console command.
+
+## Requirements
+
+- Barotrauma **1.15.38.1**
+- **LuaCsForBarotrauma** (Workshop id 2559634234), enabled. No C# scripting is needed ("Enable CSharp" can stay off).
+- Runs in **singleplayer** (swap logic + picker panel) and on a **server** (swap logic + console command). On a multiplayer client neither the swap logic nor the panel registers anything and nothing errors.
+
+## Install
+
+1. Copy (or link) the `TurretAmmoOrders` folder into `<Barotrauma install>\LocalMods\TurretAmmoOrders`.
+2. In the main menu, go to **Settings -> Mods**, enable **LuaCsForBarotrauma** and **Turret Ammo Orders**.
+3. Start or load a singleplayer round. The F3 console prints `[TurretAmmoOrders] loaded (v0.2.2)` and `[TurretAmmoOrders] panel ready`.
+
+## In-game picker panel (singleplayer)
+
+- **Open / close:** press **F6** (rebindable under **Settings -> Mod Settings -> Turret Ammo Orders -> Open the ammo panel** (`PanelKey`); press **Apply** for changes to take effect — note that LuaCs's Mod Settings **Reset** button sets control bindings to `NumLock`, not `F6`). **Esc** or the **Close** button closes the panel. The game keeps running unless **Pause the game while the panel is open** (`PauseOnOpen`, off by default) is ticked on the same settings page: then opening pauses and closing unpauses, and bots start on your choices once it closes. The key does nothing while typing in a text box, in a blocking menu, or outside a round. If the Mod Settings key is unavailable, the panel falls back to **F6** and shows `(key setting unavailable: using F6)` in its title.
+- **Rows:** one row per turret on the main submarine (same order as `turretammo list`), showing the turret name, loader state (`loaded: <ammo display name> <pct>%`, `empty`, `no loader`, or `multi-slot: not yet`), current choice, who mans the turret (bot name, `player`, or `unmanned`), and swap state (`swapping: <bot>`, `paused <n> s`, or blank).
+- **Ammo buttons & Clear:** single-slot loaders show one button per accepted ammo type aboard (`<display name> x<count>`, boxes outside loaders with `Condition > 0`), marking the chosen type with `* `. A chosen type with none aboard still shows as `* <display name> x0`. Click any ammo button to set the choice, or **Clear** to remove it. Multi-slot loaders show no buttons.
+- **Send:** when a single-slot turret has no bot gunner and its loader does not hold the chosen type, a dropdown of living player-team bots (selected by character ID, with duplicate names labelled `Name`, `Name (2)`, ...) and a **Send** button appear on that row. **Send** is disabled while a swap is pending or the turret is backed off, or when no living bots exist.
+- **Feedback & refresh:** the footer displays the last action result (plus ` | swap logic disabled this round` if swap logic is disabled) and the last 5 events. First open shows `Reading turrets...` until the first budgeted scan completes; reopening in the same round shows the last known rows immediately. While open, scans are spread across thinks (aiming for ~2 ms steady / ~6 ms first scan, identifier-first box filtering, turrets cached up to 30 s); a finished scan is then drawn in separate thinks, up to 4 rows each, updating existing widgets in place (writing only changed properties so scroll position, hover, and an open dropdown survive); structure changes wait while a dropdown is open (except after a click) and lay out created layout groups top-down via `Recalculate()` in the same tick. Panel clicks resolve the turret from cache with no item scan and update that row in the same tick. Closing the panel stops any unfinished pass (zero work while closed) and logs `[TurretAmmoOrders] panel closed: worst step <ms> ms, <n> steps, <m> items, <k> rebuild(s)`. An API error on a click stays visible in the footer without closing the panel; a GUI build/refresh error closes the panel, logs one rate-limited `[TurretAmmoOrders]` line, carries the error's first line to the next open, and leaves console commands and bot swaps working.
+
+## Console commands (`turretammo`)
+
+Console commands run the same checks and swap logic as the picker panel and remain available as a fallback (and on servers); the panel uses its last completed scan count, while the console scans fresh:
+
+| Command | What it does |
+|---|---|
+| `turretammo list` | Lists each turret on the main submarine with its index, name, loader (`multi-slot: not yet` for capacity > 1), loaded identifier and condition, wanted identifier, and usable ammo aboard outside turret loaders (`identifier x count`). |
+| `turretammo set <index> <identifier>` | Validates that `<identifier>` is accepted by that turret's loader, refuses if another turret sharing the same loader wants a different type, and writes tag `ammowant:<identifier>` (Rule R1) onto the turret item (replaces any previous `ammowant:` tag; on a multi-slot loader this stores a choice that stays inactive until slice 2). |
+| `turretammo clear <index\|all>` | Removes the `ammowant:` tag from one turret or all turrets on the main sub (`clear all` releases pending swaps only for turrets whose tag it cleared plus removed turrets). |
+| `turretammo send <bot name> <turret index>` | Test aid for unmanned turrets: matches living player-team bots by exact case-insensitive name, then unique prefix, builds the same `AIObjectiveMoveItem` swap objective at `BasePriority = 75`, adds it to the bot's `ObjectiveManager.Objectives`, and prints `sent <bot name> to [<index>] <turret> (<identifier>)` on success (or the refusal reason). |
+| `turretammo status` | Prints registered patches/hooks, pending swaps, active back-offs, and the last 10 events. |
+
+## Shared Lua API (`TurretAmmoOrders`, unstable)
+
+In singleplayer and on servers, `turretammo.lua` publishes one global table `TurretAmmoOrders` (not exposed on multiplayer clients) shared by the console commands and the picker panel. **This table is internal and unstable for other mods** — its shape may change between versions. Other mods that only need a turret's chosen ammo should read the persistent Rule R1 item tag `ammowant:<identifier>` directly.
+
+- `TurretAmmoOrders.version` — mod version string (`"0.2.2"`).
+- `TurretAmmoOrders.clock` — real intra-frame clock function (defaults to `os.clock`).
+- `TurretAmmoOrders.set(index, identifier[, opts])` -> `(ok, message)` (optional `{ turret_id }` uses cached turret with no full scan)
+- `TurretAmmoOrders.clear(index_or_all[, opts])` -> `(ok, message)`
+- `TurretAmmoOrders.send(bot_id_or_name, index[, opts])` -> `(ok, message)` (accepts an exact living player-team character ID or a console bot name query)
+- `TurretAmmoOrders.list_data()` -> `(ok, data_or_message)`
+- `TurretAmmoOrders.status_data()` -> `(ok, data)`
+- `TurretAmmoOrders.panel_step([on_before_build_entries])`, `panel_snapshot()`, `panel_pause()`, `panel_refresh_row(turret_id)` — internal resumable scan and cached-row helpers used by the picker panel.
+
+## How it works
+
+- **Rule R1 (wanted tag):** stored on the turret item as a single item tag `ammowant:<ammo prefab identifier>`. Setting replaces; clearing removes. Saved with the submarine and campaign; any mod can read it.
+- **Single-slot loaders only (slice 1):** coilgun, chaingun, flak cannon, pulse laser, depth charge (`depthchargeloader`) and legacy single-slot railgun loaders (`Forward` / `Rear Railgun Loader`) are capacity 1 and are acted on. Loader selection picks the turret itself when tagged `turretammosource` with an `ItemContainer`, else the first linked `ItemContainer`; for bots (gunner and `send`), it skips loaders failing `IsInteractable(character)` or in `AIController.IgnoredItems` (matching `Turret.CrewAIOperate`), while `list` and `set` use the unfiltered pick. Multi-slot loaders (e.g. modern railgun `railgunloadersmall`, capacity 6) are marked `multi-slot: not yet` in `turretammo list`, and `set` stores a choice that stays inactive until slice 2. `set` refuses conflicting wanted types on two turrets sharing one loader.
+- **Candidate box selection:** matches the wanted prefab identifier, `Condition > 0`, on the turret's submarine, accepted by the loader (`CanBeContained`), not ignored by AI for that bot, not inside any turret loader (including untagged legacy loaders), not in a living character's inventory other than the bot's, not reserved by another turret's pending swap, and not excluded on that turret by a recent abandon/timeout (180 s unpaused, cleared on `set`/`clear`). Picks highest `Condition`, then nearest to the loader.
+- **Gunner swap:** `Hook.Patch` Before on `Turret.CrewAIOperate` injects an `AIObjectiveMoveItem` sub-objective (`Equip = true`, `RemoveExistingWhenNecessary = true`, `RemoveExistingMax = 1`, and `StoreRemovedItems = true` only when the replaced box has `Condition > 0`; empty boxes are dropped as vanilla does) when a player-team bot mans a turret that needs a swap and `objective.SubObjectives` is empty. Objective construction is wrapped in `pcall` (logs once and backs off 30 s without disabling the mod).
+- **Guards & failure safety:** timeout, back-off, caches and box exclusions run on an unpaused mod clock (the clock stands still while the game is paused). Needs-swap decisions are cached per turret and bot (1 s normally; 5 s when no candidate exists); on the main submarine, a gunner reads candidate boxes from the shared budgeted scan (fresh within 2 s, stepped across core `think` ticks while the panel is closed) so `CrewAIOperate` never runs a whole-sub scan in one frame, while turrets off the main submarine keep direct search comparing prefab identifier before any component or tag lookup. One swap objective per turret at a time across gunner and `send` paths, and `send` refuses while that bot has any pending swap (gunner or `send`) or another active top-level `AIObjectiveMoveItem`. Every drop path (timeout, `set` to another type, `clear`, `clear all`, `roundEnd`, LuaCs `stop`, round-disable, detached objective, dead/removed bot, externally satisfied loader) goes through one release path that sets `Abandon = true` unless already completed, clears pending state, and logs `[TurretAmmoOrders] swap abandoned (<reason>)`. Detached objectives, dead/removed bots, externally satisfied loaders, and completed-then-lost deliveries do not back off; objective abandon or 60 s timeout triggers a 30 s back-off and 180 s box exclusion. Every patch and hook body is wrapped in `pcall`; a registration or non-constructor runtime failure logs a rate-limited `[TurretAmmoOrders]` line, disables the mod for the round, releases pending swaps, and leaves vanilla behaviour untouched.
+
+## Known conflicts
+
+- **KAIO (Advanced AI - Smarter Bots):** its setting **"Bots load nuclear ammo"** is off by default and blocks nuclear picks even on player orders, so selecting `nuclearshell` or `nucleardepthcharge` will be refused or undone while that setting is off.
+- **KAIO loader task:** if a swap leaves a loader empty briefly, KAIO's automated loader task may refill it with the old ammo type (tracked in [TESTING.md](TESTING.md)).
+
+## Development
+
+- Packaging & settings: `TurretAmmoOrders/ModConfig.xml`, `TurretAmmoOrders/Config/Settings.xml`, `TurretAmmoOrders/Texts/English.xml`, `TurretAmmoOrders/filelist.xml`.
+- Pure logic: `TurretAmmoOrders/Lua/TurretAmmoOrders/logic.lua`, `TurretAmmoOrders/Lua/TurretAmmoOrders/panel_model.lua`, and `TurretAmmoOrders/Lua/TurretAmmoOrders/scan.lua` (no game globals, Lua 5.2 / MoonSharp).
+- Game glue: `TurretAmmoOrders/Lua/Autorun/turretammo.lua` (swap logic, console command, shared `TurretAmmoOrders` API) and `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` (client-only singleplayer GUI).
+- Offline tests (PUC-Rio Lua 5.4): `lua tests/run_tests.lua`
+- Offline tests (MoonSharp): `pwsh -NoProfile -File tools/run_moonsharp.ps1`
+- Lint: `luacheck --config tests/.luacheckrc TurretAmmoOrders/Lua tests/run_tests.lua`
+- Coding standards: [STANDARDS.md](STANDARDS.md). In-game test script: [TESTING.md](TESTING.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
