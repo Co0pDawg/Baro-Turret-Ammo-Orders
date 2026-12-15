@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 (Barotrauma 1.15.38.1)
+
+Icon-menu picker panel and offline benchmark (rules M1–M12).
+
+- **M1 (loader-filtered rows):** the picker panel now lists only turrets whose loader was found with an `ItemContainer` (`loader_name` and `capacity >= 1`), hiding thrusters and empty hardpoints while keeping multi-slot loaders (`Multi-slot loader: not supported yet`, no icons). Console `turretammo list` and API turret indexes are unchanged and never renumbered. When every turret is filtered out, the panel shows `No turrets with an ammo loader on the main submarine.`.
+- **M2 (duplicate turret numbering & tooltip):** turrets sharing a display name get `" 1"`, `" 2"`, ... counted over the shown rows; each turret name carries a `"console index <n>"` tooltip.
+- **M3 (uniform single-line row layout):** every row uses the same height with three columns — left: name over crew (`<bot>`, `"You / a player"`, `"Unmanned"`); middle: square icon tiles; right: colour-coded status over bot picker and **Send** when offered — with text clipping/wrapping inside its box.
+- **M4 (icon tiles):** square ammo buttons for the union of types aboard, the chosen type, and the loaded type (even at `x0` spare), ordered by name, with `"x<n>"` at bottom right, type name tooltip, dimming when `x0` spare and not loaded, full size up to 7 tiles and proportional shrinking beyond 7.
+- **M5 (icon source & caching):** renders `ItemPrefab.InventoryIcon` (else `Sprite`) with the matching prefab colour via `GUI.Image` (`scaleToFit = true`, `CanBeFocused = false`, `LoadAsynchronously = true`), cached once per identifier per round; missing sprites or errors fall back to the display name as button text and log once.
+- **M6 (toggle-to-clear choice):** removes the Clear button; the chosen tile gets an orange border drawn last as thin `CanBeFocused = false` child frames, adds `"Click again to clear"` to its tooltip, and clicking the chosen tile clears the choice (`api.clear`) while clicking another sets it (`api.set`).
+- **M7 (loaded bar & header legend):** the loaded type's tile shows a green bottom bar sized to condition percent; the header includes a legend for **Your choice** and **Loaded now**.
+- **M8 (status line & Send rule):** colour-coded status in exact priority order (`No choice: bots reload as usual`, `<bot> is swapping to <ammo>`, `Retrying in <n> s`, `Ready: <ammo>`, `None aboard: <ammo>`, `Waiting for <bot>`, `Send a bot: <ammo>`); **Send** is no longer offered when none of the chosen type is aboard.
+- **M9 (one-line footer):** replaces the 5-event panel log with one line showing the last result or the newest swap event when strictly newer (tracked via monotonic `event_seq` on `status_data`), keeping `"swap logic disabled this round"`. F3 and `turretammo status` keep the full event log.
+- **M10 (in-place updates):** counts, dimming (all 5 `GUIImage` state colours), border, bar width, tooltip, crew, and status update in place without rebuilding; rebuilds occur only when rows, tiles, or bots change.
+- **M11 (offline benchmark):** added `tests/bench.lua` (3,800 items, 15 turrets) and positional/optional `<script path>` support in `tools/run_moonsharp.ps1`.
+- **M12 (docs, tests, version 0.3.0):** bumped version to `0.3.0`, made GUI test stubs strict against `baro-src`, added M1–M10 tests on the DA(V) Knuckle Duster fixture, and updated `README.md`, `TESTING.md`, and `CHANGELOG.md`.
+
 ## 0.2.3 (Barotrauma 1.15.38.1)
 
 0.2.2 review fixes and timing attribution (rules L1–L10).

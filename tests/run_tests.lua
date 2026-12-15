@@ -504,15 +504,28 @@ local constructed_moves = {}
 local printed = {}
 local registration_order = {}
 
-local function make_prefab(id, tags, name)
+local function make_prefab(id, tags, name, icon_opts)
     local tag_set = {}
     for _, t in ipairs(tags or {}) do
         tag_set[string.lower(t)] = true
+    end
+    icon_opts = icon_opts or {}
+    local inv_icon = icon_opts.inventory_icon
+    if inv_icon == nil and not icon_opts.no_inventory_icon and not icon_opts.no_sprite then
+        inv_icon = { _sprite_id = id, _kind = "inventory" }
+    end
+    local spr = icon_opts.sprite
+    if spr == nil and not icon_opts.no_sprite then
+        spr = { _sprite_id = id, _kind = "sprite" }
     end
     return {
         Identifier = { Value = id },
         Name = name ~= nil and { Value = name } or nil,
         Tags = tags or {},
+        InventoryIcon = inv_icon,
+        InventoryIconColor = icon_opts.inventory_icon_color or { R = 255, G = 255, B = 255, A = 255 },
+        Sprite = spr,
+        SpriteColor = icon_opts.sprite_color or { R = 255, G = 255, B = 255, A = 255 },
         _tag_set = tag_set,
     }
 end
@@ -903,7 +916,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.2.3)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.3.0)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -3204,87 +3217,92 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     }
 
     local rows = panel_model.build_rows(sample_list_data)
-    eq("U2: build_rows preserves turret count and order", #rows, 6)
-    eq("U2: row 1 header", rows[1].header_text, "[1] Coilgun | manned: Bob | swapping: Bob")
-    eq("U2: row 1 loader state shows real display name and pct",
-        rows[1].loader_state, "loaded: Coilgun Ammunition Box 80%")
-    eq("U2: row 1 choice text shows real display name",
-        rows[1].choice_text, "Physicorium Coilgun Ammunition Box")
-    eq("U2: row 1 manned shows bot name", rows[1].manned_text, "Bob")
-    eq("U2: row 1 swap state shows pending bot", rows[1].swap_state, "swapping: Bob")
-    check("U2: row 1 detail combines loader and choice",
-        rows[1].detail_text == "loaded: Coilgun Ammunition Box 80% | choice: Physicorium Coilgun Ammunition Box",
-        rows[1].detail_text)
+    -- M1: Turret Hardpoint (no loader) is filtered out; 5 rows remain, preserving original console indexes.
+    eq("M1: build_rows filters out no-loader hardpoint (5 of 6 shown)", #rows, 5)
+    eq("M1/M2: row 1 display_name", rows[1].display_name, "Coilgun")
+    eq("M2: row 1 name_tooltip carries console index", rows[1].name_tooltip, "console index 1")
+    eq("M3: row 1 crew_text shows bot name", rows[1].crew_text, "Bob")
+    eq("M8: row 1 status_text shows swap running",
+        rows[1].status_text, "Bob is swapping to Physicorium Coilgun Ammunition Box")
+    eq("M8: row 1 status_color is orange", rows[1].status_color, "orange")
 
-    -- U3: Coilgun has 3 buttons; chosen button marked with "* " and is_chosen=true.
-    eq("U3: coilgun show_buttons", rows[1].show_buttons, true)
-    eq("Q11: unused is_single_slot removed", rows[1].is_single_slot, nil)
-    eq("Q11: unused is_multi_slot removed", rows[1].is_multi_slot, nil)
-    eq("Q11: unused show_clear removed", rows[1].show_clear, nil)
-    eq("U3: coilgun ammo button count", #rows[1].ammo_buttons, 3)
-    eq("U3: coilgun btn 1 label", rows[1].ammo_buttons[1].label, "Coilgun Ammunition Box x3")
-    eq("U3: coilgun btn 1 not chosen", rows[1].ammo_buttons[1].is_chosen, false)
-    eq("U3: coilgun btn 2 label", rows[1].ammo_buttons[2].label, "Explosive Coilgun Ammunition Box x1")
-    eq("U3: coilgun btn 3 chosen label", rows[1].ammo_buttons[3].label, "* Physicorium Coilgun Ammunition Box x2")
-    eq("U3: coilgun btn 3 is_chosen", rows[1].ammo_buttons[3].is_chosen, true)
-    eq("U3: coilgun clear enabled", rows[1].clear_enabled, true)
+    -- M4/M6/M7: Coilgun has 3 tiles; chosen tile marked is_chosen with Clear tooltip, loaded tile has 80% bar.
+    eq("M4: coilgun show_tiles", rows[1].show_tiles, true)
+    eq("M4: coilgun tile count", #rows[1].tiles, 3)
+    eq("M4: coilgun tile 1 count_text", rows[1].tiles[1].count_text, "x3")
+    eq("M4: coilgun tile 1 tooltip", rows[1].tiles[1].tooltip, "Coilgun Ammunition Box")
+    eq("M4: coilgun tile 1 not chosen", rows[1].tiles[1].is_chosen, false)
+    eq("M7: coilgun tile 1 is_loaded", rows[1].tiles[1].is_loaded, true)
+    eq("M7: coilgun tile 1 loaded_pct", rows[1].tiles[1].loaded_pct, 80)
+    eq("M4: coilgun tile 1 not dimmed", rows[1].tiles[1].is_dimmed, false)
+    eq("M4: coilgun tile 2 count_text", rows[1].tiles[2].count_text, "x1")
+    eq("M6: coilgun tile 3 is_chosen", rows[1].tiles[3].is_chosen, true)
+    eq("M6: coilgun tile 3 chosen tooltip adds Click again to clear",
+        rows[1].tiles[3].tooltip, "Physicorium Coilgun Ammunition Box\nClick again to clear")
     -- U4: bot-manned turret never offers Send.
     eq("U4: bot-manned coilgun does NOT offer Send", rows[1].show_send, false)
 
-    -- [2] Chaingun: chosen type at x0 still shown marked; back-off formatted; unmanned offers Send.
-    eq("U2: chaingun swap text shows paused seconds", rows[2].swap_state, "paused 25 s")
-    eq("U2: chaingun manned text unmanned", rows[2].manned_text, "unmanned")
-    eq("U3: chaingun includes chosen x0 button plus 2 aboard", #rows[2].ammo_buttons, 3)
+    -- [2] Chaingun: chosen type at x0 still shown and dimmed; back-off formatted; M8: x0 aboard hides Send.
+    eq("M8: chaingun status shows Retrying in 25 s", rows[2].status_text, "Retrying in 25 s")
+    eq("M8: chaingun status color orange", rows[2].status_color, "orange")
+    eq("M3: chaingun crew_text Unmanned", rows[2].crew_text, "Unmanned")
+    eq("M4: chaingun includes chosen x0 tile plus 2 aboard", #rows[2].tiles, 3)
     local found_x0 = false
-    for _, b in ipairs(rows[2].ammo_buttons) do
+    for _, b in ipairs(rows[2].tiles) do
         if b.identifier == "chaingunammoboxphysicorium" then
             found_x0 = true
-            eq("U3: chosen x0 button label", b.label, "* Physicorium Chaingun Ammunition Box x0")
-            eq("U3: chosen x0 button is_chosen", b.is_chosen, true)
-            eq("U3: chosen x0 button count", b.count, 0)
+            eq("M4: chosen x0 tile count_text", b.count_text, "x0")
+            eq("M6: chosen x0 tile is_chosen", b.is_chosen, true)
+            eq("M4: chosen x0 tile count", b.count, 0)
+            eq("M4: chosen x0 non-loaded tile is dimmed", b.is_dimmed, true)
         end
     end
-    check("U3: chosen x0 button present", found_x0)
-    eq("U4: unmanned mismatched chaingun offers Send", rows[2].show_send, true)
+    check("M4: chosen x0 tile present", found_x0)
+    eq("M8: unmanned chaingun with 0 spare aboard does NOT offer Send", rows[2].show_send, false)
+
+    -- [3] Flak Cannon: player-manned mismatched with spare aboard offers Send; loaded type included even at x0 spare!
+    eq("M3: flak crew_text You / a player", rows[3].crew_text, "You / a player")
+    eq("M8: flak status Send a bot", rows[3].status_text, "Send a bot: Explosive Flak Shells Box")
+    eq("M8: flak status color orange", rows[3].status_color, "orange")
+    eq("M4: flak includes loaded type even at x0 spare (3 tiles)", #rows[3].tiles, 3)
+    local found_loaded_x0 = false
+    for _, b in ipairs(rows[3].tiles) do
+        if b.identifier == "flakcannonammobox" then
+            found_loaded_x0 = true
+            eq("M4: loaded x0 tile count_text", b.count_text, "x0")
+            eq("M7: loaded x0 tile is_loaded", b.is_loaded, true)
+            eq("M7: loaded x0 tile loaded_pct", b.loaded_pct, 90)
+            eq("M4: loaded x0 tile is NOT dimmed", b.is_dimmed, false)
+        end
+    end
+    check("M4: loaded x0 tile present on Flak Cannon", found_loaded_x0)
+    eq("U4/M8: player-manned mismatched flak with spare aboard offers Send", rows[3].show_send, true)
     local bot_labels = {}
-    for i, b in ipairs(rows[2].send_bots) do
+    for i, b in ipairs(rows[3].send_bots) do
         bot_labels[i] = b.label
     end
     eq("U4/Q8: send bots trimmed and sorted case-insensitively", table.concat(bot_labels, ","), "alice,Bob,Zara")
     eq("Q8: send bot ids preserved",
-        tostring(rows[2].send_bots[1].id) .. "," .. tostring(rows[2].send_bots[2].id)
-        .. "," .. tostring(rows[2].send_bots[3].id),
+        tostring(rows[3].send_bots[1].id) .. "," .. tostring(rows[3].send_bots[2].id)
+        .. "," .. tostring(rows[3].send_bots[3].id),
         "10,20,30")
-    eq("Q7: send disabled while row is backed off (paused 25 s)", rows[2].send_enabled, false)
+    eq("Q7: send enabled when bots exist and idle", rows[3].send_enabled, true)
 
-    -- [3] Flak Cannon: player-manned mismatched turret offers Send (enabled when swap_state blank).
-    eq("U2: flak manned text player", rows[3].manned_text, "player")
-    eq("U2: flak loader text", rows[3].loader_state, "loaded: Spreader Flak Shells Box 90%")
-    eq("U2: flak swap text empty when idle", rows[3].swap_state, "")
-    eq("U4: player-manned mismatched flak offers Send", rows[3].show_send, true)
-    eq("Q7: send enabled when bots exist and swap_state is blank", rows[3].send_enabled, true)
-
-    -- [4] Pulse Laser: empty loader, no wanted -> Clear disabled, Send NOT offered.
-    eq("U2: pulse laser empty loader text", rows[4].loader_state, "empty")
-    eq("U2: pulse laser choice text none", rows[4].choice_text, "none")
-    eq("U3: pulse laser show_buttons true", rows[4].show_buttons, true)
-    eq("U3: pulse laser clear disabled when no want", rows[4].clear_enabled, false)
+    -- [4] Pulse Laser: empty loader, no wanted -> "No choice: bots reload as usual", Send NOT offered.
+    eq("M8: pulse laser no choice status", rows[4].status_text, "No choice: bots reload as usual")
+    eq("M8: pulse laser no choice color grey", rows[4].status_color, "grey")
+    eq("M4: pulse laser show_tiles true", rows[4].show_tiles, true)
     eq("U4: unmanned pulse laser with no want does NOT offer Send", rows[4].show_send, false)
 
-    -- [5] Railgun: multi-slot shows "multi-slot: not yet" with NO buttons, NO Clear, NO Send.
-    eq("U2: railgun multi-slot loader text", rows[5].loader_state, "multi-slot: not yet")
-    eq("U3: railgun show_buttons false", rows[5].show_buttons, false)
-    eq("U3: railgun zero ammo buttons", #rows[5].ammo_buttons, 0)
-    eq("U3: railgun clear disabled", rows[5].clear_enabled, false)
+    -- [5] Railgun: multi-slot keeps row with M1 message and NO tiles, NO Send.
+    eq("M1: railgun index preserved as 5", rows[5].index, 5)
+    eq("M1: railgun is_multi_slot true", rows[5].is_multi_slot, true)
+    eq("M1: railgun multi-slot status text", rows[5].status_text, "Multi-slot loader: not supported yet")
+    eq("M1: railgun show_tiles false", rows[5].show_tiles, false)
+    eq("M1: railgun zero tiles", #rows[5].tiles, 0)
     eq("U4: railgun show_send false", rows[5].show_send, false)
 
-    -- [6] Turret Hardpoint: no loader -> "no loader", NO buttons, NO Clear, NO Send.
-    eq("U2: hardpoint no loader text", rows[6].loader_state, "no loader")
-    eq("U3: hardpoint show_buttons false", rows[6].show_buttons, false)
-    eq("U3: hardpoint zero ammo buttons", #rows[6].ammo_buttons, 0)
-    eq("U4: hardpoint show_send false", rows[6].show_send, false)
-
-    -- U4 extra cases: already loaded (cond > 0) does NOT offer Send; loaded with cond == 0 DOES offer Send.
+    -- U4/M8 extra cases: already loaded (cond > 0) does NOT offer Send; loaded with cond == 0 DOES offer Send.
     local already_loaded_entry = {
         index = 3, turret_id = 103, turret_name = "Flak Cannon", loader_name = "Flak Cannon Loader",
         capacity = 1,
@@ -3295,14 +3313,17 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
         aboard = {}, manned_by = { kind = "player" },
     }
     local bob_list = { { id = 20, name = "Bob", label = "Bob" } }
-    eq("U4: player-manned already-loaded turret does NOT offer Send",
-        panel_model.build_row(already_loaded_entry, bob_list).show_send, false)
+    local already_row = panel_model.build_row(already_loaded_entry, bob_list)
+    eq("U4: player-manned already-loaded turret does NOT offer Send", already_row.show_send, false)
+    eq("M8: already-loaded status text Ready", already_row.status_text, "Ready: Explosive Flak Shells Box")
+    eq("M8: already-loaded status color green", already_row.status_color, "green")
 
     local depleted_loaded_entry = {
         index = 4, turret_id = 104, turret_name = "Pulse Laser", loader_name = "Pulse Laser Loader",
         capacity = 1,
         contained = { { identifier = "pulselaserammobox", condition = 0 } },
         loaded_id = "pulselaserammobox", loaded_name = "Pulse Laser Fuel Box",
+        loaded_condition = 0,
         loaded_condition_pct = 0,
         wanted = "pulselaserammobox", wanted_name = "Pulse Laser Fuel Box",
         aboard = { { identifier = "pulselaserammobox", name = "Pulse Laser Fuel Box", count = 1 } },
@@ -3313,7 +3334,7 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("U4: unmanned turret with zero bots still shows Send row disabled",
         panel_model.build_row(depleted_loaded_entry, {}).send_enabled, false)
 
-    -- Q7: unmanned mismatched row with an active pending swap disables Send.
+    -- Q7: unmanned mismatched row with spare aboard and an active pending swap disables Send.
     local swapping_unmanned = {
         index = 4, turret_id = 104, turret_name = "Pulse Laser", loader_name = "Pulse Laser Loader",
         capacity = 1,
@@ -3357,30 +3378,32 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("Q8: pick_selected_bot empty list returns nil", sel_i, nil)
     eq("Q8: pick_selected_bot empty list bot nil", sel_b, nil)
 
-    -- U5 & Q6 footer: last result line + disabled suffix + last 5 events.
-    local empty_footer = panel_model.build_footer("", {})
-    eq("U5: empty result text", empty_footer.result_text, "Result: -")
-    eq("U5: empty events text", empty_footer.events_text, "No recent events.")
-    local disabled_empty = panel_model.build_footer("", {}, nil, true)
-    eq("Q6: disabled footer on empty result",
-        disabled_empty.result_text, "Result: - | swap logic disabled this round")
-    local disabled_msg = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", {}, nil, true)
-    eq("Q6: disabled footer appends suffix",
-        disabled_msg.result_text, "Result: set [1] Coilgun -> physicoriumammobox | swap logic disabled this round")
+    -- M9 & Q6 one-line footer: last result or newest event when newer + disabled suffix.
+    local empty_footer = panel_model.build_footer("", {}, false, -1, 0)
+    eq("M9: empty footer text", empty_footer.text, "")
+    local disabled_empty = panel_model.build_footer("", {}, true, -1, 0)
+    eq("Q6/M9: disabled footer on empty result", disabled_empty.text, "swap logic disabled this round")
+    local disabled_msg = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", {}, true, 0, 0)
+    eq("Q6/M9: disabled footer appends suffix",
+        disabled_msg.text, "set [1] Coilgun -> physicoriumammobox | swap logic disabled this round")
 
-    local seven_events = {}
-    for i = 1, 7 do
-        seven_events[i] = { at = i * 1.0, kind = "start", message = "event " .. tostring(i) }
-    end
-    local full_footer = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", seven_events)
-    eq("U5: result text shows last action", full_footer.result_text, "Result: set [1] Coilgun -> physicoriumammobox")
-    eq("U5: footer caps to last 5 events", #full_footer.events, 5)
-    check("U5: footer drops oldest 2 events",
-        string.find(full_footer.events_text, "event 1", 1, true) == nil
-        and string.find(full_footer.events_text, "event 2", 1, true) == nil
-        and string.find(full_footer.events_text, "event 3", 1, true) ~= nil
-        and string.find(full_footer.events_text, "event 7", 1, true) ~= nil,
-        full_footer.events_text)
+    local two_events = {
+        { at = 1.0, kind = "start", message = "swap start: Coilgun" },
+        { at = 5.0, kind = "completed", message = "swap completed: Coilgun loaded physicoriumammobox" },
+    }
+    local result_newer = panel_model.build_footer(
+        "set [1] Coilgun -> physicoriumammobox", two_events, false, 2, 2
+    )
+    eq("M9: footer shows result when no newer event",
+        result_newer.text, "set [1] Coilgun -> physicoriumammobox")
+    local event_newer = panel_model.build_footer(
+        "set [1] Coilgun -> physicoriumammobox", two_events, false, 1, 2
+    )
+    eq("M9: footer shows newest event when strictly newer than result",
+        event_newer.text, "swap completed: Coilgun loaded physicoriumammobox")
+    local event_only = panel_model.build_footer("", two_events, false, -1, 2)
+    eq("M9: footer shows newest event when result is empty",
+        event_only.text, "swap completed: Coilgun loaded physicoriumammobox")
 end)()
 
 -- Part 4: shared TurretAmmoOrders API parity with console commands (U6) -----------------------
@@ -3465,7 +3488,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.2.3")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.3.0")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -3738,6 +3761,217 @@ end)()
         can_calls_a["coilgunammobox"], nil)
 end)()
 
+-- Strict GUI stub builder (verifies every member against baro-src; refuses unknown reads/writes).
+local STRICT_GUI_MEMBERS = {
+    Common = {
+        _kind = true, _style = true, _color = true, _font = true, _align = true, _wrap = true,
+        _horizontal = true, _child_anchor = true, _elem_count = true, _items = true, _scale_to_fit = true,
+        _last_add_args = true, _last_child_seq = true, _recalc_count = true, _recalc_seq = true,
+        RectTransform = true, Parent = true, Children = true,
+        CanBeFocused = true, Visible = true, Enabled = true, Selected = true,
+        Color = true, HoverColor = true, SelectedColor = true, PressedColor = true, DisabledColor = true,
+        OutlineColor = true, OutlineThickness = true, ToolTip = true, Font = true,
+        ClearChildren = true, RemoveChild = true, AddToGUIUpdateList = true,
+    },
+    Frame = {},
+    ListBoxContent = {},
+    LayoutGroup = {
+        IsHorizontal = true, Stretch = true, RelativeSpacing = true, AbsoluteSpacing = true,
+        ChildAnchor = true, NeedsToRecalculate = true, Recalculate = true,
+    },
+    TextBlock = {
+        Text = true, TextColor = true, HoverTextColor = true, PressedTextColor = true,
+        SelectedTextColor = true, HoverSelectedTextColor = true, DisabledTextColor = true,
+        Wrap = true, OverflowClip = true, Shadow = true, TextScale = true, Padding = true,
+        OverrideTextColor = true,
+    },
+    Button = {
+        Text = true, TextBlock = true, Frame = true,
+        TextColor = true, HoverTextColor = true, SelectedTextColor = true, DisabledTextColor = true,
+        OnClicked = true, CanBeSelected = true, PlaySoundOnSelect = true,
+    },
+    Image = {
+        Sprite = true, Scale = true, Rotation = true, SourceRect = true,
+        LoadAsynchronously = true, OverrideState = true,
+    },
+    ListBox = {
+        Content = true, ContentBackground = true, BarScroll = true, Spacing = true, Padding = true,
+        RecalculateChildren = true, UpdateScrollBarSize = true,
+    },
+    DropDown = {
+        Text = true, Button = true, ButtonEnabled = true, Dropped = true,
+        SelectedData = true, SelectedIndex = true, OnSelected = true,
+        AddItem = true, Select = true, SelectItem = true,
+    },
+}
+
+local STRICT_RT_MEMBERS = {
+    _owner = true, _rt = true, _size = true, _anchor = true,
+    Parent = true, RelativeSize = true, RelativeOffset = true, NonScaledSize = true,
+    MinSize = true, MaxSize = true, AbsoluteOffset = true, IsFixedSize = true,
+    Resize = true, RecalculateChildren = true,
+}
+
+local function make_strict_color(r, g, b, a)
+    local backing = { R = r, G = g, B = b, A = a ~= nil and a or 255 }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if backing[key] == nil then
+                error("unknown Color member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key)
+            error("Color member is read-only or unknown: " .. tostring(key), 2)
+        end,
+    })
+end
+
+local function make_strict_vector2(x, y)
+    local backing = { X = x, Y = y }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if key ~= "X" and key ~= "Y" then
+                error("unknown Vector2 member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if key ~= "X" and key ~= "Y" then
+                error("unknown Vector2 member: " .. tostring(key), 2)
+            end
+            backing[key] = val
+        end,
+    })
+end
+
+local function make_strict_rt(size, parent_rt, anchor, on_write)
+    local backing = {
+        _size = size,
+        _owner = parent_rt and parent_rt._owner or nil,
+        _anchor = anchor,
+        RelativeSize = size,
+        RelativeOffset = make_strict_vector2(0, 0),
+    }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if not STRICT_RT_MEMBERS[key] then
+                error("unknown RectTransform member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if not STRICT_RT_MEMBERS[key] then
+                error("unknown RectTransform member: " .. tostring(key), 2)
+            end
+            if on_write ~= nil then
+                on_write(key, val)
+            end
+            backing[key] = val
+        end,
+    })
+end
+
+local function make_strict_widget(kind, rt, initial, hooks)
+    local allowed_kind = STRICT_GUI_MEMBERS[kind]
+    if allowed_kind == nil then
+        error("unknown strict widget kind: " .. tostring(kind), 2)
+    end
+    local backing = initial or {}
+    backing._kind = kind
+    backing.Children = {}
+    backing.Parent = rt and rt._owner or nil
+    if backing.CanBeFocused == nil then
+        backing.CanBeFocused = true
+    end
+    if backing.Visible == nil then
+        backing.Visible = true
+    end
+    if backing.Enabled == nil then
+        backing.Enabled = true
+    end
+    local on_write = hooks and hooks.on_write or nil
+    local w
+    w = setmetatable({}, {
+        __index = function(_, key)
+            if not STRICT_GUI_MEMBERS.Common[key] and not allowed_kind[key] then
+                error("unknown member '" .. tostring(key) .. "' on GUI" .. kind, 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if not STRICT_GUI_MEMBERS.Common[key] and not allowed_kind[key] then
+                error("unknown member '" .. tostring(key) .. "' on GUI" .. kind, 2)
+            end
+            if on_write ~= nil then
+                on_write(kind, key, val)
+            end
+            backing[key] = val
+        end,
+    })
+    local rt_obj = make_strict_rt(rt and rt._size or nil, rt, rt and rt._anchor or nil, function(rk, rv)
+        if on_write ~= nil then
+            on_write("RectTransform", rk, rv)
+        end
+    end)
+    rt_obj._owner = w
+    rt_obj._rt = rt
+    backing.RectTransform = rt_obj
+    if backing.Parent ~= nil and backing.Parent.Children ~= nil then
+        local p = backing.Parent
+        p.Children[#p.Children + 1] = w
+        if hooks and hooks.on_child_added then
+            hooks.on_child_added(p, w)
+        end
+    end
+    backing.ClearChildren = function()
+        if hooks and hooks.on_clear_children then
+            hooks.on_clear_children(w)
+        end
+        backing.Children = {}
+    end
+    backing.RemoveChild = function(child)
+        local kept = {}
+        for _, c in ipairs(backing.Children) do
+            if c ~= child then
+                kept[#kept + 1] = c
+            end
+        end
+        backing.Children = kept
+    end
+    if kind == "LayoutGroup" then
+        backing.Recalculate = function()
+            if hooks and hooks.on_recalculate then
+                hooks.on_recalculate(backing)
+            end
+        end
+    end
+    backing.AddToGUIUpdateList = function(ignore_children, order)
+        if hooks and hooks.on_add_to_update_list then
+            hooks.on_add_to_update_list(w, ignore_children, order)
+        end
+    end
+    if hooks and hooks.on_created then
+        hooks.on_created(w, backing)
+    end
+    return w, backing
+end
+
+local function make_strict_enum(name, values)
+    local map = {}
+    for _, v in ipairs(values) do
+        map[v] = v
+    end
+    return setmetatable({}, {
+        __index = function(_, key)
+            if map[key] == nil then
+                error("unknown " .. name .. " enum value: " .. tostring(key), 2)
+            end
+            return map[key]
+        end,
+    })
+end
+
 -- Part 5: picker panel GUI glue (Lua/Autorun/turretammo_panel.lua, U1/U5/U7/U8) ---------------
 
 ;(function()
@@ -3766,32 +4000,15 @@ end)()
     local gui_update_calls = 0
 
     local function make_widget(kind, rt, extra)
-        local w = extra or {}
-        w._kind = kind
-        w.RectTransform = { _owner = w, _rt = rt }
-        w.Children = {}
-        w.Parent = rt and rt._owner or nil
-        if w.Parent ~= nil and w.Parent.Children ~= nil then
-            w.Parent.Children[#w.Parent.Children + 1] = w
-        end
-        function w.ClearChildren()
-            w.Children = {}
-        end
-        function w.RemoveChild(child)
-            local kept = {}
-            for _, c in ipairs(w.Children) do
-                if c ~= child then
-                    kept[#kept + 1] = c
-                end
-            end
-            w.Children = kept
-        end
-        function w.Recalculate() end
-        function w.AddToGUIUpdateList(ignore_children, order)
-            gui_update_calls = gui_update_calls + 1
-            w._last_add_args = { ignore_children, order }
-        end
-        gui_widgets[#gui_widgets + 1] = w
+        local w = make_strict_widget(kind, rt, extra, {
+            on_add_to_update_list = function(widget, ignore_children, order)
+                gui_update_calls = gui_update_calls + 1
+                widget._last_add_args = { ignore_children, order }
+            end,
+            on_created = function(widget)
+                gui_widgets[#gui_widgets + 1] = widget
+            end,
+        })
         return w
     end
 
@@ -3857,7 +4074,8 @@ end)()
             return base_hook_add(event_name, identifier, callback)
         end
 
-        Vector2 = function(x, y) return { X = x, Y = y } end
+        Vector2 = make_strict_vector2
+        Color = make_strict_color
         Keys = { F6 = "F6", Escape = "Escape" }
         PlayerInput = {
             KeyHit = function(key)
@@ -3878,8 +4096,16 @@ end)()
         screen_frame.RectTransform = { _owner = screen_frame }
 
         GUI = {
-            Anchor = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
-            Alignment = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+            Anchor = make_strict_enum("Anchor", {
+                "TopLeft", "TopCenter", "TopRight",
+                "CenterLeft", "Center", "CenterRight",
+                "BottomLeft", "BottomCenter", "BottomRight",
+            }),
+            Alignment = make_strict_enum("Alignment", {
+                "TopLeft", "TopCenter", "TopRight",
+                "CenterLeft", "Center", "CenterRight",
+                "BottomLeft", "BottomCenter", "BottomRight",
+            }),
             Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
             KeyboardDispatcher = { Subscriber = nil },
             InputBlockingMenuOpen = false,
@@ -3887,29 +4113,57 @@ end)()
             SettingsMenuOpen = false,
             Screen = { Selected = { Frame = screen_frame } },
             RectTransform = function(size, parent_rt, anchor)
-                return { _size = size, _owner = parent_rt and parent_rt._owner or nil, _anchor = anchor }
+                return make_strict_rt(size, parent_rt, anchor)
             end,
-            Frame = function(rt, style)
-                return make_widget("Frame", rt, { _style = style })
+            Frame = function(rt, style, color)
+                return make_widget("Frame", rt, { _style = style, Color = color })
             end,
             LayoutGroup = function(rt, is_horizontal, child_anchor)
                 return make_widget("LayoutGroup", rt, {
                     _horizontal = is_horizontal, _child_anchor = child_anchor,
                 })
             end,
-            TextBlock = function(rt, text, color, font, align, wrap)
-                return make_widget("TextBlock", rt, {
-                    Text = text, _color = color, _font = font, _align = align, _wrap = wrap,
+            TextBlock = function(rt, text, color, font, align, wrap, style)
+                local tb
+                tb = make_widget("TextBlock", rt, {
+                    Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                    DisabledTextColor = color, _color = color, _font = font, _align = align,
+                    _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+                })
+                tb.OverrideTextColor = function(c)
+                    tb.TextColor = c
+                    tb.HoverTextColor = c
+                    tb.SelectedTextColor = c
+                    tb.DisabledTextColor = c
+                end
+                return tb
+            end,
+            Image = function(rt, sprite, scale_to_fit)
+                return make_widget("Image", rt, {
+                    Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
                 })
             end,
-            Button = function(rt, text, align, style)
+            Button = function(rt, text, align, style, color)
                 if fail_gui_button then
                     local msg = type(fail_gui_button) == "string" and fail_gui_button or "simulated GUI.Button boom"
                     error(msg, 0)
                 end
+                local btn_frame = make_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+                local btn_tb
+                btn_tb = make_widget("TextBlock", nil, {
+                    Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+                })
+                btn_tb.OverrideTextColor = function(c)
+                    btn_tb.TextColor = c
+                    btn_tb.HoverTextColor = c
+                    btn_tb.SelectedTextColor = c
+                    btn_tb.DisabledTextColor = c
+                end
                 return make_widget("Button", rt, {
                     Text = text,
-                    TextBlock = { OverflowClip = false },
+                    TextBlock = btn_tb,
+                    Frame = btn_frame,
+                    Color = color,
                     _align = align,
                     _style = style,
                     Selected = false,
@@ -3921,6 +4175,7 @@ end)()
                 local lb = make_widget("ListBox", rt, {
                     Content = content,
                     BarScroll = 0,
+                    Spacing = 0,
                     RecalculateChildren = function() end,
                     UpdateScrollBarSize = function() end,
                 })
@@ -3935,10 +4190,10 @@ end)()
                     Dropped = false,
                     ButtonEnabled = true,
                 })
-                function dd.AddItem(label, data)
+                dd.AddItem = function(label, data)
                     dd._items[#dd._items + 1] = { label = label, data = data }
                 end
-                function dd.Select(zero_idx)
+                dd.Select = function(zero_idx)
                     local item = dd._items[zero_idx + 1]
                     if item ~= nil then
                         dd.SelectedData = item.data
@@ -4011,7 +4266,7 @@ end)()
         if pred(node) then
             out[#out + 1] = node
         end
-        if node.Content ~= nil then
+        if node._kind == "ListBox" and node.Content ~= nil then
             find_in_tree(node.Content, pred, out)
         end
         for _, child in ipairs(node.Children or {}) do
@@ -4024,6 +4279,17 @@ end)()
         for _, root in ipairs(screen_frame_children) do
             find_in_tree(root, function(w)
                 return w._kind == "Button" and w.Text == label_exact
+            end, out)
+        end
+        return out
+    end
+
+    local function find_tiles(tooltip_prefix)
+        local out = {}
+        for _, root in ipairs(screen_frame_children) do
+            find_in_tree(root, function(w)
+                return w._kind == "Button" and type(w.ToolTip) == "string"
+                    and string.sub(w.ToolTip, 1, #tooltip_prefix) == tooltip_prefix
             end, out)
         end
         return out
@@ -4049,14 +4315,7 @@ end)()
         return out
     end
 
-    local function find_result_text()
-        local tbs = find_textblocks(function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 8) == "Result: "
-        end)
-        return tbs[1] and tbs[1].Text or nil
-    end
-
-    local function find_events_text()
+    local function find_footer_text()
         local tbs = find_textblocks()
         return tbs[#tbs] and tbs[#tbs].Text or nil
     end
@@ -4193,21 +4452,22 @@ end)()
     p_think()
     eq("U5/F4: new pass runs at +1.0s", get_items_calls, 2)
 
-    -- Click ammo button -> calls api.set, updates tag, refreshes row in same tick with zero item scan (F5).
-    local phys_btns = find_buttons("Physicorium Coilgun Ammunition Box x1")
-    eq("U3: coilgun ammo button rendered with real display name", #phys_btns, 1)
+    -- Click ammo tile -> calls api.set, updates tag, refreshes row in same tick with zero item scan (F5/M6).
+    local phys_btns = find_tiles("Physicorium Coilgun Ammunition Box")
+    eq("M4: coilgun ammo tile rendered with real display name tooltip", #phys_btns, 1)
     gui_widgets = {}
     local items_before_click = get_items_calls
     local rows_refreshed_before = refresh_row_calls
     phys_btns[1].OnClicked()
-    check("U3/U6: clicking ammo button sets ammowant tag", p_coil_turret.HasTag("ammowant:physicoriumammobox"))
-    eq("F5: clicking ammo button runs zero item scans", get_items_calls, items_before_click)
-    eq("U5/F5: clicking ammo button refreshes row immediately", refresh_row_calls, rows_refreshed_before + 1)
-    eq("Q12: footer result after ammo click",
-        find_result_text(), "Result: set [1] Coilgun -> physicoriumammobox")
-    local chosen_btns = find_buttons("* Physicorium Coilgun Ammunition Box x1")
-    eq("U3: chosen button marked with * after click", #chosen_btns, 1)
-    eq("U3: chosen button Selected=true", chosen_btns[1].Selected, true)
+    check("U3/U6: clicking ammo tile sets ammowant tag", p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    eq("F5: clicking ammo tile runs zero item scans", get_items_calls, items_before_click)
+    eq("U5/F5: clicking ammo tile refreshes row immediately", refresh_row_calls, rows_refreshed_before + 1)
+    eq("Q12/M9: footer shows set result after ammo click",
+        find_footer_text(), "set [1] Coilgun -> physicoriumammobox")
+    local chosen_btns = find_tiles("Physicorium Coilgun Ammunition Box")
+    eq("M6: chosen tile Selected=true", chosen_btns[1].Selected, true)
+    check("M6: chosen tile tooltip adds Click again to clear",
+        string.find(chosen_btns[1].ToolTip, "Click again to clear", 1, true) ~= nil, tostring(chosen_btns[1].ToolTip))
 
     -- Open dropdown survives periodic refresh without rebuild (F1/F2).
     local dds = find_dropdowns()
@@ -4229,25 +4489,23 @@ end)()
     print = real_print
     check("U4/U6: clicking Send starts swap via shared API", has_line(printed, "swap start:"))
     eq("U4/U6: Send constructed MoveItem for Bob", constructed_moves[#constructed_moves].character, p_bot_b)
-    eq("Q12: footer result after Send click",
-        find_result_text(), "Result: sent Bob to [1] Coilgun (physicoriumammobox)")
-    check("Q12: footer events shows swap start after Send click",
-        string.find(find_events_text() or "", "swap start:", 1, true) ~= nil, tostring(find_events_text()))
-    -- Q7: while swap is pending, Send is disabled in the rebuilt UI.
+    eq("Q12/M9: footer shows sent result after Send click",
+        find_footer_text(), "sent Bob to [1] Coilgun (physicoriumammobox)")
+    -- Q7: while swap is pending, Send is disabled in the UI.
     local send_btns_pending = find_buttons("Send")
     eq("Q7: Send button disabled in panel while swap pending", send_btns_pending[1].Enabled, false)
 
-    -- Click Clear -> calls api.clear(1) and removes tag.
-    local clear_btns = find_buttons("Clear")
-    eq("U3: Clear button rendered", #clear_btns, 1)
+    -- M6: no Clear button; clicking the chosen tile again clears the choice (api.clear(1)) and abandons pending swap.
+    eq("M6: no Clear button rendered", #find_buttons("Clear"), 0)
+    local chosen_to_clear = find_tiles("Physicorium Coilgun Ammunition Box")
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
-    clear_btns[1].OnClicked()
+    chosen_to_clear[1].OnClicked()
     print = real_print
-    check("U3/U6: clicking Clear removes ammowant tag", not p_coil_turret.HasTag("ammowant:physicoriumammobox"))
-    check("U3/U6: clicking Clear abandons pending swap", has_line(printed, "swap abandoned (clear)"))
-    eq("Q12: footer result after Clear click",
-        find_result_text(), "Result: cleared [1] Coilgun (was physicoriumammobox)")
+    check("M6/U6: clicking chosen tile removes ammowant tag", not p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    check("M6/U6: clicking chosen tile abandons pending swap", has_line(printed, "swap abandoned (clear)"))
+    eq("Q12/M9: footer shows cleared result after second click",
+        find_footer_text(), "cleared [1] Coilgun (was physicoriumammobox)")
 
     -- Q3 & Q12: a throwing API click logs one line, shows "<action> error: <first line>" in footer,
     -- keeps the panel open, and refreshes.
@@ -4255,7 +4513,7 @@ end)()
     TurretAmmoOrders.set = function()
         error("api boom\nstack detail line 2", 0)
     end
-    local phys_btns_err = find_buttons("Physicorium Coilgun Ammunition Box x1")
+    local phys_btns_err = find_tiles("Physicorium Coilgun Ammunition Box")
     local calls_before_err = refresh_row_calls
     clock = 14.0
     printed = {}
@@ -4267,8 +4525,8 @@ end)()
     eq("Q3: throwing API click logs one error line", #printed, 1)
     check("Q3: throwing API click logs panel error (set)",
         has_line(printed, "panel error (set): api boom"), table.concat(printed, "|"))
-    eq("Q3: throwing API click footer shows first line only",
-        find_result_text(), "Result: set error: api boom")
+    eq("Q3/M9: throwing API click footer shows first line only",
+        find_footer_text(), "set error: api boom")
     eq("Q3: throwing API click still refreshes panel", refresh_row_calls, calls_before_err + 1)
 
     -- Q12: refused click (e.g. api.set returns false, reason) keeps panel open and shows refusal in footer.
@@ -4276,12 +4534,12 @@ end)()
     TurretAmmoOrders.set = function()
         return false, "loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)"
     end
-    local phys_btns_ref = find_buttons("Physicorium Coilgun Ammunition Box x1")
+    local phys_btns_ref = find_tiles("Physicorium Coilgun Ammunition Box")
     phys_btns_ref[1].OnClicked()
     TurretAmmoOrders.set = orig_api_set_2
     eq("Q12: refused click keeps panel open", #screen_frame_children, 1)
-    eq("Q12: refused click footer shows refusal message",
-        find_result_text(), "Result: loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)")
+    eq("Q12/M9: refused click footer shows refusal message",
+        find_footer_text(), "loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)")
 
     -- Escape closes panel and prevents pause menu from opening.
     key_hits[Keys.Escape] = true
@@ -4337,14 +4595,15 @@ end)()
     key_hits[Keys.Escape] = false
     eq("Q10: subsequent unrouted Escape closes panel", #screen_frame_children, 0)
 
-    -- Re-open and close via Close button.
+    -- Re-open and close via Close ("X") button.
     setting_hit = true
     gui_widgets = {}
     p_think()
     setting_hit = false
     eq("U1: panel re-opened", #screen_frame_children, 1)
-    local close_btns = find_buttons("Close")
-    eq("U1: Close button rendered", #close_btns, 1)
+    local close_btns = find_buttons("X")
+    eq("U1: Close (X) button rendered", #close_btns, 1)
+    eq("U1: Close (X) button has Close tooltip", close_btns[1].ToolTip, "Close")
     close_btns[1].OnClicked()
     eq("U1: Close button closes panel", #screen_frame_children, 0)
 
@@ -4396,8 +4655,8 @@ end)()
     p_think()
     setting_hit = false
     eq("Q2: panel opens after error clears", #screen_frame_children, 1)
-    eq("Q2: footer shows first line of last panel error on next open",
-        find_result_text(), "Result: panel error (open_panel): simulated GUI.Button boom")
+    eq("Q2/M9: footer shows first line of last panel error on next open",
+        find_footer_text(), "panel error (open_panel): simulated GUI.Button boom")
     p_roundend()
 
     -- Console command and gunner CrewAIOperate still work normally after panel failure!
@@ -4470,7 +4729,7 @@ end)()
         Game.Paused = false
 
         press_key()
-        find_buttons("Close")[1].OnClicked()
+        find_buttons("X")[1].OnClicked()
         eq("K3: Close unpauses", console.Paused, false)
 
         press_key()
@@ -4655,8 +4914,8 @@ end)()
     eq("Q4: throwing IsHit falls back to F6 and opens panel", #screen_frame_children, 1)
     eq("Q4: title shows key fallback after IsHit throws",
         find_title_text(), "Turret Ammo Orders (key setting unavailable: using F6)")
-    eq("Q2/Q4: footer shows PanelKey.IsHit error on open",
-        find_result_text(), "Result: panel error (PanelKey.IsHit): simulated IsHit boom")
+    eq("Q2/Q4/M9: footer shows PanelKey.IsHit error on open",
+        find_footer_text(), "panel error (PanelKey.IsHit): simulated IsHit boom")
 
     -- Q6: status_data runs before list_data so a settling swap agrees between rows and footer;
     -- disabled round appends " | swap logic disabled this round" to footer result.
@@ -4710,24 +4969,22 @@ end)()
     setting_hit = false
     eq("Q6: refresh calls status_data before building turret entries",
         table.concat(call_order, ","), "status,read_entry")
-    local q6_headers = find_textblocks(function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "[1] Coilgun", 1, true) ~= nil
+    local q6_status = find_textblocks(function(w)
+        return type(w.Text) == "string" and string.find(w.Text, "Ready: Physicorium", 1, true) ~= nil
     end)
-    check("Q6: settled swap row no longer shows swapping",
-        q6_headers[1] ~= nil and string.find(q6_headers[1].Text, "swapping:", 1, true) == nil,
-        tostring(q6_headers[1] and q6_headers[1].Text))
-    check("Q6: footer shows swap completed in same refresh",
-        string.find(find_events_text() or "", "swap completed:", 1, true) ~= nil,
-        tostring(find_events_text()))
+    check("Q6/M8: settled swap row shows Ready instead of swapping", #q6_status == 1)
+    check("Q6/M9: footer shows swap completed in same refresh",
+        string.find(find_footer_text() or "", "swap completed:", 1, true) ~= nil,
+        tostring(find_footer_text()))
     -- Disabled round suffix in footer.
     TurretAmmoOrders.status_data = function()
-        return true, { version = "0.2.3", mode = "disabled", disabled = true,
-            patches = {}, pending = {}, backoffs = {}, events = {} }
+        return true, { version = "0.3.0", mode = "disabled", disabled = true,
+            patches = {}, pending = {}, backoffs = {}, events = {}, event_seq = 0 }
     end
     clock = 8.0
     drawn(hook_adds["think/turretammo.panel.think"])()
-    eq("Q6: disabled swap logic appends footer suffix",
-        find_result_text(), "Result: - | swap logic disabled this round")
+    eq("Q6/M9: disabled swap logic shows footer suffix",
+        find_footer_text(), "swap logic disabled this round")
 
     -- Q8 & Q12: duplicate bot names, selected bot surviving a 1 s rebuild, and dead selected bot fallback.
     local q8p_al = make_bot("Al", true, true)
@@ -4781,10 +5038,10 @@ end)()
     print = real_print
     eq("Q8: Send after 1 s rebuild dispatches second Bob",
         constructed_moves[#constructed_moves].character, q8p_bob2)
-    -- Clear swap, pick "Al", kill "Al", verify stale click refuses (never prefix-matches "Alice")
-    -- and rebuild falls back to first living bot ("Alice").
+    -- Clear swap by clicking chosen tile again (M6), pick "Al", kill "Al", verify stale click refuses
+    -- (never prefix-matches "Alice") and rebuild falls back to first living bot ("Alice").
     print = function() end
-    find_buttons("Clear")[1].OnClicked()
+    find_tiles("Physicorium Coilgun Ammunition Box")[1].OnClicked()
     print = real_print
     TurretAmmoOrders.set(1, "physicoriumammobox")
     clock = 13.0
@@ -4796,8 +5053,8 @@ end)()
     find_buttons("Send")[1].OnClicked()
     eq("Q8/Q12: clicking Send with dead Al ID creates zero moves (never prefix-matches Alice)",
         #constructed_moves, 0)
-    check("Q8/Q12: dead Al ID refusal shown in footer",
-        string.find(find_result_text() or "", "not_found", 1, true) ~= nil, tostring(find_result_text()))
+    check("Q8/Q12/M9: dead Al ID refusal shown in footer",
+        string.find(find_footer_text() or "", "not_found", 1, true) ~= nil, tostring(find_footer_text()))
     local dds_dead = find_dropdowns()
     eq("Q8/Q12: dead selected bot falls back to first living bot (Alice)",
         dds_dead[1].SelectedData, q8p_alice.ID)
@@ -4828,7 +5085,9 @@ end)()
     setting_hit = false
     local no_ammo_tbs = find_textblocks(function(w) return w.Text == "No ammo aboard" end)
     eq("Q12: renders No ammo aboard when no free ammo exists", #no_ammo_tbs, 1)
-    -- Give the empty turret a wanted ammo (still 0 bots) so the Send row renders with "No bots".
+    -- Give the empty turret a wanted ammo AND 1 spare box aboard (still 0 bots) so M8 offers Send with "No bots".
+    local empty_pulse_box = make_ammo_box(963, "pulselaserammobox", 100, main_sub, 12, 0)
+    main_sub_items = { empty_turret, empty_loader, empty_pulse_box }
     TurretAmmoOrders.set(1, "pulselaserammobox")
     clock = 3.0
     empty_think()
@@ -4978,44 +5237,48 @@ end)()
     eq("F3: wrap_snapshot 1-based flag", snap1.zero_based, false)
     eq("F3: snapshot_get 1-based first", scan.snapshot_get(snap1, 1), "x")
 
-    -- Pure panel_model structure comparison (F1).
+    -- Pure panel_model structure comparison (F1/M10).
     local base_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        header_text = "[1] Coilgun | manned: unmanned",
-        detail_text = "loaded: Coilgun Ammunition Box 80% | choice: none",
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x2", is_chosen = false },
-            { identifier = "physicoriumammobox", label = "Physicorium Coilgun Ammunition Box x1", is_chosen = false },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        display_name = "Coilgun",
+        crew_text = "Unmanned",
+        status_text = "No choice: bots reload as usual",
+        status_color = "grey",
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x2", is_chosen = false },
+            { identifier = "physicoriumammobox", count_text = "x1", is_chosen = false },
         },
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob" } },
     }
     local same_struct_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        header_text = "[1] Coilgun | manned: unmanned | swapping: Alice",
-        detail_text = "loaded: Coilgun Ammunition Box 45% | choice: Physicorium Coilgun Ammunition Box",
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x5", is_chosen = false },
-            { identifier = "physicoriumammobox", label = "* Physicorium Coilgun Ammunition Box x3", is_chosen = true },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        display_name = "Coilgun",
+        crew_text = "Alice",
+        status_text = "Alice is swapping to Physicorium Coilgun Ammunition Box",
+        status_color = "orange",
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x5", is_chosen = false },
+            { identifier = "physicoriumammobox", count_text = "x3", is_chosen = true },
         },
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob" } },
     }
-    eq("F1: same structure ignores count/condition/choice/swap text",
+    eq("F1/M10: same structure ignores count/condition/choice/crew/status",
         panel_model.is_same_row_structure(base_row, same_struct_row), true)
     local diff_ammo_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x2", is_chosen = false },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x2", is_chosen = false },
         },
         send_bots = base_row.send_bots,
     }
-    eq("F1: different ammo identifiers changes structure",
+    eq("F1/M10: different tile identifiers changes structure",
         panel_model.is_same_row_structure(base_row, diff_ammo_row), false)
     local diff_bot_label_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        ammo_buttons = base_row.ammo_buttons,
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        tiles = base_row.tiles,
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob (2)" } },
     }
-    eq("F1: different send-bot label changes structure",
+    eq("F1/M10: different send-bot label changes structure",
         panel_model.is_same_row_structure(base_row, diff_bot_label_row), false)
 
     -- Real 3,000-item / 15-turret submarine fixture (Data Precondition):
@@ -5350,57 +5613,41 @@ end)()
         return event_seq
     end
 
+    local TRACKED_WRITE_KEYS = {
+        Text = true, Selected = true, Enabled = true, ButtonEnabled = true, BarScroll = true,
+        ToolTip = true, Visible = true, RelativeSize = true, Color = true, HoverColor = true,
+        SelectedColor = true, PressedColor = true, DisabledColor = true, TextColor = true,
+    }
+
     local function make_tracked_widget(kind, rt, initial)
         widgets_created = widgets_created + 1
-        local backing = initial or {}
-        backing._kind = kind
-        backing.Children = {}
-        backing.Parent = rt and rt._owner or nil
-        local w
-        w = setmetatable({}, {
-            __index = function(_, key)
-                return backing[key]
-            end,
-            __newindex = function(_, key, val)
-                if key == "Text" or key == "Selected" or key == "Enabled"
-                    or key == "ButtonEnabled" or key == "BarScroll" then
+        local w = make_strict_widget(kind, rt, initial, {
+            on_write = function(_, key)
+                if TRACKED_WRITE_KEYS[key] then
                     prop_writes[key] = (prop_writes[key] or 0) + 1
                 end
-                backing[key] = val
+            end,
+            on_child_added = function(p)
+                if p._kind == "LayoutGroup" then
+                    p._last_child_seq = next_seq()
+                end
+            end,
+            on_clear_children = function()
+                clear_children_calls = clear_children_calls + 1
+            end,
+            on_recalculate = function(backing)
+                backing._recalc_count = (backing._recalc_count or 0) + 1
+                backing._recalc_seq = next_seq()
+            end,
+            on_created = function(_, backing)
+                if kind == "LayoutGroup" then
+                    backing._last_child_seq = 0
+                    backing._recalc_count = 0
+                    backing._recalc_seq = 0
+                    created_layout_groups[#created_layout_groups + 1] = backing
+                end
             end,
         })
-        backing.RectTransform = { _owner = w, _rt = rt }
-        if backing.Parent ~= nil and backing.Parent.Children ~= nil then
-            local p = backing.Parent
-            p.Children[#p.Children + 1] = w
-            if p._kind == "LayoutGroup" then
-                p._last_child_seq = next_seq()
-            end
-        end
-        backing.ClearChildren = function()
-            clear_children_calls = clear_children_calls + 1
-            backing.Children = {}
-        end
-        backing.RemoveChild = function(child)
-            local kept = {}
-            for _, c in ipairs(backing.Children) do
-                if c ~= child then
-                    kept[#kept + 1] = c
-                end
-            end
-            backing.Children = kept
-        end
-        backing.Recalculate = function()
-            backing._recalc_count = (backing._recalc_count or 0) + 1
-            backing._recalc_seq = next_seq()
-        end
-        backing.AddToGUIUpdateList = function() end
-        if kind == "LayoutGroup" then
-            backing._last_child_seq = 0
-            backing._recalc_count = 0
-            backing._recalc_seq = 0
-            created_layout_groups[#created_layout_groups + 1] = backing
-        end
         return w
     end
 
@@ -5440,7 +5687,8 @@ end)()
     Hook.RemovePatch = function(identifier)
         patches[identifier] = nil
     end
-    Vector2 = function(x, y) return { X = x, Y = y } end
+    Vector2 = make_strict_vector2
+    Color = make_strict_color
     Keys = { F6 = "F6", Escape = "Escape" }
     PlayerInput = { KeyHit = function(key) return key_hits_f[key] == true end }
     local screen_frame_f = {
@@ -5456,8 +5704,16 @@ end)()
     screen_frame_f.RectTransform = { _owner = screen_frame_f }
     local active_list_box = nil
     GUI = {
-        Anchor = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
-        Alignment = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+        Anchor = make_strict_enum("Anchor", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Alignment = make_strict_enum("Alignment", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
         Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
         KeyboardDispatcher = { Subscriber = nil },
         InputBlockingMenuOpen = false,
@@ -5465,24 +5721,50 @@ end)()
         SettingsMenuOpen = false,
         Screen = { Selected = { Frame = screen_frame_f } },
         RectTransform = function(size, parent_rt, anchor)
-            return { _size = size, _owner = parent_rt and parent_rt._owner or nil, _anchor = anchor }
+            return make_strict_rt(size, parent_rt, anchor)
         end,
-        Frame = function(rt, style)
-            return make_tracked_widget("Frame", rt, { _style = style })
+        Frame = function(rt, style, color)
+            return make_tracked_widget("Frame", rt, { _style = style, Color = color })
         end,
         LayoutGroup = function(rt, is_horizontal, child_anchor)
             return make_tracked_widget("LayoutGroup", rt, {
                 _horizontal = is_horizontal, _child_anchor = child_anchor,
             })
         end,
-        TextBlock = function(rt, text, color, font, align, wrap)
-            return make_tracked_widget("TextBlock", rt, {
-                Text = text, _color = color, _font = font, _align = align, _wrap = wrap,
+        TextBlock = function(rt, text, color, font, align, wrap, style)
+            local tb
+            tb = make_tracked_widget("TextBlock", rt, {
+                Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                DisabledTextColor = color, _color = color, _font = font, _align = align,
+                _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+            })
+            tb.OverrideTextColor = function(c)
+                tb.TextColor = c
+                tb.HoverTextColor = c
+                tb.SelectedTextColor = c
+                tb.DisabledTextColor = c
+            end
+            return tb
+        end,
+        Image = function(rt, sprite, scale_to_fit)
+            return make_tracked_widget("Image", rt, {
+                Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
             })
         end,
-        Button = function(rt, text, align, style)
+        Button = function(rt, text, align, style, color)
+            local btn_frame = make_tracked_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+            local btn_tb
+            btn_tb = make_tracked_widget("TextBlock", nil, {
+                Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+            })
+            btn_tb.OverrideTextColor = function(c)
+                btn_tb.TextColor = c
+                btn_tb.HoverTextColor = c
+                btn_tb.SelectedTextColor = c
+                btn_tb.DisabledTextColor = c
+            end
             return make_tracked_widget("Button", rt, {
-                Text = text, TextBlock = { OverflowClip = false },
+                Text = text, TextBlock = btn_tb, Frame = btn_frame, Color = color,
                 _align = align, _style = style, Selected = false, Enabled = true,
             })
         end,
@@ -5491,6 +5773,7 @@ end)()
             local lb = make_tracked_widget("ListBox", rt, {
                 Content = content,
                 BarScroll = 0,
+                Spacing = 0,
                 RecalculateChildren = function() end,
                 UpdateScrollBarSize = function() end,
             })
@@ -5536,7 +5819,7 @@ end)()
     local function find_in_f(node, pred, out)
         if node == nil then return end
         if pred(node) then out[#out + 1] = node end
-        if node.Content ~= nil then find_in_f(node.Content, pred, out) end
+        if node._kind == "ListBox" and node.Content ~= nil then find_in_f(node.Content, pred, out) end
         for _, child in ipairs(node.Children or {}) do
             find_in_f(child, pred, out)
         end
@@ -5602,26 +5885,39 @@ end)()
     check("F3: first open think stays within 6 ms budget",
         open_elapsed <= 0.0061, string.format("%.3f ms", open_elapsed * 1000))
 
-    -- F2: root, header, footer all had Recalculate() called after their last child was added, top-down.
-    eq("F2: open created 3 chrome layout groups (root, header, footer)", #created_layout_groups, 3)
-    local root_lg, header_lg, footer_lg = created_layout_groups[1], created_layout_groups[2], created_layout_groups[3]
+    -- F2: root, header, and legend layout groups all had Recalculate() called after their last child, top-down.
+    eq("F2: open created 5 chrome layout groups (root, header, legend + 2 legend items)", #created_layout_groups, 5)
+    local root_lg, header_lg, legend_lg = created_layout_groups[1], created_layout_groups[2], created_layout_groups[3]
     check("F2: root Recalculate called after its last child",
         root_lg._recalc_count >= 1 and root_lg._recalc_seq > root_lg._last_child_seq)
     check("F2: header Recalculate called after its last child and after root",
         header_lg._recalc_count >= 1 and header_lg._recalc_seq > header_lg._last_child_seq
         and header_lg._recalc_seq > root_lg._recalc_seq)
-    check("F2: footer Recalculate called after its last child and after root",
-        footer_lg._recalc_count >= 1 and footer_lg._recalc_seq > footer_lg._last_child_seq
-        and footer_lg._recalc_seq > root_lg._recalc_seq)
+    check("F2: legend Recalculate called after its last child and after header",
+        legend_lg._recalc_count >= 1 and legend_lg._recalc_seq > legend_lg._last_child_seq
+        and legend_lg._recalc_seq > header_lg._recalc_seq)
+
+    local function find_f_row_names()
+        return find_f_widgets("TextBlock", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "console index "
+        end)
+    end
+    local function find_f_tiles(tooltip_prefix)
+        return find_f_widgets("Button", function(w)
+            return type(w.ToolTip) == "string"
+                and string.sub(w.ToolTip, 1, #tooltip_prefix) == tooltip_prefix
+        end)
+    end
+    local function find_f_footer_text()
+        local tbs = find_f_widgets("TextBlock")
+        return tbs[#tbs] and tbs[#tbs].Text or nil
+    end
 
     -- Step until first scan completes; record worst think time and total thinks.
     local first_scan_steps = 1
     local first_scan_worst = open_elapsed
     for _ = 1, 200 do
-        local rows_now = find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 4) == "[1] "
-        end)
-        if #rows_now > 0 then
+        if #find_f_row_names() > 0 then
             break
         end
         clock = clock + (1 / 60)
@@ -5639,19 +5935,16 @@ end)()
         first_scan_worst <= 0.0061, string.format("%.3f ms", first_scan_worst * 1000))
     eq("F3: first scan took GetItems snapshot exactly once", sub_3k_get_items_calls, 1)
 
-    -- Verify all 15 turrets rendered (shared loader, multi-slot railgun, no-loader hardpoint).
-    local rendered_headers = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-    end)
-    eq("Data precondition: all 15 turrets rendered", #rendered_headers, 15)
+    -- Verify 14 loader-backed turrets rendered (Turret 15 Hardpoint has no loader -> filtered out by M1!).
+    eq("M1/Data precondition: 14 loader-backed turrets rendered (hardpoint filtered out)", #find_f_row_names(), 14)
     local rail_details = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "multi-slot: not yet", 1, true) ~= nil
+        return w.Text == "Multi-slot loader: not supported yet"
     end)
-    eq("Data precondition: multi-slot railgun row shown", #rail_details, 1)
-    local hp_details = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "no loader", 1, true) ~= nil
+    eq("M1/Data precondition: multi-slot railgun row shown", #rail_details, 1)
+    local hp_names = find_f_widgets("TextBlock", function(w)
+        return w.Text == "Hardpoint"
     end)
-    eq("Data precondition: no-loader hardpoint row shown", #hp_details, 1)
+    eq("M1/Data precondition: no-loader hardpoint filtered out", #hp_names, 0)
 
     -- F4: verify shared loader (turrets 1 & 2) was checked exactly once per distinct identifier (32 total, not 64).
     local shared_can_first_pass = loader_can_calls[shared_loader.ID] or 0
@@ -5756,38 +6049,34 @@ end)()
     eq("F1: open dropdown stays Dropped=true", kept_dd.Dropped, true)
     eq("F1: refresh with open dropdown creates 0 widgets", widgets_created, 0)
 
-    -- F1: changed condition, count, choice, and swap state update IN PLACE (0 widgets created, 0 ClearChildren).
+    -- F1/M10: changed condition, count, choice, and swap state update IN PLACE (0 widgets created, 0 ClearChildren).
     t3_state.loaded.Condition = 45
     t3_state.loaded.ConditionPercentage = 45
     -- Replace one non-ammo item with an extra free physicoriumammobox (count 2 -> 3, keeps 3,000 items).
     sub_3k_raw_items[#sub_3k_raw_items - 1] = make_ammo_box(next_id(), "physicoriumammobox", 100, sub_3k, 28, 0)
-    -- Change choice on bot-manned Turret 1 (show_send stays false, ammo buttons stay same two ids).
+    -- Change choice on bot-manned Turret 1 (show_send stays false, tiles stay same three ids).
     t1_shared_a.AddTag("ammowant:coilgunammoboxpiercing")
-    -- Start a pending swap on Turret 3 so swap_state changes "" -> "swapping: Bob" and Send disables.
+    -- Start a pending swap on Turret 3 so status changes to "Bob is swapping to ..." and Send disables.
     print = function() end
     TurretAmmoOrders.send(bot_bob.ID, 3, { turret_id = t3_state.turret.ID })
     print = real_print
 
     reset_gui_metrics()
     run_one_steady_pass()
-    eq("F1: condition/count/choice/swap change creates 0 widgets", widgets_created, 0)
-    eq("F1: condition/count/choice/swap change clears 0 children", clear_children_calls, 0)
-    check("F1: changed condition (45%) updated in place",
+    eq("F1/M10: condition/count/choice/swap change creates 0 widgets", widgets_created, 0)
+    eq("F1/M10: condition/count/choice/swap change clears 0 children", clear_children_calls, 0)
+    check("F1/M10: changed condition (45%) updated loaded bar width in place",
+        (prop_writes.RelativeSize or 0) >= 1, tostring(prop_writes.RelativeSize))
+    check("F1/M10: changed count (x3) updated in place",
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x3" end) >= 1)
+    local t1_chosen_piercing = find_f_tiles("Piercing Coilgun Ammunition Box")
+    eq("F1/M10: changed choice Selected=true updated in place", t1_chosen_piercing[1].Selected, true)
+    check("F1/M10: changed choice tooltip updated in place",
+        string.find(t1_chosen_piercing[1].ToolTip, "Click again to clear", 1, true) ~= nil,
+        tostring(t1_chosen_piercing[1].ToolTip))
+    check("F1/M10: changed swap state updated in place",
         #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.find(w.Text, "45%", 1, true) ~= nil
-        end) >= 1)
-    check("F1: changed count (x3) updated in place",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) >= 1)
-    local t1_chosen_piercing = find_f_widgets("Button", function(w)
-        return w.Text == "* Piercing Coilgun Ammunition Box x1"
-    end)
-    eq("F1: changed choice label updated in place", #t1_chosen_piercing, 1)
-    eq("F1: changed choice Selected=true updated in place", t1_chosen_piercing[1].Selected, true)
-    check("F1: changed swap state (swapping: Bob) updated in place",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.find(w.Text, "swapping: Bob", 1, true) ~= nil
+            return w.Text == "Bob is swapping to Physicorium Coilgun Ammunition Box"
         end) == 1)
     eq("F1: Send dropdown disabled in place while swapping", kept_dd.ButtonEnabled, false)
     eq("F1: Send button disabled in place while swapping",
@@ -5827,46 +6116,38 @@ end)()
         all_recalc_after_children, true)
     eq("F2: nested LayoutGroups recalculated top-down (parent before child)", all_top_down, true)
 
-    -- F5: clicks (set, shared-loader refusal, send, clear) perform ZERO item scans and update the row in the same tick!
-    -- First clear Turret 3's swap via Clear button click.
-    local clear_btns_f = find_f_widgets("Button", function(w) return w.Text == "Clear" end)
-    local t3_clear_btn = clear_btns_f[3]
+    -- F5/M6: clicks (set, shared-loader refusal, send, click-again-to-clear) perform ZERO item scans
+    -- and update the row in the same tick!
+    -- First clear Turret 3's swap by clicking its chosen Physicorium tile again (M6: no Clear button).
+    local t3_phys_tile = find_f_tiles("Physicorium Coilgun Ammunition Box")[3]
     local scans_before_click = sub_3k_get_items_calls
     print = function() end
-    t3_clear_btn.OnClicked()
+    t3_phys_tile.OnClicked()
     print = real_print
-    eq("F5: Clear click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
-    eq("F5: Clear click removes tag in same tick", t3_state.turret.HasTag("ammowant:physicoriumammobox"), false)
-    eq("F5: Clear click updates row in same tick (Send row removed)", #find_f_widgets("DropDown"), 0)
+    eq("F5/M6: click-chosen-to-clear performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
+    eq("F5/M6: click-chosen-to-clear removes tag in same tick",
+        t3_state.turret.HasTag("ammowant:physicoriumammobox"), false)
+    eq("F5/M6: click-chosen-to-clear updates row in same tick (Send row removed)", #find_f_widgets("DropDown"), 0)
 
-    -- Click ammo button on Turret 4 (unmanned coilgun) -> 0 scans, same-tick row update with * mark and Send row!
-    local t4_phys_btns = find_f_widgets("Button", function(w)
-        return w.Text == "Physicorium Coilgun Ammunition Box x3"
-    end)
+    -- Click ammo tile on Turret 4 (unmanned coilgun) -> 0 scans, same-tick row update with chosen mark and Send row!
+    local t4_phys_btns = find_f_tiles("Physicorium Coilgun Ammunition Box")
     scans_before_click = sub_3k_get_items_calls
     t4_phys_btns[4].OnClicked()
     eq("F5: Set click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
     eq("F5: Set click writes ammowant tag", t4_turret.HasTag("ammowant:physicoriumammobox"), true)
     eq("F5: Set click updates row in same tick (Send dropdown appeared)", #find_f_widgets("DropDown"), 1)
-    check("F5: Set click updates chosen button label in same tick",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) == 1)
+    eq("F5/M6: Set click marks chosen tile Selected=true in same tick",
+        find_f_tiles("Physicorium Coilgun Ammunition Box")[4].Selected, true)
 
     -- Shared-loader refusal on Turret 2 (shares loader with Turret 1, which wants coilgunammoboxpiercing): 0 scans!
     scans_before_click = sub_3k_get_items_calls
-    local t2_phys_btns = find_f_widgets("Button", function(w)
-        return w.Text == "Physicorium Coilgun Ammunition Box x3"
-    end)
+    local t2_phys_btns = find_f_tiles("Physicorium Coilgun Ammunition Box")
     t2_phys_btns[2].OnClicked()
     eq("F5: shared-loader refusal click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
     eq("F5: shared-loader refusal wrote no tag on Turret 2", t2_shared_b.HasTag("ammowant:physicoriumammobox"), false)
-    local res_tbs = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.sub(w.Text, 1, 8) == "Result: "
-    end)
-    check("F5: shared-loader refusal names [1] Coilgun Shared A in footer",
-        res_tbs[1] ~= nil and string.find(res_tbs[1].Text, "shared with [1] Coilgun Shared A", 1, true) ~= nil,
-        tostring(res_tbs[1] and res_tbs[1].Text))
+    check("F5/M9: shared-loader refusal names [1] Coilgun Shared A in footer",
+        string.find(find_f_footer_text() or "", "shared with [1] Coilgun Shared A", 1, true) ~= nil,
+        tostring(find_f_footer_text()))
 
     -- Click Send on Turret 4 -> 0 item scans, builds MoveItem, updates row in same tick!
     scans_before_click = sub_3k_get_items_calls
@@ -5880,14 +6161,14 @@ end)()
     eq("F5: Send click disables Send button in same tick",
         find_f_widgets("Button", function(w) return w.Text == "Send" end)[1].Enabled, false)
 
-    -- F5: console `turretammo list` still runs its own full scan and prints all 15 turrets.
+    -- F5/M1: console `turretammo list` still runs its own full scan and prints all 15 turrets (including Hardpoint).
     local scans_before_console = sub_3k_get_items_calls
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     commands["turretammo"].fn({ "list" })
     print = real_print
     eq("F5: console list keeps its own full scan", sub_3k_get_items_calls, scans_before_console + 1)
-    eq("F5: console list outputs all 15 turrets", #printed, 15)
+    eq("F5/M1: console list still outputs all 15 turrets", #printed, 15)
 
     -- F4: counts are NOT published mid-pass (mutate count mid-pass; old count stays until pass completes).
     sub_3k_raw_items[#sub_3k_raw_items - 3] = make_ammo_box(next_id(), "physicoriumammobox", 100, sub_3k, 31, 0)
@@ -5895,23 +6176,18 @@ end)()
     f_think() -- start pass (only first ~40 items read; not finished yet!)
     f_think()
     check("F4: mid-pass count is not published yet (still x3, not x4)",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) == 1)
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x3" end) >= 1
+        and #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) == 0)
     -- Finish the pass: now x4 is published.
     for _ = 1, 200 do
         clock = clock + (1 / 60)
         f_think()
-        if #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x4"
-        end) == 1 then
+        if #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) >= 1 then
             break
         end
     end
-    eq("F4: completed pass publishes updated x4 count",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x4"
-        end), 1)
+    check("F4: completed pass publishes updated x4 count",
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) >= 1)
 
     -- F4: turret cache re-finds at >= 30 s, and immediately when a cached turret is Removed.
     turret_get_comp_calls = 0
@@ -5936,7 +6212,7 @@ end)()
     print = real_print
 
     -- F7: closing the panel prints the evidence line with worst step ms, steps, items, and rebuild count.
-    local close_btn_f = find_f_widgets("Button", function(w) return w.Text == "Close" end)[1]
+    local close_btn_f = find_f_widgets("Button", function(w) return w.Text == "X" end)[1]
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     close_btn_f.OnClicked()
@@ -5953,7 +6229,7 @@ end)()
     check("F7: steps are counted", (tonumber(f7_steps) or 0) > 100, tostring(f7_steps))
     check("F7: rebuilds are counted", (tonumber(f7_rebuilds) or 0) >= 2, tostring(f7_rebuilds))
 
-    -- F6: closed does zero work, and reopening in the same round shows all 15 rows AT ONCE with 0 item scans!
+    -- F6: closed does zero work, and reopening in the same round shows all 14 loader-backed rows AT ONCE with 0 scans!
     non_ammo_reads = {}
     local scans_while_closed_start = sub_3k_get_items_calls
     for _ = 1, 20 do
@@ -5969,10 +6245,7 @@ end)()
     eq("F6: reopen shows panel immediately", #screen_children_f, 1)
     eq("F6: reopen shows zero Reading turrets... placeholder",
         #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 0)
-    local reopened_headers = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-    end)
-    eq("F6: reopen shows all 15 rows at once on open tick", #reopened_headers, 15)
+    eq("F6/M1: reopen shows all 14 loader-backed rows at once on open tick", #find_f_row_names(), 14)
     eq("F6: reopen performed zero item scans on open tick", sub_3k_get_items_calls, scans_while_closed_start)
 
     -- F6: close mid-pass stops unfinished pass; zero work while closed.
@@ -5980,7 +6253,7 @@ end)()
     f_think() -- starts a pass
     local scans_mid_pass = sub_3k_get_items_calls
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     non_ammo_reads = {}
     for _ = 1, 10 do
@@ -6025,19 +6298,17 @@ end)()
     local f_core_think = hook_adds["think/turretammo.think"]
     local f_crew_patch = patches["turretammo.crewaioperate.before"]
 
-    -- Wait for panel to finish its fresh open scan so all 15 rows are rendered.
+    -- Wait for panel to finish its fresh open scan so all 14 loader-backed rows are rendered.
     for _ = 1, 200 do
         clock = clock + (1 / 60)
         f_think()
-        if #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 4) == "[1] "
-        end) > 0 then
+        if #find_f_row_names() > 0 then
             break
         end
     end
 
-    -- H9: at most 4 rows updated per draw think (change all single-slot loaded boxes so 13 rows change text).
-    -- First advance past any active back-off countdown so only detail_tb.Text changes on the 13 single-slot rows.
+    -- H9: at most 4 rows updated per draw think (change all single-slot loaded boxes so 13 rows update bar width).
+    -- First advance past any active back-off countdown so only bar_frame.RectTransform.RelativeSize changes.
     clock = clock + 40.0
     run_one_steady_pass()
     for _, box_item in ipairs(single_slot_loaded_boxes) do
@@ -6054,18 +6325,18 @@ end)()
         clock = clock + (1 / 60)
     end
     eq("H9 draw-cap setup: scan completed", last_step_completed, true)
-    -- Draw think 1 builds row models only (0 row detail_tb Text writes).
+    -- Draw think 1 builds row models only (0 bar RelativeSize writes).
     reset_gui_metrics()
     clock = clock + (1 / 60)
     f_think()
-    eq("H9: draw think 1 builds models with 0 row Text writes", prop_writes.Text or 0, 0)
+    eq("H9: draw think 1 builds models with 0 row bar writes", prop_writes.RelativeSize or 0, 0)
     -- Draw thinks 2..5 update at most 4 rows each (total 13 single-slot rows changed -> 4, 4, 4, 1).
     local draw_think_writes = {}
     for d = 1, 4 do
         reset_gui_metrics()
         clock = clock + (1 / 60)
         f_think()
-        draw_think_writes[d] = prop_writes.Text or 0
+        draw_think_writes[d] = prop_writes.RelativeSize or 0
         check("H9: draw think " .. tostring(d + 1) .. " updates at most 4 rows",
             draw_think_writes[d] <= 4, tostring(draw_think_writes[d]))
     end
@@ -6073,21 +6344,17 @@ end)()
         draw_think_writes[1] + draw_think_writes[2] + draw_think_writes[3] + draw_think_writes[4], 13)
 
     -- H9: a click rebuilds immediately even with a dropdown open (F2 exception).
-    -- Put a wanted tag on unmanned Turret 4 via its ammo button so a dropdown exists, open it, then click Clear.
+    -- Put a wanted tag on unmanned Turret 4 via its ammo tile so a dropdown exists, open it, then click tile to clear.
     local h9_dd_before = find_f_widgets("DropDown")
     if #h9_dd_before == 0 then
-        local phys_btns_h9 = find_f_widgets("Button", function(w)
-            return type(w.Text) == "string"
-                and string.find(w.Text, "Physicorium Coilgun Ammunition Box", 1, true) ~= nil
-        end)
-        phys_btns_h9[4].OnClicked()
+        find_f_tiles("Physicorium Coilgun Ammunition Box")[4].OnClicked()
         h9_dd_before = find_f_widgets("DropDown")
     end
     check("H9 click-with-dropdown setup: dropdown present", #h9_dd_before >= 1)
     h9_dd_before[1].Dropped = true
     reset_gui_metrics()
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Clear" end)[4].OnClicked()
+    find_f_tiles("Physicorium Coilgun Ammunition Box")[4].OnClicked()
     print = real_print
     eq("H9: click rebuilds immediately with dropdown open (ClearChildren=1)", clear_children_calls, 1)
     eq("H9: click with dropdown open applied structure change immediately", #find_f_widgets("DropDown"), 0)
@@ -6118,15 +6385,10 @@ end)()
     eq("H1 setup: pass reached build_entries and built Turret 1 with old tag", h1_build_started, true)
     eq("H1 setup: pass has not completed yet", last_step_completed, false)
     -- Click Piercing on Turret 1 mid-pass!
-    local t1_pierce_btn = find_f_widgets("Button", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-    end)[1]
+    local t1_pierce_btn = find_f_tiles("Piercing Coilgun Ammunition Box")[1]
     t1_pierce_btn.OnClicked()
-    check("H1: click immediately marked Piercing on Turret 1",
-        #find_f_widgets("Button", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 2) == "* "
-                and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-        end) == 1)
+    eq("H1: click immediately marked Piercing on Turret 1",
+        find_f_tiles("Piercing Coilgun Ammunition Box")[1].Selected, true)
     -- Finish the running pass without starting a new one!
     for _ = 1, 200 do
         clock = clock + (1 / 60)
@@ -6141,13 +6403,10 @@ end)()
     end
     eq("H1: click mid-pass did not drop or restart the running pass (only 1 GetItems)",
         sub_3k_get_items_calls, scans_before_h1 + 1)
-    eq("H1: completed older pass did NOT undo the click (Piercing still marked *)",
-        #find_f_widgets("Button", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 2) == "* "
-                and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-        end), 1)
-    -- Clear Turret 1 tag so shared loader stays clean.
-    find_f_widgets("Button", function(w) return w.Text == "Clear" end)[1].OnClicked()
+    eq("H1: completed older pass did NOT undo the click (Piercing still chosen)",
+        find_f_tiles("Piercing Coilgun Ammunition Box")[1].Selected, true)
+    -- Clear Turret 1 tag by clicking Piercing again (M6) so shared loader stays clean.
+    find_f_tiles("Piercing Coilgun Ammunition Box")[1].OnClicked()
 
     -- H2: panel Send finding no usable box in its cached pool requests a pass and returns exact refusal text;
     -- console send keeps the unchanged refusal text.
@@ -6335,8 +6594,9 @@ end)()
     clock = clock + (1 / 60)
     f_think()
     eq("H4: closing dropdown after Pass 2 queued does ONLY 1 rebuild (Pass 1 dropped)", clear_children_calls, 1)
-    check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box x1 present)",
-        #find_f_widgets("Button", function(w) return w.Text == "Coilgun Ammunition Box x1" end) >= 1)
+    check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box count x1 present)",
+        #find_f_tiles("Coilgun Ammunition Box") >= 1
+        and #find_f_widgets("TextBlock", function(w) return w.Text == "x1" end) >= 1)
     -- Subcase 4b: keep dropdown open across Pass 2 queueing -> still obeys F2 (0 rebuilds until closed)!
     local h4_dd2 = find_f_widgets("DropDown")[1]
     h4_dd2.Dropped = true
@@ -6366,7 +6626,7 @@ end)()
     t1_shared_a.GetTags = function()
         if not mid_rem_triggered then
             mid_rem_triggered = true
-            t15_hardpoint.Removed = true
+            t4_turret.Removed = true
         end
         return orig_t1_get_tags_rem()
     end
@@ -6385,11 +6645,8 @@ end)()
         clock = clock + (1 / 60)
         f_think()
     end
-    eq("H9: 14 turrets rendered after hardpoint removed mid-pass",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-        end), 14)
-    t15_hardpoint.Removed = false
+    eq("H9: 13 loader-backed turrets rendered after t4_turret removed mid-pass", #find_f_row_names(), 13)
+    t4_turret.Removed = false
     clock = clock + 31.0
     run_one_steady_pass()
 
@@ -6442,10 +6699,7 @@ end)()
         f_think()
     end
     check("H9: snapshot shorter than cached turret count re-ran find_turrets", turret_get_comp_calls > 0)
-    eq("H9: shorter snapshot rendered 1 turret",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-        end), 1)
+    eq("H9: shorter snapshot rendered 1 turret", #find_f_row_names(), 1)
     sub_3k_raw_items = saved_sub3k_raw
     clock = clock + 31.0
     run_one_steady_pass()
@@ -6483,7 +6737,7 @@ end)()
     eq("H9: GetItems throwing does not close panel", #screen_children_f, 1)
     check("H9: GetItems throwing renders empty sub message cleanly",
         #find_f_widgets("TextBlock", function(w) return w.Text == "No turrets found on main submarine." end) == 1)
-    -- Restore 15 rows and close panel for H7 Data Precondition tests!
+    -- Restore 14 rows and close panel for H7 Data Precondition tests!
     clock = clock + 31.0
     last_step_completed = false
     for _ = 1, 200 do
@@ -6498,7 +6752,7 @@ end)()
         f_think()
     end
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     eq("H7 setup: panel is closed", #screen_children_f, 0)
 
@@ -6650,7 +6904,7 @@ end)()
     -- Now CLOSE the panel mid-pass! Gunner request must NOT be lost!
     local prev_comp_h7_close = select(2, TurretAmmoOrders.panel_snapshot()).completed_at
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     local core_finished_after_close = false
     for _ = 1, 200 do
@@ -7068,7 +7322,7 @@ end)()
                 return w.Text == "forced L2 same-frame boom"
             end) == 1)
         print = function() end
-        find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+        find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
         print = l_quiet
         scan.step = orig_step_l2
     end)()
@@ -7122,15 +7376,13 @@ end)()
         -- In the EXACT SAME FRAME (same clock!), panel thinks -> api_panel_step returns ready with 0 extra scan.step!
         f_think()
         eq("L8c: panel stepping in same frame did NO second scan.step", l8c_steps, 1)
-        -- Draw think renders the 15 rows received from the core's same-frame completion!
+        -- Draw think renders the 14 loader-backed rows received from the core's same-frame completion!
         clock = clock + (1 / 60)
         f_think()
-        eq("L8c: panel rendered all 15 rows from core's completed pass",
-            #find_f_widgets("TextBlock", function(w)
-                return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-            end), 15)
+        eq("L8c: panel rendered all 14 loader-backed rows from core's completed pass",
+            #find_f_row_names(), 14)
         print = function() end
-        find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+        find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
         print = l_quiet
         scan.step = orig_step_l8c
     end)()
@@ -7652,6 +7904,723 @@ end)()
         check("L6 gunner (after 10 s): logs again",
             has_line(printed, "[TurretAmmoOrders] slow gunner: 17.0 ms"), table.concat(printed, "|"))
     end
+end)()
+
+-- Part 8: 0.3.0 icon menu (rules M1-M10, DA(V) Knuckle Duster data precondition) --------------
+
+;(function()
+    local panel_model = require("TurretAmmoOrders.panel_model")
+
+    -- Strict stub self-check: unknown members on strict stubs MUST raise.
+    do
+        local bad_col = make_strict_color(10, 20, 30, 255)
+        local ok_bad_c = pcall(function() return bad_col.Alpha end)
+        eq("Strict stub: unknown Color member raises", ok_bad_c, false)
+        local bad_img = make_strict_widget("Image", nil, {})
+        local ok_bad_i = pcall(function() bad_img.ScaleToFit = true end)
+        eq("Strict stub: unknown GUIImage member raises", ok_bad_i, false)
+        local bad_fr = make_strict_widget("Frame", nil, {})
+        local ok_bad_f = pcall(function() bad_fr.Recalculate() end)
+        eq("Strict stub: Frame.Recalculate raises", ok_bad_f, false)
+    end
+
+    -- Pure M8 precedence & all 7 status cases + colours + M4 tile sizing (> 7 shrinks).
+    do
+        local function make_m8_entry(overrides)
+            local e = {
+                index = 3, turret_id = 301, turret_name = "Swarm Torpedo Launcher",
+                loader_name = "Swarm Loader", capacity = 1,
+                contained = { { identifier = "swarm_he", condition = 80, condition_pct = 80 } },
+                loaded_id = "swarm_he", loaded_name = "Explosive Swarm Torpedoes",
+                loaded_condition = 80, loaded_condition_pct = 80,
+                wanted = "swarm_aa", wanted_name = "Anti-Armor Swarm Torpedoes",
+                aboard = { { identifier = "swarm_aa", name = "Anti-Armor Swarm Torpedoes", count = 2 } },
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            }
+            for k, v in pairs(overrides or {}) do
+                if v == false then
+                    e[k] = nil
+                else
+                    e[k] = v
+                end
+            end
+            return e
+        end
+        local bots = { { id = 1, name = "Artie Dolittle", label = "Artie Dolittle" } }
+
+        -- 1. No choice -> grey
+        local r1 = panel_model.build_row(make_m8_entry({ wanted = false, wanted_name = false }), bots)
+        eq("M8 #1 no choice text", r1.status_text, "No choice: bots reload as usual")
+        eq("M8 #1 no choice color", r1.status_color, "grey")
+        eq("M8 #1 no choice hides Send", r1.show_send, false)
+
+        -- 2. Swap running (beats backoff, loaded, none aboard) -> orange
+        local r2 = panel_model.build_row(make_m8_entry({
+            pending_bot = "Pamela Carey", backoff_seconds = 15,
+            contained = { { identifier = "swarm_aa", condition = 100 } },
+            aboard = {},
+        }), bots)
+        eq("M8 #2 swap running text", r2.status_text, "Pamela Carey is swapping to Anti-Armor Swarm Torpedoes")
+        eq("M8 #2 swap running color", r2.status_color, "orange")
+
+        -- 3. Backed off (beats loaded, none aboard) -> orange
+        local r3 = panel_model.build_row(make_m8_entry({ backoff_seconds = 11.2, aboard = {} }), bots)
+        eq("M8 #3 backed off text", r3.status_text, "Retrying in 12 s")
+        eq("M8 #3 backed off color", r3.status_color, "orange")
+
+        -- 4. Chosen type loaded (beats none aboard) -> green
+        local r4 = panel_model.build_row(make_m8_entry({
+            contained = { { identifier = "swarm_aa", condition = 70 } },
+            loaded_id = "swarm_aa", loaded_name = "Anti-Armor Swarm Torpedoes",
+            aboard = {},
+        }), bots)
+        eq("M8 #4 loaded text", r4.status_text, "Ready: Anti-Armor Swarm Torpedoes")
+        eq("M8 #4 loaded color", r4.status_color, "green")
+        eq("M8 #4 loaded hides Send", r4.show_send, false)
+
+        -- 5. None aboard -> red, and Send is NOT offered!
+        local r5 = panel_model.build_row(make_m8_entry({ aboard = {} }), bots)
+        eq("M8 #5 none aboard text", r5.status_text, "None aboard: Anti-Armor Swarm Torpedoes")
+        eq("M8 #5 none aboard color", r5.status_color, "red")
+        eq("M8 #5 none aboard hides Send", r5.show_send, false)
+
+        -- 6. Manned by a bot -> orange, no Send
+        local r6 = panel_model.build_row(make_m8_entry({
+            manned_by = { kind = "bot", name = "Ignatius May" },
+        }), bots)
+        eq("M8 #6 manned by bot text", r6.status_text, "Waiting for Ignatius May")
+        eq("M8 #6 manned by bot color", r6.status_color, "orange")
+        eq("M8 #6 manned by bot hides Send", r6.show_send, false)
+
+        -- 7. Else (unmanned or player, spare aboard) -> orange, offers Send
+        local r7 = panel_model.build_row(make_m8_entry({}), bots)
+        eq("M8 #7 send a bot text", r7.status_text, "Send a bot: Anti-Armor Swarm Torpedoes")
+        eq("M8 #7 send a bot color", r7.status_color, "orange")
+        eq("M8 #7 send a bot offers Send", r7.show_send, true)
+
+        -- M4 tile layout: <= 7 full size, > 7 shrinks to fit within width 1.0.
+        local lay3 = panel_model.compute_tile_layout(3)
+        local lay7 = panel_model.compute_tile_layout(7)
+        local lay10 = panel_model.compute_tile_layout(10)
+        eq("M4: 3 tiles and 7 tiles share full width", lay3.width, lay7.width)
+        eq("M4: 3 tiles and 7 tiles share full height", lay3.height, lay7.height)
+        check("M4: 7 tiles fit inside 1.0", 7 * lay7.width + 6 * lay7.gap <= 1.0001)
+        check("M4: 10 tiles shrink width below 7-tile size", lay10.width < lay7.width)
+        check("M4: 10 tiles shrink height below 7-tile size", lay10.height < lay7.height)
+        check("M4: 10 tiles fit inside 1.0", 10 * lay10.width + 9 * lay10.gap <= 1.0001)
+
+        -- M2: filtered-out turret with duplicate name does NOT trigger numbering on shown row.
+        local dup_filtered = panel_model.build_rows({
+            bots = {},
+            turrets = {
+                { index = 1, turret_id = 1, turret_name = "Depth Charge Tube", loader_name = nil, capacity = 0 },
+                {
+                    index = 2, turret_id = 2, turret_name = "Depth Charge Tube",
+                    loader_name = "DC Loader", capacity = 1,
+                },
+            },
+        })
+        eq("M1/M2: filtered duplicate leaves 1 row", #dup_filtered, 1)
+        eq("M2: shown row not numbered when duplicate was filtered out",
+            dup_filtered[1].display_name, "Depth Charge Tube")
+        eq("M2: kept row preserves original console index 2", dup_filtered[1].index, 2)
+        eq("M2: kept row tooltip shows console index 2",
+            dup_filtered[1].name_tooltip, "console index 2")
+    end
+
+    -- DA(V) Knuckle Duster Data Precondition fixture (8 turrets: 2 filtered out, 6 shown; 2 Depth Charge Tubes).
+    local kd_sub = { ID = 8800 }
+    local kd_items = {}
+    kd_sub.GetItems = function() return kd_items end
+
+    local kd_prefab_reads = {}
+    local function add_kd_prefab(id, name, accept_tag, icon_opts)
+        local p = make_prefab(id, { accept_tag }, name, icon_opts)
+        if icon_opts and icon_opts.throw_icon then
+            local raw = p
+            p = setmetatable({}, {
+                __index = function(_, key)
+                    kd_prefab_reads[id] = (kd_prefab_reads[id] or 0) + 1
+                    if key == "InventoryIcon" then
+                        error("simulated icon getter boom", 0)
+                    end
+                    return raw[key]
+                end,
+            })
+        elseif icon_opts and icon_opts.track_reads then
+            local raw = p
+            p = setmetatable({}, {
+                __index = function(_, key)
+                    if key == "InventoryIcon" or key == "Sprite" then
+                        kd_prefab_reads[id] = (kd_prefab_reads[id] or 0) + 1
+                    end
+                    return raw[key]
+                end,
+            })
+        end
+        prefab_map[id] = p
+        return p
+    end
+
+    add_kd_prefab("swarm_he", "Explosive Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("swarm_aa", "Anti-Armor Swarm Torpedoes", "swarmammo", {
+        inventory_icon = { _sprite_id = "swarm_aa_inv" },
+        inventory_icon_color = { R = 255, G = 200, B = 120, A = 255 },
+        sprite = { _sprite_id = "swarm_aa_spr" },
+        sprite_color = { R = 10, G = 20, B = 30, A = 255 },
+        track_reads = true,
+    })
+    add_kd_prefab("swarm_inc", "Incendiary Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("swarm_adv", "Advanced Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("depthcharge", "Depth Charge", "depthchargeammo")
+    add_kd_prefab("nucleardepthcharge", "Nuclear Depth Charge", "depthchargeammo")
+    add_kd_prefab("thales_std", "Thales Ammo", "thalesammo", {
+        no_inventory_icon = true,
+        sprite = { _sprite_id = "thales_std_spr" },
+        sprite_color = { R = 120, G = 180, B = 240, A = 255 },
+    })
+    add_kd_prefab("thales_chain", "Chaining Thales Ammo", "thalesammo")
+    add_kd_prefab("thales_power", "Powerful Thales Ammo", "thalesammo")
+    add_kd_prefab("cut_std", "Cutting Laser Ammo", "cuttinglaserammo")
+    add_kd_prefab("cut_aa", "Anti-Armor Cutting Laser Ammo", "cuttinglaserammo")
+    add_kd_prefab("cut_bio", "Anti-Bio Cutting Laser Ammo", "cuttinglaserammo", { no_sprite = true })
+    add_kd_prefab("torp_exp", "Explosive Torpedo", "torpedoammo")
+    add_kd_prefab("torp_board", "Boarding Torpedo", "torpedoammo")
+    add_kd_prefab("torp_hull", "Hullbuster Torpedo", "torpedoammo", { throw_icon = true })
+
+    local kd_seq = 8801
+    local function kd_id()
+        kd_seq = kd_seq + 1
+        return kd_seq
+    end
+    local function make_kd_box(pid, cond, x)
+        local p = prefab_map[pid]
+        local b = make_item({
+            id = kd_id(), name = p.Name.Value, prefab_id = pid, prefab = p,
+            tags = p.Tags, submarine = kd_sub, condition = cond, x = x or 10, y = 0,
+        })
+        b.ConditionPercentage = cond
+        return b
+    end
+
+    local bot_pam = make_bot("Pamela Carey", true, true)
+    local bot_ign = make_bot("Ignatius May", true, true)
+    local bot_ros = make_bot("Rosina Little", true, true)
+    local bot_art = make_bot("Artie Dolittle", true, true)
+    local player_cap = make_bot("Captain", false, true)
+
+    -- [1] plasmathruster: Turret component, NO linked loader (filtered out by M1).
+    local kd_thruster = make_turret(8810, "Plasma Thruster", "plasmathruster", { "turret" }, kd_sub, {})
+    -- [2] turrethardpoint: linked to blankloader WITHOUT ItemContainer (filtered out by M1).
+    local kd_blankloader = make_item({
+        id = 8811, name = "Blank Loader", prefab_id = "blankloader", tags = {}, submarine = kd_sub, components = {},
+    })
+    local kd_hardpoint = make_turret(8812, "Turret Hardpoint", "turrethardpoint", { "turret" }, kd_sub,
+        { kd_blankloader })
+
+    -- [3] swarmlauncher (Pamela Carey, loaded swarm_aa 80%, chosen swarm_aa)
+    local kd_swarm_loaded = make_kd_box("swarm_aa", 80, 10)
+    local kd_swarm_loader = make_loader(8813, "Swarm Loader", "swarmlauncherloader", { "turretammosource" },
+        1, "swarmammo", kd_sub, 10, 0, { kd_swarm_loaded })
+    local kd_swarm, kd_swarm_comp = make_turret(8814, "Swarm Torpedo Launcher", "swarmlauncher", { "turret" },
+        kd_sub, { kd_swarm_loader })
+    kd_swarm_comp.User = bot_pam
+    kd_swarm.AddTag("ammowant:swarm_aa")
+
+    -- [4] depthchargetube #1 (Unmanned, loaded depthcharge 100%)
+    local kd_dc1_loaded = make_kd_box("depthcharge", 100, 20)
+    local kd_dc1_loader = make_loader(8815, "Depth Charge Loader", "depthchargeloader", { "depthchargeammosource" },
+        1, "depthchargeammo", kd_sub, 20, 0, { kd_dc1_loaded })
+    local kd_dc1 = make_turret(8816, "Depth Charge Tube", "depthchargetube", { "turret" }, kd_sub, { kd_dc1_loader })
+
+    -- [5] depthchargetube #2 (Unmanned, empty loader)
+    local kd_dc2_loader = make_loader(8817, "Depth Charge Loader", "depthchargeloader", { "depthchargeammosource" },
+        1, "depthchargeammo", kd_sub, 25, 0, {})
+    local kd_dc2 = make_turret(8818, "Depth Charge Tube", "depthchargetube", { "turret" }, kd_sub, { kd_dc2_loader })
+
+    -- [6] thalescannon (Ignatius May, loaded thales_std 45%, chosen thales_power)
+    local kd_thales_loaded = make_kd_box("thales_std", 45, 30)
+    local kd_thales_loader = make_loader(8819, "Thales Loader", "thalesloader", { "turretammosource" },
+        1, "thalesammo", kd_sub, 30, 0, { kd_thales_loaded })
+    local kd_thales, kd_thales_comp = make_turret(8820, "Thales Arc Cannon", "thalescannon", { "turret" },
+        kd_sub, { kd_thales_loader })
+    kd_thales_comp.User = bot_ign
+    kd_thales.AddTag("ammowant:thales_power")
+
+    -- [7] cuttinglaserturret (Rosina Little, loaded cut_std 60%, chosen cut_bio with 0 spare!)
+    local kd_cut_loaded = make_kd_box("cut_std", 60, 40)
+    local kd_cut_loader = make_loader(8821, "Cutting Laser Loader", "cuttinglaserloader", { "turretammosource" },
+        1, "cuttinglaserammo", kd_sub, 40, 0, { kd_cut_loaded })
+    local kd_cut, kd_cut_comp = make_turret(8822, "Cutting Laser", "cuttinglaserturret", { "turret" },
+        kd_sub, { kd_cut_loader })
+    kd_cut_comp.User = bot_ros
+    kd_cut.AddTag("ammowant:cut_bio")
+
+    -- [8] torpedotube (Player-manned, loaded torp_board 100% with 0 spare!, chosen torp_exp)
+    local kd_torp_loaded = make_kd_box("torp_board", 100, 50)
+    local kd_torp_loader = make_loader(8823, "Torpedo Loader", "torpedoloader", { "turretammosource" },
+        1, "torpedoammo", kd_sub, 50, 0, { kd_torp_loaded })
+    local kd_torp, kd_torp_comp = make_turret(8824, "Torpedo Tube", "torpedotube", { "turret" },
+        kd_sub, { kd_torp_loader })
+    kd_torp_comp.User = player_cap
+    kd_torp.AddTag("ammowant:torp_exp")
+
+    local kd_spare_cut_aa = make_kd_box("cut_aa", 100, 42)
+    kd_items = {
+        kd_thruster, kd_blankloader, kd_hardpoint,
+        kd_swarm_loader, kd_swarm_loaded, kd_swarm,
+        kd_dc1_loader, kd_dc1_loaded, kd_dc1,
+        kd_dc2_loader, kd_dc2,
+        kd_thales_loader, kd_thales_loaded, kd_thales,
+        kd_cut_loader, kd_cut_loaded, kd_cut,
+        kd_torp_loader, kd_torp_loaded, kd_torp,
+        -- Spares aboard:
+        make_kd_box("swarm_he", 100), make_kd_box("swarm_he", 100),
+        make_kd_box("swarm_he", 100), make_kd_box("swarm_he", 100),
+        make_kd_box("swarm_aa", 100), make_kd_box("swarm_aa", 100), make_kd_box("swarm_aa", 100),
+        make_kd_box("swarm_inc", 100), make_kd_box("swarm_inc", 100),
+        make_kd_box("swarm_adv", 100),
+        make_kd_box("depthcharge", 100), make_kd_box("depthcharge", 100),
+        make_kd_box("nucleardepthcharge", 100),
+        make_kd_box("thales_std", 100), make_kd_box("thales_chain", 100), make_kd_box("thales_power", 100),
+        make_kd_box("cut_std", 100), kd_spare_cut_aa,
+        make_kd_box("torp_exp", 100), make_kd_box("torp_exp", 100), make_kd_box("torp_hull", 100),
+    }
+
+    local kd_screen_children = {}
+    local kd_widgets_created = 0
+    local kd_clear_calls = 0
+    local kd_setting_hit = false
+    local function make_kd_widget(kind, rt, initial)
+        kd_widgets_created = kd_widgets_created + 1
+        return make_strict_widget(kind, rt, initial, {
+            on_clear_children = function() kd_clear_calls = kd_clear_calls + 1 end,
+        })
+    end
+
+    setup_stubs({
+        client = true,
+        is_multiplayer = false,
+        main_sub = kd_sub,
+        characters = { bot_pam, bot_ign, bot_ros, bot_art, player_cap },
+    })
+    Hook.Patch = function(identifier, class_name, method_name, a4, a5, a6)
+        local param_types, callback, hook_type
+        if type(a4) == "function" then
+            param_types, callback, hook_type = nil, a4, a5
+        else
+            param_types, callback, hook_type = a4, a5, a6
+        end
+        patches[identifier] = {
+            identifier = identifier, class_name = class_name, method_name = method_name,
+            parameter_types = param_types, callback = callback, hook_type = hook_type,
+        }
+    end
+    Hook.RemovePatch = function(identifier) patches[identifier] = nil end
+    Vector2 = make_strict_vector2
+    Color = make_strict_color
+    Keys = { F6 = "F6", Escape = "Escape" }
+    PlayerInput = { KeyHit = function() return false end }
+    local kd_screen_frame = {
+        Children = kd_screen_children,
+        RemoveChild = function(child)
+            for i = #kd_screen_children, 1, -1 do
+                if kd_screen_children[i] == child then
+                    table.remove(kd_screen_children, i)
+                end
+            end
+        end,
+    }
+    kd_screen_frame.RectTransform = { _owner = kd_screen_frame }
+    GUI = {
+        Anchor = make_strict_enum("Anchor", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Alignment = make_strict_enum("Alignment", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
+        KeyboardDispatcher = { Subscriber = nil },
+        InputBlockingMenuOpen = false,
+        PauseMenuOpen = false,
+        SettingsMenuOpen = false,
+        Screen = { Selected = { Frame = kd_screen_frame } },
+        RectTransform = function(size, parent_rt, anchor) return make_strict_rt(size, parent_rt, anchor) end,
+        Frame = function(rt, style, color) return make_kd_widget("Frame", rt, { _style = style, Color = color }) end,
+        LayoutGroup = function(rt, is_h, anchor)
+            return make_kd_widget("LayoutGroup", rt, { _horizontal = is_h, _child_anchor = anchor })
+        end,
+        TextBlock = function(rt, text, color, font, align, wrap, style)
+            local tb
+            tb = make_kd_widget("TextBlock", rt, {
+                Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                DisabledTextColor = color, _color = color, _font = font, _align = align,
+                _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+            })
+            tb.OverrideTextColor = function(c)
+                tb.TextColor = c
+                tb.HoverTextColor = c
+                tb.SelectedTextColor = c
+                tb.DisabledTextColor = c
+            end
+            return tb
+        end,
+        Image = function(rt, sprite, scale_to_fit)
+            return make_kd_widget("Image", rt, {
+                Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
+            })
+        end,
+        Button = function(rt, text, align, style, color)
+            local bf = make_kd_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+            local btb
+            btb = make_kd_widget("TextBlock", nil, {
+                Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+            })
+            btb.OverrideTextColor = function(c)
+                btb.TextColor = c
+                btb.HoverTextColor = c
+                btb.SelectedTextColor = c
+                btb.DisabledTextColor = c
+            end
+            return make_kd_widget("Button", rt, {
+                Text = text, TextBlock = btb, Frame = bf, Color = color,
+                _align = align, _style = style, Selected = false, Enabled = true,
+            })
+        end,
+        ListBox = function(rt)
+            local content = make_kd_widget("ListBoxContent", nil, {})
+            return make_kd_widget("ListBox", rt, {
+                Content = content, BarScroll = 0, Spacing = 0,
+                RecalculateChildren = function() end, UpdateScrollBarSize = function() end,
+            })
+        end,
+        DropDown = function(rt, text, elem_count)
+            local dd = make_kd_widget("DropDown", rt, {
+                Text = text, _elem_count = elem_count, _items = {},
+                SelectedData = nil, Dropped = false, ButtonEnabled = true,
+            })
+            dd.AddItem = function(label, data) dd._items[#dd._items + 1] = { label = label, data = data } end
+            dd.Select = function(zero_idx)
+                local item = dd._items[zero_idx + 1]
+                if item ~= nil then
+                    dd.SelectedData = item.data
+                    dd.Text = item.label
+                end
+            end
+            return dd
+        end,
+    }
+    SettingControl = { _type = "SettingControl" }
+    SettingBase = { Boolean = { _type = "Boolean" } }
+    local kd_pkgs = { { Name = "Turret Ammo Orders" } }
+    local kd_pkg_i = 0
+    ContentPackageManager = {
+        EnabledPackages = { All = function() kd_pkg_i = kd_pkg_i + 1; return kd_pkgs[kd_pkg_i] end },
+    }
+    ConfigService = {
+        TryGetConfig = function(kind, _, name)
+            if kind == SettingControl and name == "PanelKey" then
+                return true, { IsHit = function() return kd_setting_hit == true end }
+            end
+            if kind == SettingBase.Boolean and name == "PauseOnOpen" then
+                return true, { Value = false }
+            end
+            return false, nil
+        end,
+    }
+
+    load_autorun()
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    dofile(mod_lua_dir .. "/Autorun/turretammo_panel.lua")
+    print = real_print
+
+    local kd_think = hook_adds["think/turretammo.panel.think"]
+    local kd_roundend = hook_adds["roundEnd/turretammo.panel.roundend"]
+
+    local function kd_step_draw()
+        for _ = 1, 8 do
+            kd_think()
+        end
+    end
+    local function kd_find(kind, pred)
+        local out = {}
+        local function walk(node)
+            if node == nil then return end
+            if node._kind == kind and (pred == nil or pred(node)) then
+                out[#out + 1] = node
+            end
+            if node._kind == "ListBox" and node.Content ~= nil then
+                walk(node.Content)
+            end
+            for _, c in ipairs(node.Children or {}) do
+                walk(c)
+            end
+        end
+        for _, root in ipairs(kd_screen_children) do
+            walk(root)
+        end
+        return out
+    end
+
+    -- Open panel on Knuckle Duster and verify M1-M10!
+    clock = 10.0
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    kd_setting_hit = true
+    kd_think()
+    kd_setting_hit = false
+    kd_step_draw()
+    print = real_print
+
+    -- M5: missing sprite (cut_bio) and throwing icon getter (torp_hull) logged once each.
+    check("M5: missing sprite logged once for cut_bio",
+        has_line(printed, "icon fallback for cut_bio: no sprite"), table.concat(printed, "|"))
+    check("M5: throwing icon getter logged once for torp_hull",
+        has_line(printed, "icon fallback for torp_hull: simulated icon getter boom"), table.concat(printed, "|"))
+
+    -- M1 & M2: Knuckle Duster data precondition — 6 rows, Depth Charge Tubes numbered 1 and 2, indexes preserved.
+    local kd_names = kd_find("TextBlock", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "console index "
+    end)
+    eq("M1 Knuckle Duster: exactly 6 rows shown (plasmathruster & turrethardpoint filtered)", #kd_names, 6)
+    local got_names = {}
+    local got_tips = {}
+    for i, tb in ipairs(kd_names) do
+        got_names[i] = tb.Text
+        got_tips[i] = tb.ToolTip
+        eq("M2: turret name CanBeFocused=true for tooltip hover " .. tostring(i), tb.CanBeFocused, true)
+    end
+    eq("M2 Knuckle Duster: row display names",
+        table.concat(got_names, "|"),
+        "Swarm Torpedo Launcher|Depth Charge Tube 1|Depth Charge Tube 2|Thales Arc Cannon|Cutting Laser|Torpedo Tube")
+    eq("M2 Knuckle Duster: row console index tooltips (unrenumbered)",
+        table.concat(got_tips, "|"),
+        "console index 3|console index 4|console index 5|console index 6|console index 7|console index 8")
+
+    -- M1: console `turretammo list` is unchanged (lists all 8 turrets!).
+    local kd_console_lines = {}
+    print = function(line) kd_console_lines[#kd_console_lines + 1] = tostring(line) end
+    commands["turretammo"].fn({ "list" })
+    print = real_print
+    eq("M1 Knuckle Duster: console list still prints all 8 turrets", #kd_console_lines, 8)
+
+    -- M3: all 6 rows have identical height; crew lines match "Pamela Carey", "Unmanned", "You / a player".
+    local kd_listbox = kd_find("ListBox")[1]
+    local row_frames = kd_listbox.Content.Children
+    eq("M3: 6 row frames in ListBox", #row_frames, 6)
+    local first_row_h = row_frames[1].RectTransform.RelativeSize.Y
+    for i = 2, #row_frames do
+        eq("M3: uniform row height row " .. tostring(i), row_frames[i].RectTransform.RelativeSize.Y, first_row_h)
+    end
+    check("M3: crew line Pamela Carey", #kd_find("TextBlock", function(w) return w.Text == "Pamela Carey" end) == 1)
+    check("M3: crew line You / a player", #kd_find("TextBlock", function(w) return w.Text == "You / a player" end) == 1)
+    check("M3: crew line Unmanned", #kd_find("TextBlock", function(w) return w.Text == "Unmanned" end) == 2)
+
+    -- M4, M5, M6, M7: inspect tiles on Swarm, Thales, Cutting Laser, and Torpedo Tube!
+    eq("M6: zero Clear buttons anywhere in panel", #kd_find("Button", function(w) return w.Text == "Clear" end), 0)
+    -- Header legend names both marks (M7).
+    eq("M7: header legend has Your choice",
+        #kd_find("TextBlock", function(w) return w.Text == "Your choice" end), 1)
+    eq("M7: header legend has Loaded now",
+        #kd_find("TextBlock", function(w) return w.Text == "Loaded now" end), 1)
+
+    local function find_kd_tile(tip_prefix)
+        return kd_find("Button", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, #tip_prefix) == tip_prefix
+        end)[1]
+    end
+
+    -- Verify every child of every tile has CanBeFocused = false!
+    local all_tiles = kd_find("Button", function(w)
+        return w.Text ~= "X" and w.Text ~= "Send"
+    end)
+    check("M4: Knuckle Duster rendered 17 tiles total", #all_tiles == 17, tostring(#all_tiles))
+    local all_children_unfocused = true
+    for _, tile in ipairs(all_tiles) do
+        for _, child in ipairs(tile.Children) do
+            if child.CanBeFocused ~= false then
+                all_children_unfocused = false
+            end
+        end
+    end
+    eq("M4/M5/M6: every child of every tile has CanBeFocused=false", all_children_unfocused, true)
+
+    -- M5: swarm_aa uses InventoryIcon + InventoryIconColor (255,200,120) + scaleToFit + LoadAsynchronously.
+    local swarm_aa_tile = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    check("M5: swarm_aa tile exists", swarm_aa_tile ~= nil)
+    local swarm_aa_img = swarm_aa_tile.Children[1]
+    eq("M5: swarm_aa first child is GUIImage", swarm_aa_img._kind, "Image")
+    eq("M5: swarm_aa chose InventoryIcon over Sprite", swarm_aa_img.Sprite._sprite_id, "swarm_aa_inv")
+    eq("M5: swarm_aa applied InventoryIconColor R", swarm_aa_img.Color.R, 255)
+    eq("M5: swarm_aa applied InventoryIconColor G", swarm_aa_img.Color.G, 200)
+    eq("M5: swarm_aa applied InventoryIconColor B", swarm_aa_img.Color.B, 120)
+    eq("M5: GUIImage scaleToFit is true", swarm_aa_img._scale_to_fit, true)
+    eq("M5: GUIImage LoadAsynchronously is true", swarm_aa_img.LoadAsynchronously, true)
+
+    -- M6: chosen tile has 4 orange border frames drawn LAST!
+    local n_ch = #swarm_aa_tile.Children
+    for bi = n_ch - 3, n_ch do
+        local bf = swarm_aa_tile.Children[bi]
+        eq("M6: border child " .. tostring(bi) .. " is Frame", bf._kind, "Frame")
+        eq("M6: chosen border orange R", bf.Color.R, 240)
+        eq("M6: chosen border orange G", bf.Color.G, 166)
+        eq("M6: chosen border orange B", bf.Color.B, 60)
+        eq("M6: chosen border HoverColor orange R", bf.HoverColor.R, 240)
+    end
+    check("M6: chosen tile tooltip has Click again to clear",
+        string.find(swarm_aa_tile.ToolTip, "Click again to clear", 1, true) ~= nil)
+
+    -- M7: loaded green bar width proportional to condition % (swarm_aa 80% vs thales_std 45% vs non-loaded hidden).
+    local swarm_aa_bar = swarm_aa_tile.Children[n_ch - 4]
+    eq("M7: swarm_aa loaded bar Visible=true", swarm_aa_bar.Visible, true)
+    eq("M7: swarm_aa loaded bar green R", swarm_aa_bar.Color.R, 108)
+    eq("M7: swarm_aa loaded bar green G", swarm_aa_bar.Color.G, 192)
+    eq("M7: swarm_aa loaded bar green B", swarm_aa_bar.Color.B, 143)
+    local swarm_bar_w = swarm_aa_bar.RectTransform.RelativeSize.X
+
+    local thales_std_tile = find_kd_tile("Thales Ammo")
+    local thales_img = thales_std_tile.Children[1]
+    eq("M5: thales_std falls back to Sprite when InventoryIcon nil", thales_img.Sprite._sprite_id, "thales_std_spr")
+    eq("M5: thales_std uses SpriteColor R", thales_img.Color.R, 120)
+    eq("M5: thales_std uses SpriteColor G", thales_img.Color.G, 180)
+    eq("M5: thales_std uses SpriteColor B", thales_img.Color.B, 240)
+    local thales_bar = thales_std_tile.Children[#thales_std_tile.Children - 4]
+    eq("M7: thales_std loaded bar Visible=true", thales_bar.Visible, true)
+    check("M7: 45% bar is narrower than 80% bar",
+        thales_bar.RectTransform.RelativeSize.X < swarm_bar_w)
+    check("M7: bar ratio matches 45/80",
+        math.abs((thales_bar.RectTransform.RelativeSize.X / swarm_bar_w) - (45 / 80)) < 0.01)
+
+    local swarm_he_tile = find_kd_tile("Explosive Swarm Torpedoes")
+    local swarm_he_bar = swarm_he_tile.Children[#swarm_he_tile.Children - 4]
+    eq("M7: non-loaded tile green bar Visible=false", swarm_he_bar.Visible, false)
+
+    -- M4: torp_board (loaded, 0 spare) appears at x0 and is NOT dimmed; cut_bio (chosen, 0 spare, no sprite)
+    -- falls back to text, appears at x0, and IS dimmed; torp_hull (throwing icon) falls back to text.
+    local torp_board_tile = find_kd_tile("Boarding Torpedo")
+    check("M4: loaded x0 spare tile Boarding Torpedo exists", torp_board_tile ~= nil)
+    eq("M4: loaded x0 spare tile count text is x0", torp_board_tile.Children[2].Text, "x0")
+    eq("M4: loaded x0 spare tile image NOT dimmed (R=255)", torp_board_tile.Children[1].Color.R, 255)
+    eq("M4: loaded x0 spare tile image HoverColor NOT dimmed", torp_board_tile.Children[1].HoverColor.R, 255)
+
+    local cut_bio_tile = find_kd_tile("Anti-Bio Cutting Laser Ammo")
+    check("M5: missing-sprite tile shows name as button text", cut_bio_tile.Text == "Anti-Bio Cutting Laser Ammo")
+    eq("M4: chosen x0 non-loaded tile count text is x0", cut_bio_tile.Children[1].Text, "x0")
+    eq("M4: chosen x0 non-loaded tile is dimmed", cut_bio_tile.Children[1].TextColor.A, 180)
+    local torp_hull_tile = find_kd_tile("Hullbuster Torpedo")
+    eq("M5: throwing-icon tile shows name as button text", torp_hull_tile.Text, "Hullbuster Torpedo")
+
+    -- M8 in panel: check status lines & colours across the Knuckle Duster rows!
+    local ready_tb = kd_find("TextBlock", function(w) return w.Text == "Ready: Anti-Armor Swarm Torpedoes" end)[1]
+    check("M8 panel: Swarm status Ready", ready_tb ~= nil and ready_tb.TextColor.G == 214)
+    local none_tb = kd_find("TextBlock", function(w) return w.Text == "None aboard: Anti-Bio Cutting Laser Ammo" end)[1]
+    check("M8 panel: Cutting Laser status None aboard (red)", none_tb ~= nil and none_tb.TextColor.R == 255)
+    local wait_tb = kd_find("TextBlock", function(w) return w.Text == "Waiting for Ignatius May" end)[1]
+    check("M8 panel: Thales status Waiting for Ignatius May (orange)", wait_tb ~= nil and wait_tb.TextColor.R == 246)
+    local send_tb = kd_find("TextBlock", function(w) return w.Text == "Send a bot: Explosive Torpedo" end)[1]
+    check("M8 panel: Torpedo Tube status Send a bot (orange)", send_tb ~= nil and send_tb.TextColor.R == 246)
+
+    -- M1/M6: clicking Nuclear Depth Charge on Depth Charge Tube 2 sends unrenumbered index 5 and clears on 2nd click!
+    local nuc_tiles = kd_find("Button", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+    end)
+    eq("M1: two Nuclear Depth Charge tiles (one per depth charge tube)", #nuc_tiles, 2)
+    nuc_tiles[2].OnClicked()
+    check("M1/M6: clicking Depth Charge Tube 2 tile writes tag to kd_dc2 (console index 5)",
+        kd_dc2.HasTag("ammowant:nucleardepthcharge"))
+    check("M1/M9: footer confirms console index [5] without renumbering",
+        string.find(kd_find("TextBlock")[#kd_find("TextBlock")].Text, "set [5] Depth Charge Tube -> nucleardepthcharge",
+            1, true) ~= nil)
+    -- Second click on same chosen tile clears it (M6)!
+    local nuc_tiles_chosen = kd_find("Button", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+    end)
+    nuc_tiles_chosen[2].OnClicked()
+    eq("M6: second click on chosen tile clears ammowant tag", kd_dc2.HasTag("ammowant:nucleardepthcharge"), false)
+
+    -- M10: in-place update changes count, dimming (all 5 GUIImage states!), orange border, bar width,
+    -- tooltip, crew, and status WITHOUT rebuilding (0 widgets created, 0 ClearChildren)!
+    kd_cut.RemoveTag("ammowant:cut_bio")
+    kd_cut.AddTag("ammowant:cut_aa")
+    clock = clock + 2.0
+    kd_step_draw()
+    local cut_aa_tile_before = find_kd_tile("Anti-Armor Cutting Laser Ammo")
+    local cut_aa_img_before = cut_aa_tile_before.Children[1]
+    eq("M10 setup: cut_aa tile image full brightness", cut_aa_img_before.Color.R, 255)
+    kd_spare_cut_aa.Condition = 0
+    kd_swarm.RemoveTag("ammowant:swarm_aa")
+    kd_swarm.AddTag("ammowant:swarm_he")
+    kd_swarm_loaded.Condition = 35
+    kd_swarm_loaded.ConditionPercentage = 35
+    kd_cut_comp.User = bot_art
+
+    kd_widgets_created = 0
+    kd_clear_calls = 0
+    local reads_before_inplace = kd_prefab_reads["swarm_aa"] or 0
+    clock = clock + 2.0
+    kd_step_draw()
+    eq("M10: in-place update creates 0 widgets", kd_widgets_created, 0)
+    eq("M10: in-place update calls ClearChildren 0 times", kd_clear_calls, 0)
+    eq("M5: icon cache prevented extra prefab reads across refresh",
+        kd_prefab_reads["swarm_aa"] or 0, reads_before_inplace)
+    eq("M10/M4: cut_aa count updated in place to x0", cut_aa_tile_before.Children[2].Text, "x0")
+    check("M10/M4: cut_aa GUIImage Color dimmed in place", cut_aa_img_before.Color.R < 200)
+    eq("M10/M4: cut_aa GUIImage HoverColor matches dimmed Color",
+        cut_aa_img_before.HoverColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage SelectedColor matches dimmed Color",
+        cut_aa_img_before.SelectedColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage PressedColor matches dimmed Color",
+        cut_aa_img_before.PressedColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage DisabledColor matches dimmed Color",
+        cut_aa_img_before.DisabledColor.R, cut_aa_img_before.Color.R)
+    local swarm_he_after = find_kd_tile("Explosive Swarm Torpedoes")
+    local swarm_aa_after = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    eq("M10/M6: swarm_he border turned orange in place", swarm_he_after.Children[#swarm_he_after.Children].Color.R, 240)
+    eq("M10/M6: swarm_aa border turned default in place", swarm_aa_after.Children[#swarm_aa_after.Children].Color.R, 54)
+    check("M10/M6: swarm_he tooltip gained Click again to clear in place",
+        string.find(swarm_he_after.ToolTip, "Click again to clear", 1, true) ~= nil)
+    check("M10/M7: swarm_aa loaded bar shrank to 35% in place",
+        swarm_aa_after.Children[#swarm_aa_after.Children - 4].RectTransform.RelativeSize.X < swarm_bar_w)
+    eq("M10/M3: crew updated in place to Artie Dolittle",
+        #kd_find("TextBlock", function(w) return w.Text == "Artie Dolittle" end), 1)
+    eq("M10/M8: status updated in place to Waiting for Pamela Carey",
+        #kd_find("TextBlock", function(w) return w.Text == "Waiting for Pamela Carey" end), 1)
+    swarm_he_after.OnClicked()
+    eq("M6/M10: clicking tile toggled chosen in-place clears choice", kd_swarm.HasTag("ammowant:swarm_he"), false)
+
+    -- M9: newer swap event replaces older click result in one-line footer!
+    local kd_footer_before = kd_find("TextBlock")[#kd_find("TextBlock")].Text
+    check("M9: footer shows clear result after click",
+        string.find(kd_footer_before, "cleared [3]", 1, true) ~= nil, tostring(kd_footer_before))
+    print = function() end
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    print = real_print
+    clock = clock + 2.0
+    kd_step_draw()
+    local kd_footer_after = kd_find("TextBlock")[#kd_find("TextBlock")].Text
+    check("M9: newer event replaces older click result in one-line footer",
+        string.find(kd_footer_after, "swap start:", 1, true) ~= nil, tostring(kd_footer_after))
+
+    -- M1: sub where EVERY turret is filtered out (only plasmathruster + turrethardpoint) shows M1 empty message!
+    kd_items = { kd_thruster, kd_blankloader, kd_hardpoint }
+    clock = clock + 32.0
+    kd_step_draw()
+    eq("M1: all-filtered-out sub shows exact M1 empty message",
+        #kd_find("TextBlock", function(w)
+            return w.Text == "No turrets with an ammo loader on the main submarine."
+        end), 1)
+
+    -- M5: roundEnd clears icon cache cleanly.
+    print = function() end
+    kd_roundend()
+    print = real_print
 end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))

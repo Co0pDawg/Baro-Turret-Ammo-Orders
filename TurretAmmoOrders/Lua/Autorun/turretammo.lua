@@ -21,7 +21,7 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.2.3"
+local VERSION = "0.3.0"
 local GUNNER_SCAN_MAX_AGE = 2.0
 local CORE_SCAN_FALLBACK_SECONDS = 30.0
 local SLOW_CALL_THRESHOLD = 0.015
@@ -43,6 +43,7 @@ local SEND_BASE_PRIORITY = 75
 local USAGE = "turretammo list | set <index> <identifier> | clear <index|all> | send <bot name> <turret index> | status"
 
 local state = logic.new_state()
+local event_seq = 0
 local panel_scan = scan.new_state()
 local error_times = {}
 local slow_times = {}
@@ -97,6 +98,7 @@ end
 
 local function log_event(t, kind, message)
     log_line(message)
+    event_seq = event_seq + 1
     logic.record_event(state, t, kind, message)
 end
 
@@ -1435,6 +1437,7 @@ end
 
 local function reset_runtime_state()
     state = logic.new_state()
+    event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
     core_scan_failed_at = nil
@@ -2177,6 +2180,7 @@ local function api_status_data()
         pending = pending_list,
         backoffs = backoff_list,
         events = events_copy,
+        event_seq = event_seq,
     }
 end
 

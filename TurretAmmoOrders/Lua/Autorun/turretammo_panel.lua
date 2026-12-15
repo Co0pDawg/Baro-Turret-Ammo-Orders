@@ -1,6 +1,6 @@
--- Turret Ammo Orders: in-game picker panel (client, singleplayer only).
+-- Turret Ammo Orders: in-game icon-menu picker panel (client, singleplayer only, rules M1-M10).
 -- Thin GUI glue over the pure row model (Lua/TurretAmmoOrders/panel_model.lua) and the shared
--- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1), top-down
+-- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1/M10), top-down
 -- Recalculate on rebuild (F2), budgeted resumable refreshes (F3-F4), instant clicks (F5),
 -- fast reopen (closing stops its own pass; with no gunner waiting on a count there is no work
 -- while closed, F6/H7), and close-time evidence logging (F7).
@@ -39,12 +39,59 @@ local TITLE_KEY_NOTE = "key setting unavailable: using F6"
 local TITLE_PAUSE_UNAVAILABLE_NOTE = "pause unavailable"
 local TITLE_PAUSE_FAILED_NOTE = "pause failed"
 local READING_TEXT = "Reading turrets..."
-local EMPTY_TEXT = "No turrets found on main submarine."
 local THINK_HOOK_ID = "turretammo.panel.think"
 local ROUND_END_HOOK_ID = "turretammo.panel.roundend"
 local STOP_HOOK_ID = "turretammo.panel.stop"
 local GAMESCREEN_PATCH_ID = "turretammo.panel.gamescreen"
 local ESCAPE_PATCH_ID = "turretammo.panel.escape"
+
+-- M3: fixed uniform row height so status changes never shift other rows.
+local ROW_HEIGHT_REL = 0.165
+local LOADED_BAR_MAX_W = 0.92
+local LOADED_BAR_H = 0.07
+local TILE_BORDER_THICKNESS = 0.04
+
+-- Theme colours matching the mockup (Main.dc.html) and M8 status colours.
+local function make_color(r, g, b, a)
+    if Color ~= nil then
+        return Color(r, g, b, a or 255)
+    end
+    return { R = r, G = g, B = b, A = a or 255 }
+end
+
+local COLOR_PANEL_BG = make_color(16, 25, 26, 255)            -- #10191a
+local COLOR_PANEL_BORDER = make_color(63, 90, 85, 255)        -- #3f5a55
+local COLOR_ROW_BG = make_color(24, 36, 36, 255)              -- #182424
+local COLOR_ROW_BORDER = make_color(38, 56, 55, 255)          -- #263837
+local COLOR_CLOSE_BG = make_color(29, 43, 43, 255)            -- #1d2b2b
+local COLOR_CLOSE_HOVER = make_color(42, 62, 62, 255)
+local COLOR_CLOSE_PRESSED = make_color(52, 76, 76, 255)
+local COLOR_TEXT_MAIN = make_color(220, 230, 226, 255)        -- #dce6e2
+local COLOR_TEXT_MUTED = make_color(169, 187, 181, 255)       -- #a9bbb5
+local COLOR_TILE_BG = make_color(16, 25, 26, 255)             -- #10191a
+local COLOR_TILE_HOVER = make_color(26, 41, 42, 255)
+local COLOR_TILE_PRESSED = make_color(35, 54, 55, 255)
+local COLOR_TILE_CHOSEN_BG = make_color(58, 47, 28, 255)      -- #3a2f1c
+local COLOR_TILE_CHOSEN_HOVER = make_color(74, 60, 36, 255)
+local COLOR_TILE_CHOSEN_PRESSED = make_color(87, 71, 43, 255)
+local COLOR_TILE_BORDER = make_color(54, 80, 76, 255)         -- #36504c
+local COLOR_CHOSEN_BORDER = make_color(240, 166, 60, 255)     -- #f0a63c
+local COLOR_LOADED_BAR = make_color(108, 192, 143, 255)       -- #6cc08f
+local COLOR_COUNT = make_color(255, 255, 255, 255)            -- #ffffff
+local COLOR_COUNT_DIM = make_color(160, 170, 166, 180)
+local COLOR_SEND_BG = make_color(47, 93, 80, 255)             -- #2f5d50
+local COLOR_SEND_HOVER = make_color(60, 115, 100, 255)
+local COLOR_SEND_PRESSED = make_color(39, 76, 66, 255)
+local COLOR_SEND_DISABLED = make_color(29, 43, 43, 255)       -- #1d2b2b
+local COLOR_SEND_BORDER = make_color(106, 160, 143, 255)      -- #6aa08f
+local COLOR_SEND_TEXT = make_color(255, 255, 255, 255)
+
+local STATUS_COLORS = {
+    grey = COLOR_TEXT_MUTED,                                  -- #a9bbb5
+    orange = make_color(246, 189, 106, 255),                  -- #f6bd6a
+    green = make_color(143, 214, 173, 255),                   -- #8fd6ad
+    red = make_color(255, 157, 134, 255),                     -- #ff9d86
+}
 
 local key_setting = nil
 local pause_setting = nil
@@ -57,10 +104,8 @@ local panel_open = false
 local title_block = nil
 local shown_title = nil
 local list_box = nil
-local result_block = nil
-local shown_result_text = nil
-local events_block = nil
-local shown_events_text = nil
+local footer_block = nil
+local shown_footer_text = nil
 local list_mode = "none" -- "none" | "reading" | "error" | "empty" | "rows"
 local placeholder_tb = nil
 local shown_placeholder_text = nil
@@ -77,8 +122,12 @@ local queued_next = 1
 local ROWS_PER_THINK = 4
 local selected_bots = {}
 local last_result = ""
+local last_result_seq = -1
+local last_event_seq = nil
 local last_status_events = {}
 local last_swap_disabled = false
+-- M5: icon resolution cached per identifier for the round (cleared on roundEnd and stop).
+local icon_cache = {}
 local escape_patch_active = false
 -- True when the game routed this frame's Escape to GUI.TogglePauseMenu (set by the Before patch, cleared each think).
 local escape_routed = false
@@ -157,6 +206,119 @@ local function record_step_time(start_t)
     end
 end
 
+-- Sets all five GUIComponent colour states so parent State propagation (GUIButton.Update -> child.State,
+-- GUIImage.Draw -> State = Parent.State) never shifts or hides a child frame or dimmed icon.
+local function set_all_state_colors(comp, col)
+    comp.Color = col
+    comp.HoverColor = col
+    comp.SelectedColor = col
+    comp.PressedColor = col
+    comp.DisabledColor = col
+end
+
+-- Draws a 4-edge border as thin child GUIFrames (CanBeFocused = false) so it renders on top of a GUIButton's
+-- own child Frame (GUIButton.Draw draws OutlineColor before children, so the child Frame covers it).
+local function build_border_frames(parent_rt, col, thickness_x, thickness_y)
+    local tx = thickness_x
+    local ty = thickness_y or thickness_x
+    local top = GUI.Frame(GUI.RectTransform(Vector2(1.0, ty), parent_rt, GUI.Anchor.TopLeft), nil, col)
+    local bottom = GUI.Frame(GUI.RectTransform(Vector2(1.0, ty), parent_rt, GUI.Anchor.BottomLeft), nil, col)
+    local left = GUI.Frame(GUI.RectTransform(Vector2(tx, 1.0), parent_rt, GUI.Anchor.TopLeft), nil, col)
+    local right = GUI.Frame(GUI.RectTransform(Vector2(tx, 1.0), parent_rt, GUI.Anchor.TopRight), nil, col)
+    local frames = { top, bottom, left, right }
+    for i = 1, 4 do
+        frames[i].CanBeFocused = false
+        set_all_state_colors(frames[i], col)
+    end
+    return frames
+end
+
+local function set_border_color(borders, col)
+    for i = 1, 4 do
+        set_all_state_colors(borders[i], col)
+    end
+end
+
+-- M5: resolve an ammo type's sprite and tint once per identifier per round (matching Inventory.cs:
+-- prefab.InventoryIcon + InventoryIconColor, else prefab.Sprite + SpriteColor).
+local function find_item_prefab(identifier)
+    if ItemPrefab == nil or ItemPrefab.Prefabs == nil then
+        return nil
+    end
+    local ok, prefab = pcall(function() return ItemPrefab.Prefabs[identifier] end)
+    if ok and prefab ~= nil then
+        return prefab
+    end
+    if Identifier ~= nil then
+        local ok2, prefab2 = pcall(function() return ItemPrefab.Prefabs[Identifier(identifier)] end)
+        if ok2 and prefab2 ~= nil then
+            return prefab2
+        end
+    end
+    return nil
+end
+
+local function read_color_rgba(raw_col)
+    if raw_col == nil then
+        return 255, 255, 255, 255
+    end
+    local ok, r, g, b, a = pcall(function()
+        return raw_col.R, raw_col.G, raw_col.B, raw_col.A
+    end)
+    if ok and type(r) == "number" and type(g) == "number" and type(b) == "number" then
+        return r, g, b, type(a) == "number" and a or 255
+    end
+    return 255, 255, 255, 255
+end
+
+local function resolve_icon(identifier)
+    local cached = icon_cache[identifier]
+    if cached ~= nil then
+        return cached
+    end
+    local ok, sprite, raw_col = pcall(function()
+        local prefab = find_item_prefab(identifier)
+        if prefab == nil then
+            return nil, nil
+        end
+        local inv = prefab.InventoryIcon
+        if inv ~= nil then
+            return inv, prefab.InventoryIconColor
+        end
+        local spr = prefab.Sprite
+        if spr ~= nil then
+            return spr, prefab.SpriteColor
+        end
+        return nil, nil
+    end)
+    if not ok then
+        log_line("icon fallback for " .. tostring(identifier) .. ": " .. first_error_line(sprite))
+        local entry = { ok = false }
+        icon_cache[identifier] = entry
+        return entry
+    end
+    if sprite == nil then
+        log_line("icon fallback for " .. tostring(identifier) .. ": no sprite")
+        local entry = { ok = false }
+        icon_cache[identifier] = entry
+        return entry
+    end
+    local r, g, b, a = read_color_rgba(raw_col)
+    local entry = {
+        ok = true,
+        sprite = sprite,
+        full_color = make_color(r, g, b, a),
+        dim_color = make_color(
+            math.floor(r * 0.5),
+            math.floor(g * 0.5),
+            math.floor(b * 0.5),
+            math.floor(a * 0.7)
+        ),
+    }
+    icon_cache[identifier] = entry
+    return entry
+end
+
 -- Safe iterator for C# IEnumerable or Lua tables (never uses pairs on C# collections).
 local function each(collection)
     if collection == nil then
@@ -208,6 +370,34 @@ local function is_escape_hit()
     return ok and hit == true
 end
 
+local read_status
+
+local function current_event_order()
+    if type(last_event_seq) == "number" then
+        return last_event_seq
+    end
+    for i = #last_status_events, 1, -1 do
+        local ev = last_status_events[i]
+        if type(ev) == "table" then
+            if type(ev.seq) == "number" then
+                return ev.seq
+            end
+            if type(ev.at) == "number" then
+                return ev.at
+            end
+        end
+    end
+    return 0
+end
+
+local function set_last_result(text, refresh_seq)
+    last_result = text
+    if refresh_seq then
+        pcall(read_status)
+    end
+    last_result_seq = current_event_order()
+end
+
 local function is_toggle_key_hit()
     if key_setting ~= nil then
         local ok, hit = pcall(function()
@@ -217,7 +407,7 @@ local function is_toggle_key_hit()
             return hit == true
         end
         local first = log_panel_error("PanelKey.IsHit", hit)
-        last_result = "panel error (PanelKey.IsHit): " .. first
+        set_last_result("panel error (PanelKey.IsHit): " .. first, true)
         key_setting = nil
         if title_block ~= nil then
             local new_title = panel_title()
@@ -354,10 +544,8 @@ local function close_panel()
     title_block = nil
     shown_title = nil
     list_box = nil
-    result_block = nil
-    shown_result_text = nil
-    events_block = nil
-    shown_events_text = nil
+    footer_block = nil
+    shown_footer_text = nil
     prev_input_blocked = false
     pause_failed = false
     unpause_game()
@@ -386,10 +574,10 @@ local function close_panel()
     end
 end
 
--- Q2: keep the first line of the last panel error so it shows in the footer result on the next open.
+-- Q2: keep the first line of the last panel error so it shows in the footer on the next open.
 local function handle_gui_failure(context, err)
     local first = log_panel_error(context, err)
-    last_result = "panel error (" .. context .. "): " .. first
+    set_last_result("panel error (" .. context .. "): " .. first, true)
     close_panel()
 end
 
@@ -413,26 +601,24 @@ local function update_title_and_footer()
         end
     end
     local footer = panel_model.build_footer(
-        last_result, last_status_events, panel_model.MAX_FOOTER_EVENTS, last_swap_disabled
+        last_result, last_status_events, last_swap_disabled, last_result_seq, last_event_seq
     )
-    if result_block ~= nil and shown_result_text ~= footer.result_text then
-        result_block.Text = footer.result_text
-        shown_result_text = footer.result_text
-    end
-    if events_block ~= nil and shown_events_text ~= footer.events_text then
-        events_block.Text = footer.events_text
-        shown_events_text = footer.events_text
+    if footer_block ~= nil and shown_footer_text ~= footer.text then
+        footer_block.Text = footer.text
+        shown_footer_text = footer.text
     end
 end
 
-local function read_status()
+read_status = function()
     local ok_status, status_res = api.status_data()
     if ok_status and type(status_res) == "table" then
         last_status_events = status_res.events or {}
         last_swap_disabled = status_res.disabled == true
+        last_event_seq = type(status_res.event_seq) == "number" and status_res.event_seq or nil
     else
         last_status_events = {}
         last_swap_disabled = false
+        last_event_seq = nil
     end
     return ok_status, status_res
 end
@@ -451,134 +637,271 @@ local function run_action(context, turret_id, fn)
     elseif action_ok == false then
         last_result = context .. " failed"
     end
-    local ok_ref, ref_err = pcall(refresh_after_click, turret_id)
+    local ok_ref, ref_err = pcall(refresh_after_click, turret_id, true)
     if not ok_ref then
         handle_gui_failure("refresh after " .. context, ref_err)
     end
 end
 
-local function build_row_widgets(parent_rt, row)
-    local row_height_rel = 0.14
-    if row.show_buttons and row.show_send then
-        row_height_rel = 0.28
-    elseif row.show_buttons then
-        row_height_rel = 0.21
+local function apply_tile_choice_style(btn, borders, is_chosen)
+    if is_chosen then
+        btn.Color = COLOR_TILE_CHOSEN_BG
+        btn.HoverColor = COLOR_TILE_CHOSEN_HOVER
+        btn.SelectedColor = COLOR_TILE_CHOSEN_BG
+        btn.PressedColor = COLOR_TILE_CHOSEN_PRESSED
+        set_border_color(borders, COLOR_CHOSEN_BORDER)
+    else
+        btn.Color = COLOR_TILE_BG
+        btn.HoverColor = COLOR_TILE_HOVER
+        btn.SelectedColor = COLOR_TILE_BG
+        btn.PressedColor = COLOR_TILE_PRESSED
+        set_border_color(borders, COLOR_TILE_BORDER)
+    end
+end
+
+local function apply_tile_dimming(w, is_dimmed)
+    if w.img ~= nil then
+        set_all_state_colors(w.img, is_dimmed and w.icon.dim_color or w.icon.full_color)
+    else
+        local col = is_dimmed and COLOR_COUNT_DIM or COLOR_TEXT_MAIN
+        w.btn.TextBlock.OverrideTextColor(col)
+        w.btn.TextBlock.PressedTextColor = col
+    end
+    w.count_tb.OverrideTextColor(is_dimmed and COLOR_COUNT_DIM or COLOR_COUNT)
+end
+
+local function apply_loaded_bar(bar_frame, is_loaded, loaded_pct)
+    local show = is_loaded and loaded_pct > 0
+    bar_frame.Visible = show
+    if show then
+        bar_frame.RectTransform.RelativeSize = Vector2(LOADED_BAR_MAX_W * (loaded_pct / 100), LOADED_BAR_H)
+    end
+end
+
+local function build_tile_widget(parent_rt, spec, tile_layout, row_index, row_turret_id)
+    local ammo_id = spec.identifier
+    local is_chosen = spec.is_chosen == true
+    local is_dimmed = spec.is_dimmed == true
+    local icon = resolve_icon(ammo_id)
+
+    local tile_rt = GUI.RectTransform(Vector2(tile_layout.width, tile_layout.height), parent_rt, GUI.Anchor.CenterLeft)
+    local btn = GUI.Button(
+        tile_rt,
+        icon.ok and "" or spec.name,
+        GUI.Alignment.Center,
+        nil
+    )
+    btn.Selected = is_chosen
+    btn.ToolTip = spec.tooltip
+
+    local img = nil
+    if icon.ok then
+        local ok_img, img_or_err = pcall(function()
+            local img_rt = GUI.RectTransform(Vector2(0.80, 0.68), btn.RectTransform, GUI.Anchor.TopCenter)
+            img_rt.RelativeOffset = Vector2(0.0, 0.06)
+            local built = GUI.Image(img_rt, icon.sprite, true)
+            built.CanBeFocused = false
+            built.LoadAsynchronously = true
+            set_all_state_colors(built, is_dimmed and icon.dim_color or icon.full_color)
+            return built
+        end)
+        if ok_img and img_or_err ~= nil then
+            img = img_or_err
+        else
+            log_line("icon fallback for " .. tostring(ammo_id) .. ": " .. first_error_line(img_or_err))
+            icon = { ok = false }
+            icon_cache[ammo_id] = icon
+            btn.Text = spec.name
+        end
     end
 
+    if img == nil then
+        local text_col = is_dimmed and COLOR_COUNT_DIM or COLOR_TEXT_MAIN
+        btn.Font = GUI.Style.SmallFont or GUI.Style.Font
+        btn.TextBlock.Wrap = true
+        btn.TextBlock.OverflowClip = true
+        btn.TextBlock.OverrideTextColor(text_col)
+        btn.TextBlock.PressedTextColor = text_col
+    end
+
+    local count_rt = GUI.RectTransform(Vector2(0.90, 0.30), btn.RectTransform, GUI.Anchor.BottomRight)
+    count_rt.RelativeOffset = Vector2(0.05, 0.12)
+    local count_tb = GUI.TextBlock(
+        count_rt,
+        spec.count_text,
+        is_dimmed and COLOR_COUNT_DIM or COLOR_COUNT,
+        GUI.Style.SmallFont or GUI.Style.Font,
+        GUI.Alignment.BottomRight,
+        false,
+        nil
+    )
+    count_tb.Shadow = true
+    count_tb.CanBeFocused = false
+
+    -- M7: green loaded bar along the bottom edge, width = condition percent.
+    local initial_bar_w = (spec.is_loaded and spec.loaded_pct > 0)
+        and (LOADED_BAR_MAX_W * (spec.loaded_pct / 100)) or 0.0
+    local bar_rt = GUI.RectTransform(Vector2(initial_bar_w, LOADED_BAR_H), btn.RectTransform, GUI.Anchor.BottomLeft)
+    bar_rt.RelativeOffset = Vector2(0.04, 0.03)
+    local bar_frame = GUI.Frame(bar_rt, nil, COLOR_LOADED_BAR)
+    bar_frame.CanBeFocused = false
+    set_all_state_colors(bar_frame, COLOR_LOADED_BAR)
+    bar_frame.Visible = spec.is_loaded and spec.loaded_pct > 0
+
+    -- M6: border drawn LAST as thin child frames (CanBeFocused = false) so GUIButton's child Frame never covers it.
+    local borders = build_border_frames(btn.RectTransform, is_chosen and COLOR_CHOSEN_BORDER or COLOR_TILE_BORDER,
+        TILE_BORDER_THICKNESS)
+    apply_tile_choice_style(btn, borders, is_chosen)
+
+    local widget = {
+        btn = btn,
+        img = img,
+        icon = icon,
+        count_tb = count_tb,
+        bar_frame = bar_frame,
+        borders = borders,
+        count_text = spec.count_text,
+        is_chosen = is_chosen,
+        is_dimmed = is_dimmed,
+        is_loaded = spec.is_loaded == true,
+        loaded_pct = spec.loaded_pct,
+        tooltip = spec.tooltip,
+    }
+
+    -- M6: clicking the chosen tile clears the choice; clicking another sets it.
+    -- Reads widget.is_chosen dynamically so in-place toggles stay accurate without a rebuild.
+    btn.OnClicked = function()
+        local opts = row_turret_id ~= nil and { turret_id = row_turret_id } or nil
+        if widget.is_chosen then
+            run_action("clear", row_turret_id, function()
+                return api.clear(row_index, opts)
+            end)
+        else
+            run_action("set", row_turret_id, function()
+                return api.set(row_index, ammo_id, opts)
+            end)
+        end
+        return true
+    end
+
+    return widget
+end
+
+local function build_row_widgets(parent_rt, row)
     local row_frame = GUI.Frame(
-        GUI.RectTransform(Vector2(1.0, row_height_rel), parent_rt),
-        "ListBoxElement"
+        GUI.RectTransform(Vector2(1.0, ROW_HEIGHT_REL), parent_rt),
+        nil,
+        COLOR_ROW_BG
     )
     row_frame.CanBeFocused = false
+    set_all_state_colors(row_frame, COLOR_ROW_BG)
+    build_border_frames(row_frame.RectTransform, COLOR_ROW_BORDER, 0.002, 0.015)
 
     local row_layout = GUI.LayoutGroup(
-        GUI.RectTransform(Vector2(0.96, 0.90), row_frame.RectTransform, GUI.Anchor.Center),
-        false
+        GUI.RectTransform(Vector2(0.97, 0.86), row_frame.RectTransform, GUI.Anchor.Center),
+        true,
+        GUI.Anchor.CenterLeft
     )
     row_layout.Stretch = true
-    row_layout.RelativeSpacing = 0.04
+    row_layout.RelativeSpacing = 0.015
 
-    local header_h = row.show_buttons and (row.show_send and 0.22 or 0.28) or 0.48
-    local detail_h = row.show_buttons and (row.show_send and 0.22 or 0.28) or 0.48
+    -- Left column (M2 & M3): display name (with console index tooltip) over crew line.
+    local left_col = GUI.LayoutGroup(
+        GUI.RectTransform(Vector2(0.22, 1.0), row_layout.RectTransform),
+        false
+    )
+    left_col.Stretch = true
+    left_col.RelativeSpacing = 0.04
 
-    local header_tb = GUI.TextBlock(
-        GUI.RectTransform(Vector2(1.0, header_h), row_layout.RectTransform),
-        row.header_text,
-        nil,
+    local name_tb = GUI.TextBlock(
+        GUI.RectTransform(Vector2(1.0, 0.54), left_col.RectTransform),
+        row.display_name,
+        COLOR_TEXT_MAIN,
         GUI.Style.Font,
-        GUI.Alignment.CenterLeft,
+        GUI.Alignment.BottomLeft,
         false
     )
-    header_tb.CanBeFocused = false
-    pcall(function() header_tb.OverflowClip = true end)
+    name_tb.CanBeFocused = true
+    name_tb.OverflowClip = true
+    name_tb.ToolTip = row.name_tooltip
 
-    local detail_tb = GUI.TextBlock(
-        GUI.RectTransform(Vector2(1.0, detail_h), row_layout.RectTransform),
-        row.detail_text,
-        nil,
+    local crew_tb = GUI.TextBlock(
+        GUI.RectTransform(Vector2(1.0, 0.42), left_col.RectTransform),
+        row.crew_text,
+        COLOR_TEXT_MUTED,
         GUI.Style.SmallFont or GUI.Style.Font,
-        GUI.Alignment.CenterLeft,
+        GUI.Alignment.TopLeft,
         false
     )
-    detail_tb.CanBeFocused = false
-    pcall(function() detail_tb.OverflowClip = true end)
+    crew_tb.CanBeFocused = false
+    crew_tb.OverflowClip = true
 
-    local btn_row = nil
+    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for multi-slot).
+    local tile_row = nil
     local ammo_widgets = {}
     local ammo_widget_count = 0
-    local clear_btn = nil
-    local clear_enabled = false
     local row_turret_id = row.turret_id
     local row_index = row.index
 
-    if row.show_buttons then
-        local btn_h = row.show_send and 0.26 or 0.40
-        btn_row = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(1.0, btn_h), row_layout.RectTransform),
+    if row.show_tiles then
+        tile_row = GUI.LayoutGroup(
+            GUI.RectTransform(Vector2(0.49, 1.0), row_layout.RectTransform),
             true,
             GUI.Anchor.CenterLeft
         )
-        btn_row.Stretch = true
-        btn_row.RelativeSpacing = 0.01
+        tile_row.Stretch = false
+        tile_row.RelativeSpacing = row.tile_layout.gap
 
-        local ammo_count = #row.ammo_buttons
-        local clear_w = 0.14
-        local ammo_area_w = 1.0 - clear_w
-        if ammo_count > 0 then
-            local each_w = ammo_area_w / ammo_count
-            for _, spec in ipairs(row.ammo_buttons) do
-                local ammo_id = spec.identifier
-                local is_chosen = spec.is_chosen == true
-                local btn = GUI.Button(
-                    GUI.RectTransform(Vector2(each_w, 1.0), btn_row.RectTransform),
-                    spec.label,
-                    GUI.Alignment.Center,
-                    "GUIButtonSmall"
-                )
-                btn.Selected = is_chosen
-                pcall(function() btn.TextBlock.OverflowClip = true end)
-                btn.OnClicked = function()
-                    local opts = row_turret_id ~= nil and { turret_id = row_turret_id } or nil
-                    run_action("set", row_turret_id, function()
-                        return api.set(row_index, ammo_id, opts)
-                    end)
-                    return true
-                end
+        if #row.tiles > 0 then
+            for _, spec in ipairs(row.tiles) do
                 ammo_widget_count = ammo_widget_count + 1
-                ammo_widgets[ammo_widget_count] = {
-                    btn = btn,
-                    label = spec.label,
-                    selected = is_chosen,
-                }
+                ammo_widgets[ammo_widget_count] = build_tile_widget(
+                    tile_row.RectTransform, spec, row.tile_layout, row_index, row_turret_id
+                )
             end
         else
             local none_tb = GUI.TextBlock(
-                GUI.RectTransform(Vector2(ammo_area_w, 1.0), btn_row.RectTransform),
+                GUI.RectTransform(Vector2(1.0, 1.0), tile_row.RectTransform),
                 "No ammo aboard",
-                nil,
+                COLOR_TEXT_MUTED,
                 GUI.Style.SmallFont or GUI.Style.Font,
                 GUI.Alignment.CenterLeft,
                 false
             )
             none_tb.CanBeFocused = false
+            none_tb.OverflowClip = true
         end
-
-        clear_enabled = row.clear_enabled == true
-        clear_btn = GUI.Button(
-            GUI.RectTransform(Vector2(clear_w, 1.0), btn_row.RectTransform),
-            "Clear",
-            GUI.Alignment.Center,
-            "GUIButtonSmall"
+    else
+        -- Multi-slot row: keep middle column as blank spacer (no icons, M1).
+        local spacer = GUI.Frame(
+            GUI.RectTransform(Vector2(0.49, 1.0), row_layout.RectTransform),
+            nil,
+            COLOR_ROW_BG
         )
-        clear_btn.Enabled = clear_enabled
-        clear_btn.OnClicked = function()
-            local opts = row_turret_id ~= nil and { turret_id = row_turret_id } or nil
-            run_action("clear", row_turret_id, function()
-                return api.clear(row_index, opts)
-            end)
-            return true
-        end
+        spacer.CanBeFocused = false
+        set_all_state_colors(spacer, COLOR_ROW_BG)
     end
+
+    -- Right column (M3 & M8): status line over bot picker + Send when offered.
+    local right_col = GUI.LayoutGroup(
+        GUI.RectTransform(Vector2(0.26, 1.0), row_layout.RectTransform),
+        false
+    )
+    right_col.Stretch = true
+    right_col.RelativeSpacing = 0.06
+
+    local status_col_val = STATUS_COLORS[row.status_color] or COLOR_TEXT_MUTED
+    local status_h = row.show_send and 0.44 or 1.0
+    local status_tb = GUI.TextBlock(
+        GUI.RectTransform(Vector2(1.0, status_h), right_col.RectTransform),
+        row.status_text,
+        status_col_val,
+        GUI.Style.SmallFont or GUI.Style.Font,
+        GUI.Alignment.CenterLeft,
+        true
+    )
+    status_tb.CanBeFocused = false
+    status_tb.OverflowClip = true
 
     local send_row = nil
     local send_dd = nil
@@ -589,12 +912,12 @@ local function build_row_widgets(parent_rt, row)
 
     if row.show_send then
         send_row = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(1.0, 0.26), row_layout.RectTransform),
+            GUI.RectTransform(Vector2(1.0, 0.50), right_col.RectTransform),
             true,
             GUI.Anchor.CenterLeft
         )
         send_row.Stretch = true
-        send_row.RelativeSpacing = 0.02
+        send_row.RelativeSpacing = 0.03
 
         local sel_idx, sel_bot = panel_model.pick_selected_bot(row.send_bots, selected_bots[turret_key])
         if sel_bot ~= nil then
@@ -605,7 +928,7 @@ local function build_row_widgets(parent_rt, row)
 
         local elem_count = math.min(6, math.max(2, #row.send_bots))
         send_dd = GUI.DropDown(
-            GUI.RectTransform(Vector2(0.76, 1.0), send_row.RectTransform),
+            GUI.RectTransform(Vector2(0.68, 1.0), send_row.RectTransform),
             sel_bot ~= nil and sel_bot.label or "No bots",
             elem_count
         )
@@ -629,11 +952,23 @@ local function build_row_widgets(parent_rt, row)
 
         send_enabled = row.send_enabled == true
         send_btn = GUI.Button(
-            GUI.RectTransform(Vector2(0.22, 1.0), send_row.RectTransform),
+            GUI.RectTransform(Vector2(0.29, 1.0), send_row.RectTransform),
             "Send",
             GUI.Alignment.Center,
-            "GUIButtonSmall"
+            nil,
+            COLOR_SEND_BG
         )
+        send_btn.Color = COLOR_SEND_BG
+        send_btn.HoverColor = COLOR_SEND_HOVER
+        send_btn.SelectedColor = COLOR_SEND_BG
+        send_btn.PressedColor = COLOR_SEND_PRESSED
+        send_btn.Frame.DisabledColor = COLOR_SEND_DISABLED
+        send_btn.TextColor = COLOR_SEND_TEXT
+        send_btn.HoverTextColor = COLOR_SEND_TEXT
+        send_btn.SelectedTextColor = COLOR_SEND_TEXT
+        send_btn.TextBlock.PressedTextColor = COLOR_SEND_TEXT
+        send_btn.TextBlock.DisabledTextColor = COLOR_TEXT_MUTED
+        build_border_frames(send_btn.RectTransform, COLOR_SEND_BORDER, 0.02, 0.04)
         send_btn.Enabled = send_enabled
         send_btn.OnClicked = function()
             local chosen_id = selected_bots[turret_key]
@@ -654,16 +989,20 @@ local function build_row_widgets(parent_rt, row)
     return {
         row_frame = row_frame,
         row_layout = row_layout,
-        btn_row = btn_row,
+        left_col = left_col,
+        tile_row = tile_row,
+        right_col = right_col,
         send_row = send_row,
-        header_tb = header_tb,
-        header_text = row.header_text,
-        detail_tb = detail_tb,
-        detail_text = row.detail_text,
+        name_tb = name_tb,
+        display_name = row.display_name,
+        name_tooltip = row.name_tooltip,
+        crew_tb = crew_tb,
+        crew_text = row.crew_text,
+        status_tb = status_tb,
+        status_text = row.status_text,
+        status_color = row.status_color,
         ammo_widgets = ammo_widgets,
         ammo_widget_count = ammo_widget_count,
-        clear_btn = clear_btn,
-        clear_enabled = clear_enabled,
         send_dd = send_dd,
         dd_enabled = dd_enabled,
         send_btn = send_btn,
@@ -672,34 +1011,57 @@ local function build_row_widgets(parent_rt, row)
     }
 end
 
--- F1: update an existing row's widgets in place, writing each property only when its value changed.
+-- F1 & M10: update an existing row's widgets in place, writing each property only when its value changed.
 local function update_row_in_place(entry, row)
-    if entry.header_text ~= row.header_text then
-        entry.header_tb.Text = row.header_text
-        entry.header_text = row.header_text
+    if entry.display_name ~= row.display_name then
+        entry.name_tb.Text = row.display_name
+        entry.display_name = row.display_name
     end
-    if entry.detail_text ~= row.detail_text then
-        entry.detail_tb.Text = row.detail_text
-        entry.detail_text = row.detail_text
+    if entry.name_tooltip ~= row.name_tooltip then
+        entry.name_tb.ToolTip = row.name_tooltip
+        entry.name_tooltip = row.name_tooltip
     end
-    if row.show_buttons then
+    if entry.crew_text ~= row.crew_text then
+        entry.crew_tb.Text = row.crew_text
+        entry.crew_text = row.crew_text
+    end
+    if entry.status_text ~= row.status_text then
+        entry.status_tb.Text = row.status_text
+        entry.status_text = row.status_text
+    end
+    if entry.status_color ~= row.status_color then
+        entry.status_tb.OverrideTextColor(STATUS_COLORS[row.status_color] or COLOR_TEXT_MUTED)
+        entry.status_color = row.status_color
+    end
+    if row.show_tiles then
         for i = 1, entry.ammo_widget_count do
-            local spec = row.ammo_buttons[i]
+            local spec = row.tiles[i]
             local w = entry.ammo_widgets[i]
-            if w.label ~= spec.label then
-                w.btn.Text = spec.label
-                w.label = spec.label
+            if w.count_text ~= spec.count_text then
+                w.count_tb.Text = spec.count_text
+                w.count_text = spec.count_text
             end
             local chosen = spec.is_chosen == true
-            if w.selected ~= chosen then
+            if w.is_chosen ~= chosen then
+                w.is_chosen = chosen
                 w.btn.Selected = chosen
-                w.selected = chosen
+                apply_tile_choice_style(w.btn, w.borders, chosen)
             end
-        end
-        local clear_en = row.clear_enabled == true
-        if entry.clear_btn ~= nil and entry.clear_enabled ~= clear_en then
-            entry.clear_btn.Enabled = clear_en
-            entry.clear_enabled = clear_en
+            if w.tooltip ~= spec.tooltip then
+                w.btn.ToolTip = spec.tooltip
+                w.tooltip = spec.tooltip
+            end
+            local dimmed = spec.is_dimmed == true
+            if w.is_dimmed ~= dimmed then
+                w.is_dimmed = dimmed
+                apply_tile_dimming(w, dimmed)
+            end
+            local loaded = spec.is_loaded == true
+            if w.is_loaded ~= loaded or w.loaded_pct ~= spec.loaded_pct then
+                w.is_loaded = loaded
+                w.loaded_pct = spec.loaded_pct
+                apply_loaded_bar(w.bar_frame, loaded, spec.loaded_pct)
+            end
         end
     end
     if row.show_send then
@@ -746,7 +1108,7 @@ local function show_placeholder(mode, message)
     local tb = GUI.TextBlock(
         GUI.RectTransform(Vector2(1.0, 0.16), list_box.Content.RectTransform),
         message,
-        nil,
+        COLOR_TEXT_MUTED,
         GUI.Style.Font,
         GUI.Alignment.Center,
         true
@@ -789,9 +1151,11 @@ local function rebuild_list_rows(rows)
     for i = 1, count do
         local entry = rendered_rows[i]
         entry.row_layout.Recalculate()
-        if entry.btn_row ~= nil then
-            entry.btn_row.Recalculate()
+        entry.left_col.Recalculate()
+        if entry.tile_row ~= nil then
+            entry.tile_row.Recalculate()
         end
+        entry.right_col.Recalculate()
         if entry.send_row ~= nil then
             entry.send_row.Recalculate()
         end
@@ -809,7 +1173,7 @@ local function apply_list_state(mode, rows, message, force)
     end
     if mode == "rows" then
         if list_mode == "rows" and panel_model.is_same_list_structure(rendered_models, rows) then
-            -- F1: same structure -> update existing widgets in place, zero widgets created or cleared.
+            -- F1 & M10: same structure -> update existing widgets in place, zero widgets created or cleared.
             for i = 1, rendered_count do
                 update_row_in_place(rendered_rows[i], rows[i])
                 rendered_models[i] = rows[i]
@@ -840,6 +1204,13 @@ local function apply_list_state(mode, rows, message, force)
     pending_apply = nil
 end
 
+local function empty_message_for(list_res)
+    if type(list_res) == "table" and type(list_res.turrets) == "table" and #list_res.turrets > 0 then
+        return panel_model.NO_LOADERS_TEXT
+    end
+    return panel_model.NO_TURRETS_TEXT
+end
+
 local function apply_list_data(ok_list, list_res, force)
     if not ok_list or type(list_res) ~= "table" then
         apply_list_state("error", nil, tostring(list_res or "No submarine loaded."), force)
@@ -847,13 +1218,13 @@ local function apply_list_data(ok_list, list_res, force)
     end
     local rows = panel_model.build_rows(list_res)
     if #rows == 0 then
-        apply_list_state("empty", nil, EMPTY_TEXT, force)
+        apply_list_state("empty", nil, empty_message_for(list_res), force)
         return
     end
     apply_list_state("rows", rows, nil, force)
 end
 
-refresh_after_click = function(turret_id)
+refresh_after_click = function(turret_id, stamp_result_seq)
     if panel_frame == nil or list_box == nil then
         return
     end
@@ -862,6 +1233,9 @@ refresh_after_click = function(turret_id)
     queued_data = nil
     queued_rows = nil
     read_status()
+    if stamp_result_seq then
+        last_result_seq = current_event_order()
+    end
     local ok_list, list_res = api.panel_refresh_row(turret_id)
     if ok_list and list_res == nil then
         apply_list_state("reading", nil, READING_TEXT, true)
@@ -883,7 +1257,7 @@ local function step_queued_rows()
             queued_rows = rows
             queued_next = 1
         elseif #rows == 0 then
-            apply_list_state("empty", nil, EMPTY_TEXT, false)
+            apply_list_state("empty", nil, empty_message_for(data), false)
         else
             apply_list_state("rows", rows, nil, false)
         end
@@ -963,13 +1337,17 @@ local function open_panel()
 
         local parent_rect = GUI.Screen.Selected.Frame.RectTransform
         local frame = GUI.Frame(
-            GUI.RectTransform(Vector2(0.58, 0.72), parent_rect, GUI.Anchor.Center)
+            GUI.RectTransform(Vector2(0.70, 0.78), parent_rect, GUI.Anchor.Center),
+            nil,
+            COLOR_PANEL_BG
         )
         frame.CanBeFocused = true
+        set_all_state_colors(frame, COLOR_PANEL_BG)
+        build_border_frames(frame.RectTransform, COLOR_PANEL_BORDER, 0.002, 0.003)
         panel_frame = frame
 
         local root = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(0.94, 0.94), frame.RectTransform, GUI.Anchor.Center),
+            GUI.RectTransform(Vector2(0.95, 0.94), frame.RectTransform, GUI.Anchor.Center),
             false
         )
         root.Stretch = true
@@ -981,67 +1359,125 @@ local function open_panel()
             GUI.Anchor.CenterLeft
         )
         header.Stretch = true
+        header.RelativeSpacing = 0.015
 
         local initial_title = panel_title()
         title_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(0.84, 1.0), header.RectTransform),
+            GUI.RectTransform(Vector2(0.56, 1.0), header.RectTransform),
             initial_title,
-            nil,
+            COLOR_TEXT_MAIN,
             GUI.Style.SubHeadingFont or GUI.Style.Font,
             GUI.Alignment.CenterLeft,
             false
         )
         title_block.CanBeFocused = false
+        title_block.OverflowClip = true
         shown_title = initial_title
 
-        local close_btn = GUI.Button(
-            GUI.RectTransform(Vector2(0.16, 1.0), header.RectTransform),
-            "Close",
-            GUI.Alignment.Center,
-            "GUIButtonSmall"
+        -- M7: header legend naming both marks ("Your choice" orange outline, "Loaded now" green bar).
+        local legend_group = GUI.LayoutGroup(
+            GUI.RectTransform(Vector2(0.36, 1.0), header.RectTransform),
+            true,
+            GUI.Anchor.CenterLeft
         )
+        legend_group.Stretch = true
+        legend_group.RelativeSpacing = 0.03
+
+        local choice_legend = GUI.LayoutGroup(
+            GUI.RectTransform(Vector2(0.48, 1.0), legend_group.RectTransform),
+            true,
+            GUI.Anchor.CenterLeft
+        )
+        choice_legend.Stretch = true
+        choice_legend.RelativeSpacing = 0.06
+        local choice_swatch = GUI.Frame(
+            GUI.RectTransform(Vector2(0.14, 0.38), choice_legend.RectTransform, GUI.Anchor.CenterLeft),
+            nil,
+            COLOR_PANEL_BG
+        )
+        choice_swatch.CanBeFocused = false
+        set_all_state_colors(choice_swatch, COLOR_PANEL_BG)
+        build_border_frames(choice_swatch.RectTransform, COLOR_CHOSEN_BORDER, 0.14, 0.14)
+        local choice_label = GUI.TextBlock(
+            GUI.RectTransform(Vector2(0.80, 1.0), choice_legend.RectTransform),
+            "Your choice",
+            COLOR_TEXT_MUTED,
+            GUI.Style.SmallFont or GUI.Style.Font,
+            GUI.Alignment.CenterLeft,
+            false
+        )
+        choice_label.CanBeFocused = false
+
+        local loaded_legend = GUI.LayoutGroup(
+            GUI.RectTransform(Vector2(0.48, 1.0), legend_group.RectTransform),
+            true,
+            GUI.Anchor.CenterLeft
+        )
+        loaded_legend.Stretch = true
+        loaded_legend.RelativeSpacing = 0.06
+        local loaded_swatch = GUI.Frame(
+            GUI.RectTransform(Vector2(0.16, 0.14), loaded_legend.RectTransform, GUI.Anchor.CenterLeft),
+            nil,
+            COLOR_LOADED_BAR
+        )
+        loaded_swatch.CanBeFocused = false
+        set_all_state_colors(loaded_swatch, COLOR_LOADED_BAR)
+        local loaded_label = GUI.TextBlock(
+            GUI.RectTransform(Vector2(0.78, 1.0), loaded_legend.RectTransform),
+            "Loaded now",
+            COLOR_TEXT_MUTED,
+            GUI.Style.SmallFont or GUI.Style.Font,
+            GUI.Alignment.CenterLeft,
+            false
+        )
+        loaded_label.CanBeFocused = false
+
+        local close_btn = GUI.Button(
+            GUI.RectTransform(Vector2(0.05, 0.88), header.RectTransform, GUI.Anchor.CenterRight),
+            "X",
+            GUI.Alignment.Center,
+            nil,
+            COLOR_CLOSE_BG
+        )
+        close_btn.ToolTip = "Close"
+        close_btn.Color = COLOR_CLOSE_BG
+        close_btn.HoverColor = COLOR_CLOSE_HOVER
+        close_btn.SelectedColor = COLOR_CLOSE_BG
+        close_btn.PressedColor = COLOR_CLOSE_PRESSED
+        close_btn.TextColor = COLOR_TEXT_MAIN
+        close_btn.HoverTextColor = COLOR_TEXT_MAIN
+        close_btn.SelectedTextColor = COLOR_TEXT_MAIN
+        close_btn.TextBlock.PressedTextColor = COLOR_TEXT_MAIN
+        build_border_frames(close_btn.RectTransform, COLOR_PANEL_BORDER, 0.04, 0.04)
         close_btn.OnClicked = function()
             close_panel()
             return true
         end
 
         list_box = GUI.ListBox(
-            GUI.RectTransform(Vector2(1.0, 0.68), root.RectTransform)
+            GUI.RectTransform(Vector2(1.0, 0.84), root.RectTransform)
         )
+        list_box.Spacing = 6
 
-        local footer_group = GUI.LayoutGroup(
-            GUI.RectTransform(Vector2(1.0, 0.22), root.RectTransform),
+        -- M9: single-line footer (last result or newest event when newer, plus disabled-round note).
+        footer_block = GUI.TextBlock(
+            GUI.RectTransform(Vector2(1.0, 0.05), root.RectTransform),
+            "",
+            COLOR_TEXT_MUTED,
+            GUI.Style.SmallFont or GUI.Style.Font,
+            GUI.Alignment.CenterLeft,
             false
         )
-        footer_group.Stretch = true
-        footer_group.RelativeSpacing = 0.02
+        footer_block.CanBeFocused = false
+        footer_block.OverflowClip = true
+        shown_footer_text = ""
 
-        result_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(1.0, 0.24), footer_group.RectTransform),
-            "Result: -",
-            nil,
-            GUI.Style.Font,
-            GUI.Alignment.CenterLeft,
-            true
-        )
-        result_block.CanBeFocused = false
-        shown_result_text = "Result: -"
-
-        events_block = GUI.TextBlock(
-            GUI.RectTransform(Vector2(1.0, 0.74), footer_group.RectTransform),
-            "No recent events.",
-            nil,
-            GUI.Style.SmallFont or GUI.Style.Font,
-            GUI.Alignment.TopLeft,
-            true
-        )
-        events_block.CanBeFocused = false
-        shown_events_text = "No recent events."
-
-        -- F2: lay out root, header, and footer top-down in the same tick before first draw.
+        -- F2: lay out root, header, and legend groups top-down in the same tick before first draw.
         root.Recalculate()
         header.Recalculate()
-        footer_group.Recalculate()
+        legend_group.Recalculate()
+        choice_legend.Recalculate()
+        loaded_legend.Recalculate()
 
         -- F6: first open shows "Reading turrets..." at once; reopen shows last known rows at once.
         local ok_snap, snap = api.panel_snapshot()
@@ -1165,22 +1601,25 @@ local function on_think()
     end
 end
 
-local function on_round_end()
-    close_panel()
+local function reset_panel_session_state()
     last_result = ""
+    last_result_seq = -1
+    last_event_seq = nil
     selected_bots = {}
     error_times = {}
     last_status_events = {}
     last_swap_disabled = false
+    icon_cache = {}
+end
+
+local function on_round_end()
+    close_panel()
+    reset_panel_session_state()
 end
 
 local function on_stop()
     close_panel()
-    last_result = ""
-    selected_bots = {}
-    error_times = {}
-    last_status_events = {}
-    last_swap_disabled = false
+    reset_panel_session_state()
     if gamescreen_patch_active then
         pcall(function()
             Hook.RemovePatch(
