@@ -2,7 +2,8 @@
 -- Thin GUI glue over the pure row model (Lua/TurretAmmoOrders/panel_model.lua) and the shared
 -- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1), top-down
 -- Recalculate on rebuild (F2), budgeted resumable refreshes (F3-F4), instant clicks (F5),
--- fast reopen/zero work while closed (F6), and close-time evidence logging (F7).
+-- fast reopen (closing stops its own pass; with no gunner waiting on a count there is no work
+-- while closed, F6/H7), and close-time evidence logging (F7).
 -- Re-running on cl_reloadlua cleans up via "stop" and rebuilds cleanly from scratch.
 
 -- U1: singleplayer only; register nothing on a multiplayer client or dedicated server.
@@ -34,7 +35,9 @@ local PACKAGE_NAME = "Turret Ammo Orders"
 local SETTING_NAME = "PanelKey"
 local PAUSE_SETTING_NAME = "PauseOnOpen"
 local TITLE_DEFAULT = "Turret Ammo Orders"
-local TITLE_KEY_FALLBACK = "Turret Ammo Orders (key setting unavailable: using F6)"
+local TITLE_KEY_NOTE = "key setting unavailable: using F6"
+local TITLE_PAUSE_UNAVAILABLE_NOTE = "pause unavailable"
+local TITLE_PAUSE_FAILED_NOTE = "pause failed"
 local READING_TEXT = "Reading turrets..."
 local EMPTY_TEXT = "No turrets found on main submarine."
 local THINK_HOOK_ID = "turretammo.panel.think"
@@ -47,6 +50,8 @@ local key_setting = nil
 local pause_setting = nil
 -- K3: true while the game is paused because this panel paused it.
 local paused_by_panel = false
+-- L5: true when PauseOnOpen was wanted on open (or unreadable) and pausing failed.
+local pause_failed = false
 local panel_frame = nil
 local panel_open = false
 local title_block = nil
@@ -124,8 +129,19 @@ local function log_panel_error(context, err)
 end
 
 local function panel_title()
-    if key_setting == nil then
-        return TITLE_KEY_FALLBACK
+    local key_note = key_setting == nil and TITLE_KEY_NOTE or nil
+    local pause_note = nil
+    if pause_setting == nil then
+        pause_note = TITLE_PAUSE_UNAVAILABLE_NOTE
+    elseif pause_failed then
+        pause_note = TITLE_PAUSE_FAILED_NOTE
+    end
+    if key_note ~= nil and pause_note ~= nil then
+        return TITLE_DEFAULT .. " (" .. key_note .. "; " .. pause_note .. ")"
+    elseif key_note ~= nil then
+        return TITLE_DEFAULT .. " (" .. key_note .. ")"
+    elseif pause_note ~= nil then
+        return TITLE_DEFAULT .. " (" .. pause_note .. ")"
     end
     return TITLE_DEFAULT
 end
@@ -250,23 +266,37 @@ local function load_key_setting(package)
     return setting
 end
 
--- K1: read each time the panel opens, so a change on the Mod Settings page counts from the next open.
+-- K1 & L5: read each time the panel opens, so a change on the Mod Settings page counts from the next open.
 local function is_pause_wanted()
     if pause_setting == nil then
         return false
     end
     local ok, value = pcall(function() return pause_setting.Value end)
     if not ok then
+        pause_failed = true
         log_panel_error("PauseOnOpen", value)
         return false
     end
     return value == true
 end
 
--- K2: DebugConsole.Paused is the field behind the game's own offline `pause` command; GameMain.Update turns it into
--- the real pause every frame. A pause that is already on belongs to someone else and is left alone.
+-- L4: Character.Controlled (BarotraumaClient/ClientSource/Characters/Character.cs:52).
+local function has_controlled_character()
+    if Character == nil then
+        return false
+    end
+    local ok, controlled = pcall(function() return Character.Controlled end)
+    return ok and controlled ~= nil
+end
+
+-- K2 & L4: DebugConsole.Paused is the field behind the game's own offline `pause` command; GameMain.Update turns it
+-- into the real pause every frame. A pause that is already on belongs to someone else and is left alone. Does nothing
+-- (not an error, no log line) when Character.Controlled is nil.
 local function pause_game()
     if paused_by_panel or (Game ~= nil and Game.IsMultiplayer) or not is_pause_wanted() then
+        return
+    end
+    if not has_controlled_character() then
         return
     end
     local ok, err = pcall(function()
@@ -277,6 +307,7 @@ local function pause_game()
         end
     end)
     if not ok then
+        pause_failed = true
         log_panel_error("pause", err)
     end
 end
@@ -328,6 +359,7 @@ local function close_panel()
     events_block = nil
     shown_events_text = nil
     prev_input_blocked = false
+    pause_failed = false
     unpause_game()
     reset_list_widget_state()
 
@@ -1044,6 +1076,9 @@ local function open_panel()
         return false
     end
     pause_game()
+    if pause_failed then
+        pcall(update_title_and_footer)
+    end
     return true
 end
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3 (Barotrauma 1.15.38.1)
+
+0.2.2 review fixes and timing attribution (rules L1–L10).
+
+- **L1 (core scan failure fallback):** when `step_core_scan` catches an error, it remembers the wall time and for 30 s `evaluate_turret` on the main sub falls back to direct search (`find_candidate_box` with `nil` pool) without requesting the failing scan, keeping gunners swapping and decisions cached; after 30 s, on a backwards clock, or on `reset_runtime_state`, the shared scan is tried again. Merged the two `find_candidate_box` calls in `evaluate_turret` into one.
+- **L2 (same-frame core error):** `step_core_scan` returns `{ state = "error", error = <text> }` on a caught error so a same-frame `api_panel_step` reports the error to the panel instead of `"working"`.
+- **L3 (strict Send add confirmation):** `add_top_level_objective` confirms via `to_list_checked` directly and raises `"could not confirm the bot got the objective"` when `Objectives` is unreadable after `Add` (`is_pending_attached` keeps its fail-open behaviour).
+- **L4 (pause with no controlled character):** `pause_game` does nothing (not an error, no log line) when `Character.Controlled` is `nil`.
+- **L5 (visible pause failure/unavailability):** when `PauseOnOpen` cannot be loaded or fails to pause while on, the panel title appends `(pause unavailable)` or `(pause failed)`; nothing is appended when the setting is loaded and off.
+- **L6 (slow-call timing):** measures `api_send`, the gunner `CrewAIOperate` hook body, and the whole core `think` body on the real clock; calls of 15 ms or more log `[TurretAmmoOrders] slow <send|gunner|think>: <ms> ms`, rate-limited per name by `logic.ERROR_INTERVAL`, with zero table/string allocations below the limit.
+- **L7 (`scan.lua` cleanup):** shared one staleness helper and one entry-build helper across `is_turret_cache_stale` and both `build_entries` loops, and updated the header comment to name main-sub gunners.
+- **L8–L10:** bumped version strings to `0.2.3`, updated `README.md`, `TESTING.md`, and `turretammo_panel.lua` header comments, and added L1–L6 and L8(a)–(f) tests in `tests/run_tests.lua`.
+
 ## 0.2.2 (Barotrauma 1.15.38.1)
 
 Slice 3a review fixes and gunner scan budgeting (rules H1–H9).

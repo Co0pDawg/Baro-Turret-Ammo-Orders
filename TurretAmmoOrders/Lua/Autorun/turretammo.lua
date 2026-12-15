@@ -21,8 +21,10 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.2.2"
+local VERSION = "0.2.3"
 local GUNNER_SCAN_MAX_AGE = 2.0
+local CORE_SCAN_FALLBACK_SECONDS = 30.0
+local SLOW_CALL_THRESHOLD = 0.015
 local PREFIX = "[TurretAmmoOrders] "
 local TURRET_CLASS = "Barotrauma.Items.Components.Turret"
 local MOVE_ITEM_CLASS = "Barotrauma.AIObjectiveMoveItem"
@@ -43,6 +45,7 @@ local USAGE = "turretammo list | set <index> <identifier> | clear <index|all> | 
 local state = logic.new_state()
 local panel_scan = scan.new_state()
 local error_times = {}
+local slow_times = {}
 local patch_status = {}
 local registration_failed = false
 local disabled_for_round = false
@@ -51,6 +54,7 @@ local last_wall_time = nil
 local last_poll_time = -1
 local move_item_ctor = nil
 local gunner_scan_requested = false
+local core_scan_failed_at = nil
 local panel_stepping = false
 -- H7: the frame (game clock, which stands still within one) of the last scan step by the core and by the panel, so
 -- the two never both step in one frame. LuaCs runs think hooks in no fixed order, so each side checks the other.
@@ -1020,18 +1024,29 @@ local function read_live_objective_list(obj_mgr)
     return list
 end
 
--- J1: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
--- MoonSharp calls it with a null objective, which the game ignores without an error. Raises when the bot did not
--- get the objective.
+-- J1 & L3: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
+-- MoonSharp calls it with a null objective, which the game ignores without an error. Confirms directly with
+-- to_list_checked so an unreadable list fails closed (is_pending_attached keeps its fail-open behaviour).
 local function add_top_level_objective(obj_mgr, objective)
     local list = read_live_objective_list(obj_mgr)
     if list == nil then
         error("the bot's objective list cannot be changed", 0)
     end
     list.Add(objective)
-    if not is_objective_in_collection(obj_mgr.Objectives, objective) then
-        error("the bot did not get the objective", 0)
+    local ok_read, objs = pcall(function() return obj_mgr.Objectives end)
+    if not ok_read then
+        error("could not confirm the bot got the objective", 0)
     end
+    local items, ok_iter = to_list_checked(objs)
+    if not ok_iter then
+        error("could not confirm the bot got the objective", 0)
+    end
+    for _, obj in ipairs(items) do
+        if obj == objective then
+            return
+        end
+    end
+    error("the bot did not get the objective", 0)
 end
 
 local function is_move_item_objective(obj)
@@ -1191,6 +1206,46 @@ local function get_wall_clock()
     return get_real_clock()
 end
 
+local function read_real_clock_safe()
+    local ok, t = pcall(get_real_clock)
+    if ok and type(t) == "number" then
+        return t
+    end
+    return nil
+end
+
+-- L6: log calls of 15 ms or more, rate-limited per name; allocate no table or string below the limit.
+local function finish_slow_check(name, start_real)
+    if start_real == nil then
+        return
+    end
+    local end_real = read_real_clock_safe()
+    if end_real == nil then
+        return
+    end
+    local elapsed = end_real - start_real
+    if elapsed < SLOW_CALL_THRESHOLD then
+        return
+    end
+    local ok_w, wall_now = pcall(get_wall_clock)
+    local rate_t = (ok_w and type(wall_now) == "number") and wall_now or end_real
+    if logic.is_report_due(slow_times, name, rate_t, logic.ERROR_INTERVAL) then
+        log_line(string.format("slow %s: %.1f ms", name, elapsed * 1000))
+    end
+end
+
+-- L1: after a core scan error, fall back to direct search for 30 s; clock going backwards ends the window.
+local function is_core_scan_in_fallback(wall_now)
+    if core_scan_failed_at == nil then
+        return false
+    end
+    if wall_now < core_scan_failed_at or (wall_now - core_scan_failed_at) >= CORE_SCAN_FALLBACK_SECONDS then
+        core_scan_failed_at = nil
+        return false
+    end
+    return true
+end
+
 local function evaluate_turret(turret_item, character, t)
     local turret_id = turret_item.ID
     local bot_id = character.ID
@@ -1232,32 +1287,30 @@ local function evaluate_turret(turret_item, character, t)
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
     end
-    local box, used_loader_ids
+    local pool, loader_ids = nil, nil
     local main_sub = get_main_sub()
     local main_sub_id = read_entity_id(main_sub)
     local turret_sub = turret_item.Submarine
     if main_sub ~= nil and main_sub_id ~= nil and turret_sub ~= nil and is_same_submarine(turret_sub, main_sub) then
-        -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate.
-        local pub = scan.get_published(panel_scan, main_sub_id)
         local wall_now = get_wall_clock()
-        if pub == nil or type(pub.completed_at) ~= "number"
-            or wall_now < pub.completed_at
-            or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
-            gunner_scan_requested = true
-            scan.request_pass(panel_scan)
-            return { needs = false, reason = "searching" }
+        if not is_core_scan_in_fallback(wall_now) then
+            -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate unless core scan failed (L1).
+            local pub = scan.get_published(panel_scan, main_sub_id)
+            if pub == nil or type(pub.completed_at) ~= "number"
+                or wall_now < pub.completed_at
+                or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
+                gunner_scan_requested = true
+                scan.request_pass(panel_scan)
+                return { needs = false, reason = "searching" }
+            end
+            pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
+            local tc = scan.get_turret_cache(panel_scan, main_sub_id)
+            loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
         end
-        local pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
-        local tc = scan.get_turret_cache(panel_scan, main_sub_id)
-        local loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
-        box, used_loader_ids = find_candidate_box(
-            turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
-        )
-    else
-        box, used_loader_ids = find_candidate_box(
-            turret_item, loader_item, loader_container, wanted, character, nil, nil, t
-        )
     end
+    local box, used_loader_ids = find_candidate_box(
+        turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
+    )
     local needed, swap_reason = logic.is_swap_needed(wanted, loader_container.Capacity, contained, box)
     local decision = {
         needs = needed,
@@ -1273,7 +1326,7 @@ local function evaluate_turret(turret_item, character, t)
 end
 
 -- Behaviour 5: Before Turret.CrewAIOperate.
-local function before_crew_ai_operate(instance, ptable)
+local function before_crew_ai_operate_body(instance, ptable)
     if disabled_for_round or not is_ai_side() then
         return
     end
@@ -1338,7 +1391,16 @@ local function before_crew_ai_operate(instance, ptable)
     return false
 end
 
-local function on_think()
+local function before_crew_ai_operate(instance, ptable)
+    local start_real = read_real_clock_safe()
+    local ret = before_crew_ai_operate_body(instance, ptable)
+    finish_slow_check("gunner", start_real)
+    if ret ~= nil then
+        return ret
+    end
+end
+
+local function on_think_body()
     if disabled_for_round or not is_ai_side() then
         return
     end
@@ -1365,15 +1427,23 @@ local function on_think()
     poll_all_pending(t)
 end
 
+local function on_think()
+    local start_real = read_real_clock_safe()
+    on_think_body()
+    finish_slow_check("think", start_real)
+end
+
 local function reset_runtime_state()
     state = logic.new_state()
     scan.reset(panel_scan)
     gunner_scan_requested = false
+    core_scan_failed_at = nil
     panel_stepping = false
     core_step_frame = nil
     core_step_result = nil
     panel_step_frame = nil
     error_times = {}
+    slow_times = {}
     last_poll_time = -1
     mod_clock = 0
     last_wall_time = nil
@@ -1893,7 +1963,7 @@ local function cmd_clear(parsed)
 end
 
 -- Behaviour 6, Q8 & F5: turretammo send <bot name> <turret index> (panel passes exact character id + turret_id).
-local function api_send(bot_query, index, opts)
+local function api_send_body(bot_query, index, opts)
     if disabled_for_round then
         return false, "mod behaviour is disabled for this round"
     end
@@ -2027,6 +2097,13 @@ local function api_send(bot_query, index, opts)
     return true, string.format(
         "sent %s to [%d] %s (%s)", entry.name, display_index, item_display_name(turret_item), wanted
     )
+end
+
+local function api_send(bot_query, index, opts)
+    local start_real = read_real_clock_safe()
+    local ok, message = api_send_body(bot_query, index, opts)
+    finish_slow_check("send", start_real)
+    return ok, message
 end
 
 local function cmd_send(bot_query, index)
@@ -2289,8 +2366,9 @@ local scan_ops = {
     end,
 }
 
--- H7: core think steps the shared scan for gunner requests with no before-build callback and without
--- depending on Game.RoundStarted reading true on a server. Errors are caught, rate-limited, and drop the pass.
+-- H7, L1 & L2: core think steps the shared scan for gunner requests with no before-build callback and without
+-- depending on Game.RoundStarted reading true on a server. Caught errors are rate-limited, drop the pass,
+-- start the 30 s direct-search fallback (L1), and return state "error" so a same-frame panel step sees it (L2).
 step_core_scan = function()
     scan_ops.is_round_started = nil
     scan_ops.on_before_build_entries = nil
@@ -2298,8 +2376,12 @@ step_core_scan = function()
     if not ok then
         scan.pause(panel_scan)
         gunner_scan_requested = false
+        local ok_w, wall_t = pcall(get_wall_clock)
+        if ok_w and type(wall_t) == "number" then
+            core_scan_failed_at = wall_t
+        end
         report_error("core_scan", res, false)
-        return nil
+        return { state = "error", error = tostring(res) }
     end
     if type(res) == "table" and (res.completed == true or res.state == "error") then
         gunner_scan_requested = false
