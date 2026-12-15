@@ -2213,11 +2213,13 @@ do
 
         -- The box is gone, empty, ignored or in someone else's hands: the swap starts over with another one.
         local cases = {
-            { "empty", function() phys_box_near.Condition = 0 end },
-            { "removed", function() phys_box_near.Removed = true end },
-            { "ignored", function() phys_box_near._ignored_by_ai = true end },
-            { "taken", function() phys_box_near.ParentInventory = { Owner = gunner.clone(9012) } end },
-            { "construct", function() constructed_moves.fail = true end },
+            { "empty", function() phys_box_near.Condition = 0 end, "box gone or empty" },
+            { "removed", function() phys_box_near.Removed = true end, "box gone or empty" },
+            { "ignored", function() phys_box_near._ignored_by_ai = true end, "box ignored by the bot" },
+            { "no loader", function() coil_turret.linkedTo = {} end, "no usable loader" },
+            { "taken", function() phys_box_near.ParentInventory = { Owner = gunner.clone(9012) } end,
+                "box taken by someone else" },
+            { "construct", function() constructed_moves.fail = true end, "could not build the move: " },
         }
         for i, case in ipairs(cases) do
             local at = 650.0 + i * 10
@@ -2225,12 +2227,14 @@ do
             local saved_condition, saved_parent = phys_box_near.Condition, phys_box_near.ParentInventory
             order = operate(coil_comp)
             sort()
+            local saved_links = coil_turret.linkedTo
             case[2]()
             poll(at + 1.5)
             constructed_moves.fail = nil
+            coil_turret.linkedTo = saved_links
             eq("N5 " .. case[1] .. ": the swap ends", mv_bad.Abandon, true)
-            check("N5 " .. case[1] .. ": logged as interrupted",
-                has_line(printed, "swap abandoned (interrupted): Coilgun")
+            check("N5 " .. case[1] .. ": logged with the reason",
+                has_line(printed, "swap abandoned (new order, " .. case[3])
                 and not has_line(printed, "back-off:"), table.concat(printed, "|"))
             check("N5 " .. case[1] .. ": the box is let go", mv_bad.DropIfFails ~= false)
             phys_box_near.Condition, phys_box_near.Removed = saved_condition, false
@@ -2258,12 +2262,26 @@ do
         sort()
         gunner_tick(chain_comp, order)
         eq("N5: the same at the other gun", mv_chain.Abandon, true)
+        check("N5: logged as interrupted", has_line(printed, "swap abandoned (interrupted): Coilgun"),
+            table.concat(printed, "|"))
         eq("N5: another gunner can swap the first gun right away", crew_patch.callback(coil_comp, {
             character = gunner.clone(9011), objective = operate(coil_comp), PreventExecution = false,
         }), false)
         local mv_other = constructed_moves[#constructed_moves]
         gunner_tick(coil_comp, operate(coil_comp))
         eq("N5: another bot at the gun does not end a running swap", mv_other.Abandon, false)
+        round_end_hook()
+
+        -- Two standing orders, and the bot turns to the other gun.
+        local op_first, mv_both = start_swap(761.0)
+        order = operate(chain_comp)
+        mgr.IsOrder = function(o) return o == order or o == op_first end
+        sort()
+        gunner_tick(chain_comp, order)
+        eq("N5: the second order's gun ends the swap", mv_both.Abandon, true)
+        check("N5: logged as another gun", has_line(printed, "swap abandoned (new order, another gun): Coilgun"),
+            table.concat(printed, "|"))
+        mgr.IsOrder = function(o) return o == order end
         round_end_hook()
 
         -- Choosing another type in the moment after a new order, before the bot has changed over: abandoning the move
@@ -2274,7 +2292,36 @@ do
         check("N5: the swap is off when the type changes", has_line(printed, "swap abandoned (set)"),
             table.concat(printed, "|"))
         eq("N5: the move of a replaced order that still runs is not abandoned", mv_set.Abandon, false)
+        poll(762.2)
+        eq("N5: not before the bot has changed over", mv_set.Abandon, false)
+        sort()
+        poll(762.3)
+        eq("N5: but right after", mv_set.Abandon, true)
+        check("N5: so the box is let go", mv_set.DropIfFails ~= false)
         quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+        local _, mv_set_dead = start_swap(762.5)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        gunner.IsDead = true
+        poll(762.6)
+        gunner.IsDead = false
+        eq("N5: a dead bot's move does not wait", mv_set_dead.Abandon, true)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+
+        -- The same box is claimed again before the old move is gone.
+        local _, mv_claimed = start_swap(763.0)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        sort()
+        eq("N5: the swap starts again", gunner_tick(coil_comp, order), false)
+        eq("N5: for the same box", constructed_moves[#constructed_moves].box, mv_claimed.box)
+        poll(763.2)
+        eq("N5: the old move goes", mv_claimed.Abandon, true)
+        eq("N5: and leaves the box to the new one", mv_claimed.DropIfFails, false)
+        eq("N5: which goes on", constructed_moves[#constructed_moves].Abandon, false)
         round_end_hook()
         local _, mv_set_live = start_swap(765.0)
         quietly(run_cmd, { "set", "1", "coilgunammobox" })

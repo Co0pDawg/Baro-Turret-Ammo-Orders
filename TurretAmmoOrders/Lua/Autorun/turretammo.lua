@@ -66,6 +66,8 @@ local callout_memory = {}
 local callout_checks = {}
 -- O3: turret id -> { before, after } wanted ammo (false = none) of the panel clicks not announced yet.
 local order_changes = {}
+-- N5: released swaps whose move is abandoned once the bot has changed over to its new order.
+local late_releases = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
 local panel_stepping = false
@@ -141,13 +143,14 @@ local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude
         return nil
     end
     local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
-    -- A replaced objective that still runs would dismiss the new order if its move were abandoned; the game drops both
-    -- at its next sort (up to 1 s).
-    if entry.objective ~= nil and not obj_completed and not obj_abandoned
-        and not is_parent_replaced(entry.parent_objective) then
-        pcall(function()
-            entry.objective.Abandon = true
-        end)
+    if entry.objective ~= nil and not obj_completed and not obj_abandoned then
+        if is_parent_replaced(entry.parent_objective) then
+            late_releases[#late_releases + 1] = entry
+        else
+            pcall(function()
+                entry.objective.Abandon = true
+            end)
+        end
     end
     logic.clear_pending_swap(state, turret_id)
     logic.invalidate_cache(state, turret_id)
@@ -1004,6 +1007,27 @@ function is_parent_replaced(parent)
     return parent ~= nil and is_parent_live(parent) == false and is_parent_current(parent) == true
 end
 
+-- Abandons the moves whose release had to wait, which also makes the bot let go of the box, unless another swap has
+-- claimed that box meanwhile.
+local function finish_late_releases()
+    for i = #late_releases, 1, -1 do
+        local entry = late_releases[i]
+        -- A dead bot never changes over.
+        if not is_parent_replaced(entry.parent_objective) or not is_bot_alive(entry.bot) then
+            table.remove(late_releases, i)
+            local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
+            if not obj_completed and not obj_abandoned then
+                pcall(function()
+                    if logic.is_box_reserved(state, entry.box_id, nil) then
+                        entry.objective.DropIfFails = false
+                    end
+                    entry.objective.Abandon = true
+                end)
+            end
+        end
+    end
+end
+
 -- What can be known about the parent when a swap begins on it: only a parent that was a live order or the bot's
 -- current objective then can be judged orphaned later.
 local function note_parent(entry)
@@ -1173,33 +1197,40 @@ local function begin_swap(
     ))
 end
 
--- N5: a new order (KAIO gives them often) replaces the gunner's operate objective, and the game never runs the old one
--- again. The swap moves to the new objective, for the same box, which the bot keeps if it already carries it.
+-- N5: a new order (KAIO gives them often) replaces the gunner's operate objective, and after the bot's next sort the
+-- game never runs the old one again. The swap moves to the new objective, for the same box, which the bot keeps if it
+-- already carries it. Returns true, or false and the reason.
 local function carry_over_swap(entry, turret_id, objective, t)
     local box = entry.box
-    if box == nil or is_entity_removed(box) or (read_item_condition(box) or 0) <= 0
-        or is_ignored_by_ai(box, entry.bot) or is_in_other_living_character_inventory(box, entry.bot) then
-        return false
+    if box == nil or is_entity_removed(box) or (read_item_condition(box) or 0) <= 0 then
+        return false, "box gone or empty"
+    end
+    if is_ignored_by_ai(box, entry.bot) then
+        return false, "box ignored by the bot"
+    end
+    if is_in_other_living_character_inventory(box, entry.bot) then
+        return false, "box taken by someone else"
     end
     local loader_item, loader_container = find_loader(entry.turret_item, entry.bot)
     if loader_item == nil or loader_container == nil then
-        return false
+        return false, "no usable loader"
     end
     local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
     local ok, move_obj = pcall(
         new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil
     )
     if not ok then
-        return false
+        return false, "could not build the move: " .. tostring(move_obj)
     end
+    -- First, so the bot does not walk back to the gun before it goes on.
+    objective.AddSubObjective(move_obj, true)
     -- Abandoning a move otherwise drops the carried box (AIObjectiveMoveItem.OnAbandon).
     pcall(function()
         entry.objective.DropIfFails = false
         entry.objective.Abandon = true
     end)
-    -- First, so the bot does not walk back to the gun before it goes on.
-    objective.AddSubObjective(move_obj, true)
     entry.objective = move_obj
+    entry.loader_item = loader_item
     entry.parent_objective = objective
     note_parent(entry)
     log_event(t, "carried_over", string.format(
@@ -1254,10 +1285,15 @@ local function poll_turret_pending(turret_id, t)
         release_pending_swap(turret_id, t, "loader already satisfied", false, false)
     elseif outcome == "interrupted" then
         local new_parent = entry.via == "gunner" and bot_alive and find_new_parent(entry, turret_id) or nil
-        if new_parent ~= nil and carry_over_swap(entry, turret_id, new_parent, t) then
-            return "pending"
+        local reason = "interrupted"
+        if new_parent ~= nil then
+            local carried, why = carry_over_swap(entry, turret_id, new_parent, t)
+            if carried then
+                return "pending"
+            end
+            reason = "new order, " .. why
         end
-        release_pending_swap(turret_id, t, "interrupted", false, false)
+        release_pending_swap(turret_id, t, reason, false, false)
     elseif outcome == "abandoned" then
         release_pending_swap(turret_id, t, "objective abandoned", true, true)
     elseif outcome == "timeout" then
@@ -1497,11 +1533,17 @@ local function follow_new_order(character, objective, turret_id, t)
             if poll_turret_pending(pending_id, t) ~= "pending" then
                 return false
             end
-            if entry.parent_objective == objective
-                or (pending_id == turret_id and carry_over_swap(entry, turret_id, objective, t)) then
+            if entry.parent_objective == objective then
                 return true
             end
-            release_pending_swap(pending_id, t, "new order", false, false)
+            local carried, why = false, "another gun"
+            if pending_id == turret_id then
+                carried, why = carry_over_swap(entry, turret_id, objective, t)
+            end
+            if carried then
+                return true
+            end
+            release_pending_swap(pending_id, t, "new order, " .. why, false, false)
             return false
         end
     end
@@ -1533,6 +1575,7 @@ local function before_crew_ai_operate_body(instance, ptable)
     end
     local t = now()
     if follow_new_order(character, objective, turret_id, t) then
+        -- Skip vanilla CrewAIOperate for this tick so the swap runs next.
         ptable.PreventExecution = true
         return false
     end
@@ -1593,6 +1636,10 @@ local function before_crew_ai_operate(instance, ptable)
 end
 
 local function on_think_body()
+    -- Also after the mod switched itself off, which releases all swaps.
+    if #late_releases > 0 then
+        finish_late_releases()
+    end
     if disabled_for_round or not is_ai_side() then
         return
     end
@@ -1630,6 +1677,7 @@ local function reset_runtime_state()
     callout_memory = {}
     callout_checks = {}
     order_changes = {}
+    late_releases = {}
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
@@ -2567,7 +2615,10 @@ local registrations = {
         register = function()
             LuaUserData.RegisterType(OBJECTIVE_MANAGER_CLASS)
             -- For Component (N5). Without it a swap cut off by a new order starts over instead of going on.
-            pcall(LuaUserData.RegisterType, OPERATE_ITEM_CLASS)
+            local ok, err = pcall(LuaUserData.RegisterType, OPERATE_ITEM_CLASS)
+            if not ok then
+                log_line("cannot read operate orders, so a swap starts over after a new order: " .. tostring(err))
+            end
         end,
     },
     {
