@@ -16,17 +16,34 @@ local luacs_globals = {
     "Character",
     "ItemPrefab",
     "Identifier",
+    -- Client GUI, input, and Mod Settings globals (LuaCs LibClient / LibShared / ConfigService).
+    "GUI",
+    "Vector2",
+    "PlayerInput",
+    "Keys",
+    "ConfigService",
+    "SettingControl",
+    "ContentPackageManager",
 }
 
 -- require: on MoonSharp the test runner supplies its own (top of tests/run_tests.lua).
 -- print: swapped in tests to capture [TurretAmmoOrders] log lines.
-local test_globals = { "print", "require" }
+-- TurretAmmoOrders: single shared API table exported by turretammo.lua and read by turretammo_panel.lua.
+local test_globals = { "print", "require", "TurretAmmoOrders" }
 for _, name in ipairs(luacs_globals) do
     test_globals[#test_globals + 1] = name
 end
 
 files["TurretAmmoOrders/Lua"] = {
     read_globals = luacs_globals,
+}
+
+-- Single mod API table (STANDARDS.md): defined by turretammo.lua, read by turretammo_panel.lua.
+files["TurretAmmoOrders/Lua/Autorun/turretammo.lua"] = {
+    globals = { "TurretAmmoOrders" },
+}
+files["TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua"] = {
+    read_globals = { "TurretAmmoOrders" },
 }
 
 -- The test runner defines stubs for the same globals and swaps print/require.

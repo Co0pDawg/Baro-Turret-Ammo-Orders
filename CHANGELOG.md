@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (Barotrauma 1.15.38.1)
+
+Slice 3a: in-game singleplayer picker panel.
+
+- Added LuaCs packaging (`TurretAmmoOrders/ModConfig.xml`, `TurretAmmoOrders/Config/Settings.xml`) with Mod Settings page `"Turret Ammo Orders"` and client-only rebindable `PanelKey` (default `F7`). Bumped `TurretAmmoOrders/filelist.xml` to `0.2.0`.
+- Added pure row and footer model `TurretAmmoOrders/Lua/TurretAmmoOrders/panel_model.lua` (loader state, real prefab display names, manned state, swap/back-off state, single-slot ammo buttons with `* ` chosen mark and `x0` out-of-stock retention, Send visibility/bot sorting, footer result + last 5 events).
+- Refactored `TurretAmmoOrders/Lua/Autorun/turretammo.lua` to expose one shared `TurretAmmoOrders` API table (`set`, `clear`, `send`, `list_data`, `status_data`) returning `(ok, message_or_data)` so the panel and `turretammo` console commands run the exact same code path without changing Slice 1 / P1–P13 swap behaviour.
+- Added client-only singleplayer picker panel `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` (rebindable key / `Esc` / Close button, does not pause the game, ignores key while a text box or blocking menu is open or outside a round, zero work while closed, at-most-1 Hz refresh while open + immediate refresh on click, `pcall`-guarded failure safety leaving console and swaps intact, clean `stop` hook teardown on reload).
+- Expanded `tests/run_tests.lua` and `tests/.luacheckrc` for `panel_model.lua`, shared `TurretAmmoOrders` API parity, and `turretammo_panel.lua` integration; rewrote `TESTING.md` to drive every check from the picker panel with console fallbacks.
+
 ## 0.1.0 (Barotrauma 1.15.38.1)
 
 Slice 1: console-driven bot ammo swap for single-slot turret loaders.

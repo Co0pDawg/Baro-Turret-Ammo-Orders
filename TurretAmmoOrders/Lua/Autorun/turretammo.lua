@@ -15,7 +15,7 @@ if not ok_logic or type(logic) ~= "table" then
     return
 end
 
-local VERSION = "0.1.0"
+local VERSION = "0.2.0"
 local PREFIX = "[TurretAmmoOrders] "
 local TURRET_CLASS = "Barotrauma.Items.Components.Turret"
 local MOVE_ITEM_CLASS = "Barotrauma.AIObjectiveMoveItem"
@@ -519,6 +519,38 @@ local function find_loader(turret_item, character)
     return nil, nil
 end
 
+local function read_prefab_name(prefab)
+    if prefab == nil then
+        return nil
+    end
+    local ok, raw_name = pcall(function() return prefab.Name end)
+    if ok and raw_name ~= nil then
+        return read_raw_text(raw_name)
+    end
+    return nil
+end
+
+local function item_prefab_display_name(item)
+    if item == nil then
+        return nil
+    end
+    local ok, prefab = pcall(function() return item.Prefab end)
+    if ok and prefab ~= nil then
+        local pname = read_prefab_name(prefab)
+        if pname ~= nil then
+            return pname
+        end
+    end
+    local ok_n, raw_name = pcall(function() return item.Name end)
+    if ok_n and raw_name ~= nil then
+        local text = read_raw_text(raw_name)
+        if text ~= nil then
+            return text
+        end
+    end
+    return item_identifier(item)
+end
+
 local function read_contained_descriptors(loader_item)
     local descriptors = {}
     local count = 0
@@ -536,10 +568,17 @@ local function read_contained_descriptors(loader_item)
             if ok_c and type(c) == "number" then
                 cond = c
             end
+            local cond_pct = cond
+            local ok_p, p = pcall(function() return contained.ConditionPercentage end)
+            if ok_p and type(p) == "number" then
+                cond_pct = p
+            end
             count = count + 1
             descriptors[count] = {
                 identifier = item_identifier(contained),
+                name = item_prefab_display_name(contained),
                 condition = cond,
+                condition_pct = cond_pct,
             }
         end
     end
@@ -1203,6 +1242,17 @@ local function find_item_prefab(identifier)
     return nil
 end
 
+local function prefab_display_name(identifier)
+    if identifier == nil then
+        return nil
+    end
+    local pname = read_prefab_name(find_item_prefab(identifier))
+    if pname ~= nil then
+        return pname
+    end
+    return identifier
+end
+
 local function get_main_sub()
     if Submarine == nil then
         return nil
@@ -1214,97 +1264,228 @@ local function get_main_sub()
     return nil
 end
 
+local function collect_player_bots()
+    local bots = {}
+    local count = 0
+    if Character == nil or Character.CharacterList == nil then
+        return bots
+    end
+    for _, ch in ipairs(to_list(Character.CharacterList)) do
+        if ch ~= nil and ch.Removed ~= true and ch.IsDead ~= true
+            and ch.IsBot == true and ch.IsOnPlayerTeam == true then
+            count = count + 1
+            bots[count] = {
+                name = tostring(ch.Name or ""),
+                character = ch,
+            }
+        end
+    end
+    return bots
+end
+
+local function detect_turret_gunner(turret_item, turret_comp, bots)
+    if turret_comp ~= nil then
+        local ok_u, active_user = pcall(function() return turret_comp.ActiveUser end)
+        if ok_u and active_user ~= nil then
+            local ok_dead, is_dead = pcall(function() return active_user.IsDead == true end)
+            local ok_rem, is_rem = pcall(function() return active_user.Removed == true end)
+            if (not ok_dead or not is_dead) and (not ok_rem or not is_rem) then
+                local ok_bot, is_bot = pcall(function() return active_user.IsBot == true end)
+                if ok_bot and is_bot then
+                    local ok_name, name = pcall(function() return tostring(active_user.Name or "bot") end)
+                    return { kind = "bot", name = ok_name and name or "bot" }
+                end
+                return { kind = "player" }
+            end
+        end
+    end
+    if type(bots) == "table" then
+        for _, bot_entry in ipairs(bots) do
+            local ch = bot_entry.character
+            if ch ~= nil then
+                local ok_orders, orders = pcall(function()
+                    if ch.AIController ~= nil and ch.AIController.ObjectiveManager ~= nil
+                        and ch.AIController.ObjectiveManager.CurrentOrders ~= nil then
+                        return ch.AIController.ObjectiveManager.CurrentOrders
+                    end
+                    return ch.CurrentOrders
+                end)
+                if ok_orders and orders ~= nil then
+                    for _, order in ipairs(to_list(orders)) do
+                        if order ~= nil then
+                            local ok_id, raw_id = pcall(function() return order.Identifier end)
+                            local oid = ok_id and read_identifier_value(raw_id) or nil
+                            if oid ~= nil and string.sub(oid, 1, 14) == "operateweapons" then
+                                local ok_t, target = pcall(function()
+                                    if order.TargetItemComponent ~= nil and order.TargetItemComponent.Item ~= nil then
+                                        return order.TargetItemComponent.Item
+                                    end
+                                    return order.TargetEntity
+                                end)
+                                if ok_t and target ~= nil and is_same_entity(target, turret_item) then
+                                    return { kind = "bot", name = bot_entry.name ~= "" and bot_entry.name or "bot" }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return { kind = "unmanned" }
+end
+
 local function resolve_turret(index)
     local sub = get_main_sub()
     if sub == nil then
-        log_line("no main submarine loaded")
-        return nil
+        return nil, nil, nil, "no main submarine loaded"
     end
     local turrets, sub_items = collect_sub_turrets(sub)
     local turret_item = turrets[index]
     if turret_item == nil then
-        log_line("no turret at index " .. tostring(index) .. " (found " .. tostring(#turrets) .. ")")
-        return nil
+        return nil, nil, nil, "no turret at index " .. tostring(index) .. " (found " .. tostring(#turrets) .. ")"
     end
-    return turret_item, turrets, sub_items
+    return turret_item, turrets, sub_items, nil
 end
 
-local function cmd_list()
+local function api_list_data()
     local sub = get_main_sub()
     if sub == nil then
-        log_line("no main submarine loaded")
-        return
+        return false, "no main submarine loaded"
     end
     local turrets, sub_items = collect_sub_turrets(sub)
-    if #turrets == 0 then
-        log_line("no turrets found on main submarine")
-        return
-    end
     local loader_ids = collect_loader_ids(turrets)
+    local bots = collect_player_bots()
+    local t = now()
+    local entries = {}
     for index, turret_item in ipairs(turrets) do
         local loader_item, loader_container = find_loader(turret_item, nil)
-        local loaded_id, loaded_cond = nil, nil
+        local loaded_id, loaded_name, loaded_cond, loaded_cond_pct = nil, nil, nil, nil
         local loader_name = nil
         local capacity = nil
+        local contained = {}
+        local aboard = {}
         local aboard_text = "none"
         if loader_item ~= nil and loader_container ~= nil then
             loader_name = item_display_name(loader_item)
             capacity = loader_container.Capacity
-            local contained = read_contained_descriptors(loader_item)
+            contained = read_contained_descriptors(loader_item)
             local shown = logic.first_usable_item(contained) or contained[1]
             if shown ~= nil then
                 loaded_id = shown.identifier
+                loaded_name = shown.name or prefab_display_name(loaded_id)
                 loaded_cond = shown.condition
+                loaded_cond_pct = shown.condition_pct
             end
             local matching_boxes = {}
             local m_count = 0
+            local aboard_by_id = {}
             for _, item in ipairs(sub_items) do
                 if item ~= nil and item.Removed ~= true and is_same_submarine(item.Submarine, sub) then
                     local ok_c, cond = pcall(function() return item.Condition end)
                     if ok_c and type(cond) == "number" and cond > 0 and can_loader_contain(loader_container, item) then
+                        local box_id = item_identifier(item)
+                        local in_loader = is_in_turret_loader(item, loader_ids)
                         m_count = m_count + 1
                         matching_boxes[m_count] = {
-                            identifier = item_identifier(item),
+                            identifier = box_id,
                             condition = cond,
-                            in_turret_loader = is_in_turret_loader(item, loader_ids),
+                            in_turret_loader = in_loader,
                             removed = false,
                         }
+                        if not in_loader and box_id ~= nil then
+                            local agg = aboard_by_id[box_id]
+                            if agg == nil then
+                                aboard_by_id[box_id] = {
+                                    identifier = box_id,
+                                    name = item_prefab_display_name(item) or prefab_display_name(box_id),
+                                    count = 1,
+                                }
+                            else
+                                agg.count = agg.count + 1
+                            end
+                        end
                     end
                 end
             end
             aboard_text = logic.count_ammo_aboard(matching_boxes)
+            local a_count = 0
+            for _, agg in pairs(aboard_by_id) do
+                a_count = a_count + 1
+                aboard[a_count] = agg
+            end
+            table.sort(aboard, function(a, b)
+                return a.identifier < b.identifier
+            end)
         end
-        log_line(logic.format_list_entry({
+        local wanted = get_wanted_ammo(turret_item)
+        local turret_id = turret_item.ID
+        local pending_entry = state.pending[turret_id]
+        local backed_off, remaining = logic.is_backed_off(state, turret_id, t)
+        entries[index] = {
             index = index,
+            turret_id = turret_id,
             turret_name = item_display_name(turret_item),
             loader_name = loader_name,
             capacity = capacity,
+            contained = contained,
             loaded_id = loaded_id,
+            loaded_name = loaded_name,
             loaded_condition = loaded_cond,
-            wanted = get_wanted_ammo(turret_item),
+            loaded_condition_pct = loaded_cond_pct,
+            wanted = wanted,
+            wanted_name = prefab_display_name(wanted),
+            aboard = aboard,
             aboard_text = aboard_text,
-        }))
+            manned_by = detect_turret_gunner(turret_item, get_component(turret_item, "Turret"), bots),
+            pending_bot = pending_entry ~= nil and pending_entry.bot_name or nil,
+            backoff_seconds = backed_off and remaining or 0,
+        }
+    end
+    local bot_names = {}
+    for i, bot_entry in ipairs(bots) do
+        bot_names[i] = bot_entry.name
+    end
+    return true, { turrets = entries, bots = bot_names }
+end
+
+local function cmd_list()
+    local ok, data = api_list_data()
+    if not ok then
+        log_line(data)
+        return
+    end
+    if #data.turrets == 0 then
+        log_line("no turrets found on main submarine")
+        return
+    end
+    for _, entry in ipairs(data.turrets) do
+        log_line(logic.format_list_entry(entry))
     end
 end
 
-local function cmd_set(index, identifier)
-    local turret_item, turrets = resolve_turret(index)
+local function api_set(index, raw_identifier)
+    if type(index) ~= "number" or index < 1 or index ~= math.floor(index) then
+        return false, "invalid turret index: " .. tostring(index)
+    end
+    local identifier = logic.normalize_identifier(raw_identifier)
+    if identifier == nil or logic.make_want_tag(identifier) == nil then
+        return false, "invalid ammo identifier: " .. tostring(raw_identifier)
+    end
+    local turret_item, turrets, _, resolve_err = resolve_turret(index)
     if turret_item == nil then
-        return
+        return false, resolve_err
     end
     local loader_item, loader_container = find_loader(turret_item, nil)
     if loader_item == nil or loader_container == nil then
-        log_line("turret [" .. tostring(index) .. "] " .. item_display_name(turret_item) .. " has no loader")
-        return
+        return false, "turret [" .. tostring(index) .. "] " .. item_display_name(turret_item) .. " has no loader"
     end
     local prefab = find_item_prefab(identifier)
     if prefab == nil then
-        log_line("unknown item identifier: " .. identifier)
-        return
+        return false, "unknown item identifier: " .. identifier
     end
     if not can_loader_contain(loader_container, prefab) then
-        log_line(identifier .. " is not accepted by " .. item_display_name(loader_item))
-        return
+        return false, identifier .. " is not accepted by " .. item_display_name(loader_item)
     end
     for other_index, other_turret in ipairs(turrets) do
         if other_turret ~= turret_item and not is_same_entity(other_turret, turret_item) then
@@ -1312,22 +1493,20 @@ local function cmd_set(index, identifier)
             if other_loader ~= nil and is_same_entity(other_loader, loader_item) then
                 local other_wanted = get_wanted_ammo(other_turret)
                 if other_wanted ~= nil and other_wanted ~= identifier then
-                    log_line(string.format(
+                    return false, string.format(
                         "loader %s is shared with [%d] %s (wants %s); clear it or use the same type",
                         item_display_name(loader_item),
                         other_index,
                         item_display_name(other_turret),
                         other_wanted
-                    ))
-                    return
+                    )
                 end
             end
         end
     end
     local ok, prev, err = write_wanted_ammo(turret_item, identifier)
     if not ok then
-        log_line("could not set wanted ammo: " .. tostring(err))
-        return
+        return false, "could not set wanted ammo: " .. tostring(err)
     end
     local turret_id = turret_item.ID
     logic.invalidate_cache(state, turret_id)
@@ -1339,18 +1518,22 @@ local function cmd_set(index, identifier)
     local note = (type(loader_container.Capacity) == "number" and loader_container.Capacity > 1)
         and " (multi-slot: not yet acted on in slice 1)" or ""
     local prev_note = prev ~= nil and (" (was " .. prev .. ")") or ""
-    log_line(string.format(
+    return true, string.format(
         "set [%d] %s -> %s%s%s",
         index, item_display_name(turret_item), identifier, prev_note, note
-    ))
+    )
 end
 
-local function cmd_clear(parsed)
-    if parsed.all then
+local function cmd_set(index, identifier)
+    local _, message = api_set(index, identifier)
+    log_line(message)
+end
+
+local function api_clear(index_or_all)
+    if type(index_or_all) == "string" and string.lower(logic.trim(index_or_all)) == "all" then
         local sub = get_main_sub()
         if sub == nil then
-            log_line("no main submarine loaded")
-            return
+            return false, "no main submarine loaded"
         end
         local turrets = collect_sub_turrets(sub)
         local cleared = 0
@@ -1377,17 +1560,18 @@ local function cmd_clear(parsed)
         for i = 1, r_count do
             release_pending_swap(removed_ids[i], t, "clear all", false, false)
         end
-        log_line("cleared wanted ammo on " .. tostring(cleared) .. " turret(s)")
-        return
+        return true, "cleared wanted ammo on " .. tostring(cleared) .. " turret(s)"
     end
-    local turret_item = resolve_turret(parsed.index)
+    if type(index_or_all) ~= "number" or index_or_all < 1 or index_or_all ~= math.floor(index_or_all) then
+        return false, "invalid turret index: " .. tostring(index_or_all)
+    end
+    local turret_item, _, _, resolve_err = resolve_turret(index_or_all)
     if turret_item == nil then
-        return
+        return false, resolve_err
     end
     local ok, prev, err = write_wanted_ammo(turret_item, nil)
     if not ok then
-        log_line("could not clear wanted ammo: " .. tostring(err))
-        return
+        return false, "could not clear wanted ammo: " .. tostring(err)
     end
     local turret_id = turret_item.ID
     logic.invalidate_cache(state, turret_id)
@@ -1395,48 +1579,36 @@ local function cmd_clear(parsed)
     logic.clear_box_exclusions(state, turret_id)
     release_pending_swap(turret_id, now(), "clear", false, false)
     if prev == nil then
-        log_line(string.format("turret [%d] %s had no wanted ammo", parsed.index, item_display_name(turret_item)))
-    else
-        log_line(string.format(
-            "cleared [%d] %s (was %s)", parsed.index, item_display_name(turret_item), prev
-        ))
+        return true, string.format(
+            "turret [%d] %s had no wanted ammo", index_or_all, item_display_name(turret_item)
+        )
     end
+    return true, string.format(
+        "cleared [%d] %s (was %s)", index_or_all, item_display_name(turret_item), prev
+    )
 end
 
-local function collect_player_bots()
-    local bots = {}
-    local count = 0
-    if Character == nil or Character.CharacterList == nil then
-        return bots
-    end
-    for _, ch in ipairs(to_list(Character.CharacterList)) do
-        if ch ~= nil and ch.Removed ~= true and ch.IsDead ~= true
-            and ch.IsBot == true and ch.IsOnPlayerTeam == true then
-            count = count + 1
-            bots[count] = {
-                name = tostring(ch.Name or ""),
-                character = ch,
-            }
-        end
-    end
-    return bots
+local function cmd_clear(parsed)
+    local _, message = api_clear(parsed.all and "all" or parsed.index)
+    log_line(message)
 end
 
 -- Behaviour 6: turretammo send <bot name> <turret index>.
-local function cmd_send(bot_query, index)
+local function api_send(bot_query, index)
     if disabled_for_round then
-        log_line("mod behaviour is disabled for this round")
-        return
+        return false, "mod behaviour is disabled for this round"
     end
-    local turret_item, turrets, sub_items = resolve_turret(index)
+    if type(index) ~= "number" or index < 1 or index ~= math.floor(index) then
+        return false, "invalid turret index: " .. tostring(index)
+    end
+    local turret_item, turrets, sub_items, resolve_err = resolve_turret(index)
     if turret_item == nil then
-        return
+        return false, resolve_err
     end
     local bots = collect_player_bots()
     local entry, match_reason = logic.resolve_bot_name(bot_query, bots)
     if entry == nil then
-        log_line("bot '" .. bot_query .. "' " .. tostring(match_reason))
-        return
+        return false, "bot '" .. tostring(bot_query) .. "' " .. tostring(match_reason)
     end
     local bot = entry.character
     local turret_id = turret_item.ID
@@ -1444,8 +1616,7 @@ local function cmd_send(bot_query, index)
     if logic.has_pending_swap(state, turret_id) then
         local outcome = poll_turret_pending(turret_id, t)
         if outcome == "pending" then
-            log_line("swap already pending for [" .. tostring(index) .. "] " .. item_display_name(turret_item))
-            return
+            return false, "swap already pending for [" .. tostring(index) .. "] " .. item_display_name(turret_item)
         end
     end
     while true do
@@ -1464,76 +1635,73 @@ local function cmd_send(bot_query, index)
                     break
                 end
             end
-            log_line(entry.name .. " already has a swap pending for " .. other_label)
-            return
+            return false, entry.name .. " already has a swap pending for " .. other_label
         end
     end
     local backed_off, remaining = logic.is_backed_off(state, turret_id, t)
     if backed_off then
-        log_line(string.format(
+        return false, string.format(
             "turret [%d] %s is backed off (%.0fs left)",
             index, item_display_name(turret_item), remaining
-        ))
-        return
+        )
     end
     local wanted = get_wanted_ammo(turret_item)
     if wanted == nil then
-        log_line("turret [" .. tostring(index) .. "] has no wanted ammo; run turretammo set first")
-        return
+        return false, "turret [" .. tostring(index) .. "] has no wanted ammo; run turretammo set first"
     end
     local loader_item, loader_container = find_loader(turret_item, bot)
     if loader_item == nil or loader_container == nil then
-        log_line("turret [" .. tostring(index) .. "] has no loader")
-        return
+        return false, "turret [" .. tostring(index) .. "] has no loader"
     end
     local contained = read_contained_descriptors(loader_item)
     local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained)
     if not mismatched then
-        log_line("no swap needed for [" .. tostring(index) .. "] (" .. tostring(reason) .. ")")
-        return
+        return false, "no swap needed for [" .. tostring(index) .. "] (" .. tostring(reason) .. ")"
     end
     local loader_ids = collect_loader_ids(turrets)
     local box = find_candidate_box(turret_item, loader_item, loader_container, wanted, bot, sub_items, loader_ids, t)
     if box == nil then
-        log_line("no usable " .. wanted .. " box aboard for " .. entry.name)
-        return
+        return false, "no usable " .. wanted .. " box aboard for " .. entry.name
     end
     local ok_mgr, obj_mgr = pcall(function()
         return bot.AIController ~= nil and bot.AIController.ObjectiveManager or nil
     end)
     if not ok_mgr or obj_mgr == nil then
-        log_line("could not read ObjectiveManager for " .. entry.name)
-        return
+        return false, "could not read ObjectiveManager for " .. entry.name
     end
     if has_foreign_top_level_move_item(obj_mgr) then
-        log_line(entry.name .. " already has another MoveItem objective active")
-        return
+        return false, entry.name .. " already has another MoveItem objective active"
     end
     local store_removed = logic.has_usable_item_to_store(contained)
     local ok_obj, move_obj = pcall(
         new_move_item_objective, bot, box, obj_mgr, loader_container, store_removed, SEND_BASE_PRIORITY
     )
     if not ok_obj then
-        log_line("could not build swap objective: " .. tostring(move_obj))
-        return
+        return false, "could not build swap objective: " .. tostring(move_obj)
     end
     local ok_add, add_err = pcall(function()
         obj_mgr.AddObjective(move_obj)
     end)
     if not ok_add then
-        log_line("could not add objective to " .. entry.name .. ": " .. tostring(add_err))
-        return
+        return false, "could not add objective to " .. entry.name .. ": " .. tostring(add_err)
     end
     begin_swap(turret_item, loader_item, wanted, bot, box, "send", move_obj, nil, obj_mgr, t)
+    return true, string.format(
+        "sent %s to [%d] %s (%s)", entry.name, index, item_display_name(turret_item), wanted
+    )
 end
 
-local function cmd_status()
+local function cmd_send(bot_query, index)
+    local _, message = api_send(bot_query, index)
+    log_line(message)
+end
+
+local function api_status_data()
     local t = now()
     if not is_paused() then
         poll_all_pending(t)
     end
     local mode = disabled_for_round and "disabled" or "active"
-    log_line("status: v" .. VERSION .. " (" .. mode .. ")")
 
     local p_keys = {}
     local p_count = 0
@@ -1542,24 +1710,29 @@ local function cmd_status()
         p_keys[p_count] = name
     end
     table.sort(p_keys)
-    local p_parts = {}
+    local patches_list = {}
     for i = 1, p_count do
-        p_parts[i] = p_keys[i] .. "=" .. tostring(patch_status[p_keys[i]])
+        patches_list[i] = { name = p_keys[i], status = tostring(patch_status[p_keys[i]]) }
     end
-    log_line("patches: " .. (p_count > 0 and table.concat(p_parts, ", ") or "none"))
 
-    local pend_parts = {}
+    local pending_list = {}
     local pend_count = 0
     for turret_id, entry in pairs(state.pending) do
         pend_count = pend_count + 1
-        pend_parts[pend_count] = string.format(
-            "#%s %s -> %s (bot %s, %.0fs)",
-            tostring(turret_id), tostring(entry.turret_name), tostring(entry.wanted),
-            tostring(entry.bot_name), math.max(0, t - entry.started_at)
-        )
+        pending_list[pend_count] = {
+            turret_id = turret_id,
+            turret_name = tostring(entry.turret_name),
+            wanted = tostring(entry.wanted),
+            bot_name = tostring(entry.bot_name),
+            elapsed = math.max(0, t - entry.started_at),
+            formatted = string.format(
+                "#%s %s -> %s (bot %s, %.0fs)",
+                tostring(turret_id), tostring(entry.turret_name), tostring(entry.wanted),
+                tostring(entry.bot_name), math.max(0, t - entry.started_at)
+            ),
+        }
     end
-    table.sort(pend_parts)
-    log_line("pending swaps: " .. (pend_count > 0 and table.concat(pend_parts, "; ") or "none"))
+    table.sort(pending_list, function(a, b) return a.formatted < b.formatted end)
 
     local bo_keys = {}
     local bo_key_count = 0
@@ -1567,24 +1740,69 @@ local function cmd_status()
         bo_key_count = bo_key_count + 1
         bo_keys[bo_key_count] = turret_id
     end
-    local bo_parts = {}
+    local backoff_list = {}
     local bo_count = 0
     for i = 1, bo_key_count do
         local turret_id = bo_keys[i]
         local active, remaining = logic.is_backed_off(state, turret_id, t)
         if active then
             bo_count = bo_count + 1
-            bo_parts[bo_count] = string.format("#%s (%.0fs left)", tostring(turret_id), remaining)
+            backoff_list[bo_count] = {
+                turret_id = turret_id,
+                remaining = remaining,
+                formatted = string.format("#%s (%.0fs left)", tostring(turret_id), remaining),
+            }
         end
     end
-    table.sort(bo_parts)
-    log_line("back-offs: " .. (bo_count > 0 and table.concat(bo_parts, ", ") or "none"))
+    table.sort(backoff_list, function(a, b) return a.formatted < b.formatted end)
 
-    if #state.events == 0 then
+    local events_copy = {}
+    for i, ev in ipairs(state.events) do
+        events_copy[i] = {
+            at = ev.at,
+            kind = ev.kind,
+            message = ev.message,
+        }
+    end
+
+    return true, {
+        version = VERSION,
+        mode = mode,
+        disabled = disabled_for_round,
+        patches = patches_list,
+        pending = pending_list,
+        backoffs = backoff_list,
+        events = events_copy,
+    }
+end
+
+local function cmd_status()
+    local _, data = api_status_data()
+    log_line("status: v" .. data.version .. " (" .. data.mode .. ")")
+
+    local p_parts = {}
+    for i, p in ipairs(data.patches) do
+        p_parts[i] = p.name .. "=" .. p.status
+    end
+    log_line("patches: " .. (#p_parts > 0 and table.concat(p_parts, ", ") or "none"))
+
+    local pend_parts = {}
+    for i, p in ipairs(data.pending) do
+        pend_parts[i] = p.formatted
+    end
+    log_line("pending swaps: " .. (#pend_parts > 0 and table.concat(pend_parts, "; ") or "none"))
+
+    local bo_parts = {}
+    for i, bo in ipairs(data.backoffs) do
+        bo_parts[i] = bo.formatted
+    end
+    log_line("back-offs: " .. (#bo_parts > 0 and table.concat(bo_parts, ", ") or "none"))
+
+    if #data.events == 0 then
         log_line("events: none")
     else
-        log_line("events (last " .. tostring(#state.events) .. "):")
-        for _, ev in ipairs(state.events) do
+        log_line("events (last " .. tostring(#data.events) .. "):")
+        for _, ev in ipairs(data.events) do
             log_line(string.format("  [%.1fs %s] %s", ev.at, ev.kind, ev.message))
         end
     end
@@ -1688,5 +1906,14 @@ for _, reg in ipairs(registrations) do
     end
     patch_status[reg.name] = "on"
 end
+
+TurretAmmoOrders = {
+    version = VERSION,
+    set = api_set,
+    clear = api_clear,
+    send = api_send,
+    list_data = api_list_data,
+    status_data = api_status_data,
+}
 
 log_line("loaded (v" .. VERSION .. ")")

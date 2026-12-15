@@ -79,58 +79,97 @@ local function has_line(lines, needle)
     return false
 end
 
--- Real game XML data (Barotrauma 1.15.38.1, Content/Items/Weapons/*.xml).
+-- Real game XML data (Barotrauma 1.15.38.1, Content/Items/Weapons/*.xml and EnglishVanilla.xml).
 local REAL_PREFABS = {
     -- Coilgun (coilgun.xml): coilgunloader cap=1, Containable items="coilgunammo"
-    coilgunammobox = { id = "coilgunammobox", tags = { "coilgunequipment", "coilgunammo", "ammobox" } },
-    physicoriumammobox = { id = "physicoriumammobox", tags = { "coilgunequipment", "coilgunammo", "ammobox" } },
+    coilgunammobox = {
+        id = "coilgunammobox", name = "Coilgun Ammunition Box",
+        tags = { "coilgunequipment", "coilgunammo", "ammobox" },
+    },
+    physicoriumammobox = {
+        id = "physicoriumammobox", name = "Physicorium Coilgun Ammunition Box",
+        tags = { "coilgunequipment", "coilgunammo", "ammobox" },
+    },
     coilgunammoboxexplosive = {
-        id = "coilgunammoboxexplosive", tags = { "coilgunequipment", "coilgunammo", "ammobox" },
+        id = "coilgunammoboxexplosive", name = "Explosive Coilgun Ammunition Box",
+        tags = { "coilgunequipment", "coilgunammo", "ammobox" },
     },
     coilgunammoboxpiercing = {
-        id = "coilgunammoboxpiercing", tags = { "coilgunequipment", "coilgunammo", "ammobox" },
+        id = "coilgunammoboxpiercing", name = "Piercing Coilgun Ammunition Box",
+        tags = { "coilgunequipment", "coilgunammo", "ammobox" },
     },
     coilgunharpoonbox = {
-        id = "coilgunharpoonbox", tags = { "coilgunequipment", "coilgunammo", "ammobox", "noammobelt" },
+        id = "coilgunharpoonbox", name = "Coilgun Harpoon Box",
+        tags = { "coilgunequipment", "coilgunammo", "ammobox", "noammobelt" },
     },
     -- Chaingun (chaingun.xml): chaingunloader cap=1, Containable items="chaingunammo"
-    chaingunammobox = { id = "chaingunammobox", tags = { "chaingunequipment", "chaingunammo", "ammobox" } },
+    chaingunammobox = {
+        id = "chaingunammobox", name = "Chaingun Ammunition Box",
+        tags = { "chaingunequipment", "chaingunammo", "ammobox" },
+    },
     chaingunammoboxphysicorium = {
-        id = "chaingunammoboxphysicorium", tags = { "chaingunequipment", "chaingunammo", "ammobox" },
+        id = "chaingunammoboxphysicorium", name = "Physicorium Chaingun Ammunition Box",
+        tags = { "chaingunequipment", "chaingunammo", "ammobox" },
     },
     chaingunammoboxshredder = {
-        id = "chaingunammoboxshredder", tags = { "chaingunequipment", "chaingunammo", "ammobox" },
+        id = "chaingunammoboxshredder", name = "Shredder Chaingun Ammunition Box",
+        tags = { "chaingunequipment", "chaingunammo", "ammobox" },
     },
     -- Flak (flakcannon.xml): flakcannonloader cap=1, Containable items="flakcannonammo"
-    flakcannonammobox = { id = "flakcannonammobox", tags = { "flakcannonequipment", "flakcannonammo", "ammobox" } },
+    flakcannonammobox = {
+        id = "flakcannonammobox", name = "Spreader Flak Shells Box",
+        tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
+    },
     flakcannondirectionalammobox = {
-        id = "flakcannondirectionalammobox", tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
+        id = "flakcannondirectionalammobox", name = "Focused Flak Shells Box",
+        tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
     },
     flakcannonammoboxphysicorium = {
-        id = "flakcannonammoboxphysicorium", tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
+        id = "flakcannonammoboxphysicorium", name = "Physicorium Flak Shells Box",
+        tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
     },
     flakcannonammoboxexplosive = {
-        id = "flakcannonammoboxexplosive", tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
+        id = "flakcannonammoboxexplosive", name = "Explosive Flak Shells Box",
+        tags = { "flakcannonequipment", "flakcannonammo", "ammobox" },
     },
     -- Pulse laser (pulselaser.xml): pulselaserloader cap=1, Containable items="pulselaserammo"
-    pulselaserammobox = { id = "pulselaserammobox", tags = { "pulselaserequipment", "pulselaserammo", "ammobox" } },
+    pulselaserammobox = {
+        id = "pulselaserammobox", name = "Pulse Laser Fuel Box",
+        tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
+    },
     pulselaserammoboxtrilaser = {
-        id = "pulselaserammoboxtrilaser", tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
+        id = "pulselaserammoboxtrilaser", name = "Pulse Tri-Laser Fuel Box",
+        tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
     },
     pulselaserammobox_emp = {
-        id = "pulselaserammobox_emp", tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
+        id = "pulselaserammobox_emp", name = "EMP Pulse Fuel Box",
+        tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
     },
     pulselaserammobox_overcharge = {
-        id = "pulselaserammobox_overcharge", tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
+        id = "pulselaserammobox_overcharge", name = "Overcharged Pulse Laser Fuel Box",
+        tags = { "pulselaserequipment", "pulselaserammo", "ammobox" },
     },
     -- Railgun (railgun.xml): railgunloadersmall cap=6, Containable items="railgunammo"
-    railgunshell = { id = "railgunshell", tags = { "railgunequipment", "railgunammo" } },
-    nuclearshell = { id = "nuclearshell", tags = { "railgunequipment", "railgunammo", "nuclearexplosive" } },
-    alienshell = { id = "alienshell", tags = { "railgunequipment", "railgunammo" } },
-    railguncanistershell = {
-        id = "railguncanistershell", tags = { "railgunequipment", "railgunammo", "containershell" },
+    railgunshell = {
+        id = "railgunshell", name = "Railgun Shell",
+        tags = { "railgunequipment", "railgunammo" },
     },
-    gravityshell = { id = "gravityshell", tags = { "railgunequipment", "railgunammo" } },
+    nuclearshell = {
+        id = "nuclearshell", name = "Nuclear Railgun Shell",
+        tags = { "railgunequipment", "railgunammo", "nuclearexplosive" },
+    },
+    alienshell = {
+        id = "alienshell", name = "Physicorium Railgun Shell",
+        tags = { "railgunequipment", "railgunammo" },
+    },
+    railguncanistershell = {
+        id = "railguncanistershell", name = "Canister Railgun Shell",
+        tags = { "railgunequipment", "railgunammo", "containershell" },
+    },
+    gravityshell = {
+        id = "gravityshell", name = "Gravity Railgun Shell",
+        tags = { "railgunequipment", "railgunammo" },
+    },
 }
 
 -- Part 1: pure logic --------------------------------------------------------------------------
@@ -450,13 +489,14 @@ local constructed_moves = {}
 local printed = {}
 local registration_order = {}
 
-local function make_prefab(id, tags)
+local function make_prefab(id, tags, name)
     local tag_set = {}
     for _, t in ipairs(tags or {}) do
         tag_set[string.lower(t)] = true
     end
     return {
         Identifier = { Value = id },
+        Name = name ~= nil and { Value = name } or nil,
         Tags = tags or {},
         _tag_set = tag_set,
     }
@@ -464,7 +504,7 @@ end
 
 local prefab_map = {}
 for id, spec in pairs(REAL_PREFABS) do
-    prefab_map[id] = make_prefab(spec.id, spec.tags)
+    prefab_map[id] = make_prefab(spec.id, spec.tags, spec.name)
 end
 
 local function make_item(opts)
@@ -722,8 +762,11 @@ local function setup_stubs(opts)
         CLIENT = opts.client
     end
     SERVER = opts.server == true
+    TurretAmmoOrders = nil
     Game = {
         IsMultiplayer = opts.is_multiplayer == true,
+        IsSingleplayer = opts.is_multiplayer ~= true,
+        RoundStarted = opts.round_started ~= false,
         Paused = opts.paused == true,
         AddCommand = function(name, help, fn)
             registration_order[#registration_order + 1] = "cmd:" .. name
@@ -814,7 +857,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.1.0)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.2.0)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -2768,6 +2811,993 @@ eq("require failure: one error line", #printed, 1)
 check("require failure: prefixed with [TurretAmmoOrders]",
     has_line(printed, "[TurretAmmoOrders] could not load TurretAmmoOrders.logic"),
     table.concat(printed, "|"))
+
+-- Part 3: pure panel row model (Lua/TurretAmmoOrders/panel_model.lua) -------------------------
+
+;(function()
+local globals_before_panel_model = global_names()
+local panel_model = require("TurretAmmoOrders.panel_model")
+eq("panel_model module leaks no globals", new_globals(globals_before_panel_model), "")
+
+-- Real turret, loader, and ammo identifiers with real EnglishVanilla.xml display names.
+    local sample_list_data = {
+        bots = { "Zara", "alice", "Bob" },
+        turrets = {
+            -- [1] Coilgun: several types aboard, chosen type present, bot-manned, pending swap.
+            {
+                index = 1,
+                turret_id = 101,
+                turret_name = "Coilgun",
+                loader_name = "Coilgun Loader",
+                capacity = 1,
+                contained = { { identifier = "coilgunammobox", condition = 80, condition_pct = 80 } },
+                loaded_id = "coilgunammobox",
+                loaded_name = "Coilgun Ammunition Box",
+                loaded_condition = 80,
+                loaded_condition_pct = 80,
+                wanted = "physicoriumammobox",
+                wanted_name = "Physicorium Coilgun Ammunition Box",
+                aboard = {
+                    { identifier = "coilgunammobox", name = "Coilgun Ammunition Box", count = 3 },
+                    { identifier = "coilgunammoboxexplosive", name = "Explosive Coilgun Ammunition Box", count = 1 },
+                    { identifier = "physicoriumammobox", name = "Physicorium Coilgun Ammunition Box", count = 2 },
+                },
+                manned_by = { kind = "bot", name = "Bob" },
+                pending_bot = "Bob",
+                backoff_seconds = 0,
+            },
+            -- [2] Chaingun: chosen type at x0 aboard, unmanned, back-off active.
+            {
+                index = 2,
+                turret_id = 102,
+                turret_name = "Chaingun",
+                loader_name = "Chaingun Loader",
+                capacity = 1,
+                contained = { { identifier = "chaingunammobox", condition = 60, condition_pct = 60 } },
+                loaded_id = "chaingunammobox",
+                loaded_name = "Chaingun Ammunition Box",
+                loaded_condition = 60,
+                loaded_condition_pct = 60,
+                wanted = "chaingunammoboxphysicorium",
+                wanted_name = "Physicorium Chaingun Ammunition Box",
+                aboard = {
+                    { identifier = "chaingunammobox", name = "Chaingun Ammunition Box", count = 2 },
+                    { identifier = "chaingunammoboxshredder", name = "Shredder Chaingun Ammunition Box", count = 1 },
+                },
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 24.2,
+            },
+            -- [3] Flak Cannon: player-manned, mismatched -> Send offered.
+            {
+                index = 3,
+                turret_id = 103,
+                turret_name = "Flak Cannon",
+                loader_name = "Flak Cannon Loader",
+                capacity = 1,
+                contained = { { identifier = "flakcannonammobox", condition = 90, condition_pct = 90 } },
+                loaded_id = "flakcannonammobox",
+                loaded_name = "Spreader Flak Shells Box",
+                loaded_condition = 90,
+                loaded_condition_pct = 90,
+                wanted = "flakcannonammoboxexplosive",
+                wanted_name = "Explosive Flak Shells Box",
+                aboard = {
+                    { identifier = "flakcannonammoboxexplosive", name = "Explosive Flak Shells Box", count = 2 },
+                    { identifier = "flakcannondirectionalammobox", name = "Focused Flak Shells Box", count = 1 },
+                },
+                manned_by = { kind = "player" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            },
+            -- [4] Pulse Laser: unmanned, empty loader, no wanted ammo -> Send NOT offered, Clear disabled.
+            {
+                index = 4,
+                turret_id = 104,
+                turret_name = "Pulse Laser",
+                loader_name = "Pulse Laser Loader",
+                capacity = 1,
+                contained = {},
+                loaded_id = nil,
+                loaded_name = nil,
+                loaded_condition = nil,
+                loaded_condition_pct = nil,
+                wanted = nil,
+                wanted_name = nil,
+                aboard = {
+                    { identifier = "pulselaserammobox", name = "Pulse Laser Fuel Box", count = 2 },
+                    { identifier = "pulselaserammoboxtrilaser", name = "Pulse Tri-Laser Fuel Box", count = 1 },
+                },
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            },
+            -- [5] Railgun: multi-slot cap 6 -> "multi-slot: not yet", NO buttons, NO Clear, NO Send.
+            {
+                index = 5,
+                turret_id = 105,
+                turret_name = "Railgun",
+                loader_name = "Railgun Loader",
+                capacity = 6,
+                contained = { { identifier = "railgunshell", condition = 100, condition_pct = 100 } },
+                loaded_id = "railgunshell",
+                loaded_name = "Railgun Shell",
+                loaded_condition = 100,
+                loaded_condition_pct = 100,
+                wanted = "nuclearshell",
+                wanted_name = "Nuclear Railgun Shell",
+                aboard = {
+                    { identifier = "nuclearshell", name = "Nuclear Railgun Shell", count = 2 },
+                    { identifier = "railgunshell", name = "Railgun Shell", count = 4 },
+                },
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            },
+            -- [6] Turret Hardpoint: no loader -> "no loader", NO buttons, NO Clear, NO Send.
+            {
+                index = 6,
+                turret_id = 106,
+                turret_name = "Turret Hardpoint",
+                loader_name = nil,
+                capacity = 0,
+                contained = {},
+                wanted = nil,
+                wanted_name = nil,
+                aboard = {},
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            },
+        },
+    }
+
+    local rows = panel_model.build_rows(sample_list_data)
+    eq("U2: build_rows preserves turret count and order", #rows, 6)
+    eq("U2: row 1 header", rows[1].header_text, "[1] Coilgun | manned: Bob | swapping: Bob")
+    eq("U2: row 1 loader state shows real display name and pct",
+        rows[1].loader_state, "loaded: Coilgun Ammunition Box 80%")
+    eq("U2: row 1 choice text shows real display name",
+        rows[1].choice_text, "Physicorium Coilgun Ammunition Box")
+    eq("U2: row 1 manned shows bot name", rows[1].manned_text, "Bob")
+    eq("U2: row 1 swap state shows pending bot", rows[1].swap_state, "swapping: Bob")
+    check("U2: row 1 detail combines loader and choice",
+        rows[1].detail_text == "loaded: Coilgun Ammunition Box 80% | choice: Physicorium Coilgun Ammunition Box",
+        rows[1].detail_text)
+
+    -- U3: Coilgun has 3 buttons; chosen button marked with "* " and is_chosen=true.
+    eq("U3: coilgun show_buttons", rows[1].show_buttons, true)
+    eq("U3: coilgun ammo button count", #rows[1].ammo_buttons, 3)
+    eq("U3: coilgun btn 1 label", rows[1].ammo_buttons[1].label, "Coilgun Ammunition Box x3")
+    eq("U3: coilgun btn 1 not chosen", rows[1].ammo_buttons[1].is_chosen, false)
+    eq("U3: coilgun btn 2 label", rows[1].ammo_buttons[2].label, "Explosive Coilgun Ammunition Box x1")
+    eq("U3: coilgun btn 3 chosen label", rows[1].ammo_buttons[3].label, "* Physicorium Coilgun Ammunition Box x2")
+    eq("U3: coilgun btn 3 is_chosen", rows[1].ammo_buttons[3].is_chosen, true)
+    eq("U3: coilgun clear enabled", rows[1].clear_enabled, true)
+    -- U4: bot-manned turret never offers Send.
+    eq("U4: bot-manned coilgun does NOT offer Send", rows[1].show_send, false)
+
+    -- [2] Chaingun: chosen type at x0 still shown marked; back-off formatted; unmanned offers Send.
+    eq("U2: chaingun swap text shows paused seconds", rows[2].swap_state, "paused 25 s")
+    eq("U2: chaingun manned text unmanned", rows[2].manned_text, "unmanned")
+    eq("U3: chaingun includes chosen x0 button plus 2 aboard", #rows[2].ammo_buttons, 3)
+    local found_x0 = false
+    for _, b in ipairs(rows[2].ammo_buttons) do
+        if b.identifier == "chaingunammoboxphysicorium" then
+            found_x0 = true
+            eq("U3: chosen x0 button label", b.label, "* Physicorium Chaingun Ammunition Box x0")
+            eq("U3: chosen x0 button is_chosen", b.is_chosen, true)
+            eq("U3: chosen x0 button count", b.count, 0)
+        end
+    end
+    check("U3: chosen x0 button present", found_x0)
+    eq("U4: unmanned mismatched chaingun offers Send", rows[2].show_send, true)
+    eq("U4: send bots sorted case-insensitively", table.concat(rows[2].send_bots, ","), "alice,Bob,Zara")
+    eq("U4: send enabled when bots exist", rows[2].send_enabled, true)
+
+    -- [3] Flak Cannon: player-manned mismatched turret offers Send.
+    eq("U2: flak manned text player", rows[3].manned_text, "player")
+    eq("U2: flak loader text", rows[3].loader_state, "loaded: Spreader Flak Shells Box 90%")
+    eq("U2: flak swap text empty when idle", rows[3].swap_state, "")
+    eq("U4: player-manned mismatched flak offers Send", rows[3].show_send, true)
+
+    -- [4] Pulse Laser: empty loader, no wanted -> Clear disabled, Send NOT offered.
+    eq("U2: pulse laser empty loader text", rows[4].loader_state, "empty")
+    eq("U2: pulse laser choice text none", rows[4].choice_text, "none")
+    eq("U3: pulse laser show_buttons true", rows[4].show_buttons, true)
+    eq("U3: pulse laser clear disabled when no want", rows[4].clear_enabled, false)
+    eq("U4: unmanned pulse laser with no want does NOT offer Send", rows[4].show_send, false)
+
+    -- [5] Railgun: multi-slot shows "multi-slot: not yet" with NO buttons, NO Clear, NO Send.
+    eq("U2: railgun multi-slot loader text", rows[5].loader_state, "multi-slot: not yet")
+    eq("U3: railgun show_buttons false", rows[5].show_buttons, false)
+    eq("U3: railgun zero ammo buttons", #rows[5].ammo_buttons, 0)
+    eq("U3: railgun clear disabled", rows[5].clear_enabled, false)
+    eq("U4: railgun show_send false", rows[5].show_send, false)
+
+    -- [6] Turret Hardpoint: no loader -> "no loader", NO buttons, NO Clear, NO Send.
+    eq("U2: hardpoint no loader text", rows[6].loader_state, "no loader")
+    eq("U3: hardpoint show_buttons false", rows[6].show_buttons, false)
+    eq("U3: hardpoint zero ammo buttons", #rows[6].ammo_buttons, 0)
+    eq("U4: hardpoint show_send false", rows[6].show_send, false)
+
+    -- U4 extra cases: already loaded (cond > 0) does NOT offer Send; loaded with cond == 0 DOES offer Send.
+    local already_loaded_entry = {
+        index = 3, turret_id = 103, turret_name = "Flak Cannon", loader_name = "Flak Cannon Loader",
+        capacity = 1,
+        contained = { { identifier = "flakcannonammoboxexplosive", condition = 40 } },
+        loaded_id = "flakcannonammoboxexplosive", loaded_name = "Explosive Flak Shells Box",
+        loaded_condition_pct = 40,
+        wanted = "flakcannonammoboxexplosive", wanted_name = "Explosive Flak Shells Box",
+        aboard = {}, manned_by = { kind = "player" },
+    }
+    eq("U4: player-manned already-loaded turret does NOT offer Send",
+        panel_model.build_row(already_loaded_entry, { "Bob" }).show_send, false)
+
+    local depleted_loaded_entry = {
+        index = 4, turret_id = 104, turret_name = "Pulse Laser", loader_name = "Pulse Laser Loader",
+        capacity = 1,
+        contained = { { identifier = "pulselaserammobox", condition = 0 } },
+        loaded_id = "pulselaserammobox", loaded_name = "Pulse Laser Fuel Box",
+        loaded_condition_pct = 0,
+        wanted = "pulselaserammobox", wanted_name = "Pulse Laser Fuel Box",
+        aboard = { { identifier = "pulselaserammobox", name = "Pulse Laser Fuel Box", count = 1 } },
+        manned_by = { kind = "unmanned" },
+    }
+    eq("U4: unmanned turret with 0-condition wanted box DOES offer Send",
+        panel_model.build_row(depleted_loaded_entry, { "Bob" }).show_send, true)
+    eq("U4: unmanned turret with zero bots still shows Send row disabled",
+        panel_model.build_row(depleted_loaded_entry, {}).send_enabled, false)
+
+    -- Bot dropdown selection persistence.
+    local sel_i, sel_n = panel_model.pick_selected_bot({ "alice", "Bob", "Zara" }, "Bob")
+    eq("pick_selected_bot keeps preferred index", sel_i, 2)
+    eq("pick_selected_bot keeps preferred name", sel_n, "Bob")
+    sel_i, sel_n = panel_model.pick_selected_bot({ "alice", "Zara" }, "Bob")
+    eq("pick_selected_bot falls back to first when preferred gone", sel_i, 1)
+    eq("pick_selected_bot fallback name", sel_n, "alice")
+    sel_i, sel_n = panel_model.pick_selected_bot({}, "Bob")
+    eq("pick_selected_bot empty list returns nil", sel_i, nil)
+    eq("pick_selected_bot empty list name nil", sel_n, nil)
+
+    -- U5 footer: last result line + last 5 events.
+    local empty_footer = panel_model.build_footer("", {})
+    eq("U5: empty result text", empty_footer.result_text, "Result: -")
+    eq("U5: empty events text", empty_footer.events_text, "No recent events.")
+
+    local seven_events = {}
+    for i = 1, 7 do
+        seven_events[i] = { at = i * 1.0, kind = "start", message = "event " .. tostring(i) }
+    end
+    local full_footer = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", seven_events)
+    eq("U5: result text shows last action", full_footer.result_text, "Result: set [1] Coilgun -> physicoriumammobox")
+    eq("U5: footer caps to last 5 events", #full_footer.events, 5)
+    check("U5: footer drops oldest 2 events",
+        string.find(full_footer.events_text, "event 1", 1, true) == nil
+        and string.find(full_footer.events_text, "event 2", 1, true) == nil
+        and string.find(full_footer.events_text, "event 3", 1, true) ~= nil
+        and string.find(full_footer.events_text, "event 7", 1, true) ~= nil,
+        full_footer.events_text)
+end)()
+
+-- Part 4: shared TurretAmmoOrders API parity with console commands (U6) -----------------------
+
+;(function()
+    -- MP client does not expose TurretAmmoOrders global.
+    setup_stubs({ client = true, is_multiplayer = true, main_sub = main_sub })
+    load_autorun()
+    eq("U6: MP client does not expose TurretAmmoOrders", TurretAmmoOrders, nil)
+
+    -- SP exposes single shared API table.
+    local api_bot_a = make_bot("Alice", true, true)
+    local api_bot_b = make_bot("Bob", true, true)
+    local api_player = make_bot("Captain", false, true)
+    local api_dead = make_bot("Ghost", true, true, nil, true)
+    local api_coil_loaded = make_ammo_box(801, "coilgunammobox", 80, main_sub, 10, 0)
+    api_coil_loaded.ConditionPercentage = 80
+    local api_coil_rack = make_ammo_box(802, "physicoriumammobox", 100, main_sub, 12, 0)
+    local api_coil_loader = make_loader(
+        811, "Coilgun Loader", "coilgunloader",
+        { "coilgunequipment", "coilgunammosource", "turretammosource" },
+        1, "coilgunammo", main_sub, 10, 0, { api_coil_loaded }
+    )
+    local api_coil_turret, api_coil_comp = make_turret(
+        821, "Coilgun", "coilgun", { "turret", "smallturret" }, main_sub, { api_coil_loader }
+    )
+    api_coil_comp.ActiveUser = api_bot_a
+
+    local api_flak_loaded = make_ammo_box(803, "flakcannonammobox", 65, main_sub, 20, 0)
+    local api_flak_rack = make_ammo_box(804, "flakcannonammoboxexplosive", 100, main_sub, 22, 0)
+    local api_flak_loader = make_loader(
+        812, "Flak Cannon Loader", "flakcannonloader",
+        { "flakcannonequipment", "flakcannonammosource", "turretammosource" },
+        1, "flakcannonammo", main_sub, 20, 0, { api_flak_loaded }
+    )
+    local api_flak_turret, api_flak_comp = make_turret(
+        822, "Flak Cannon", "flakcannon", { "turret", "largeturret" }, main_sub, { api_flak_loader }
+    )
+    api_flak_comp.ActiveUser = api_player
+
+    local api_laser_loader = make_loader(
+        813, "Pulse Laser Loader", "pulselaserloader",
+        { "pulselaserequipment", "pulselaserammosource", "turretammosource" },
+        1, "pulselaserammo", main_sub, 30, 0, {}
+    )
+    local api_laser_turret = make_turret(
+        823, "Pulse Laser", "pulselaser", { "turret", "smallturret" }, main_sub, { api_laser_loader }
+    )
+    local api_laser_rack = make_ammo_box(805, "pulselaserammobox", 100, main_sub, 32, 0)
+
+    local api_rail_shell = make_ammo_box(806, "railgunshell", 100, main_sub, 40, 0)
+    local api_rail_loader = make_loader(
+        814, "Railgun Loader", "railgunloadersmall",
+        { "railgunequipment", "railgunammosource", "turretammosource" },
+        6, "railgunammo", main_sub, 40, 0, { api_rail_shell }
+    )
+    local api_rail_turret = make_turret(
+        824, "Railgun", "railgun", { "turret", "largeturret" }, main_sub, { api_rail_loader }
+    )
+    local api_hardpoint = make_turret(
+        825, "Turret Hardpoint", "turrethardpoint", { "turret" }, main_sub, {}
+    )
+
+    -- Also test CurrentOrders fallback for bot gunner detection on an unmanned ActiveUser turret.
+    api_bot_b.AIController.ObjectiveManager.CurrentOrders = {
+        { Identifier = { Value = "operateweapons" }, TargetEntity = api_laser_turret },
+    }
+
+    main_sub_items = {
+        api_coil_turret, api_coil_loader, api_coil_loaded, api_coil_rack,
+        api_flak_turret, api_flak_loader, api_flak_loaded, api_flak_rack,
+        api_laser_turret, api_laser_loader, api_laser_rack,
+        api_rail_turret, api_rail_loader, api_rail_shell,
+        api_hardpoint,
+    }
+    setup_stubs({
+        client = true,
+        is_multiplayer = false,
+        main_sub = main_sub,
+        characters = { api_bot_b, api_bot_a, api_player, api_dead },
+    })
+    load_autorun()
+
+    check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.2.0")
+
+    -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
+    local ok_ld, ld = TurretAmmoOrders.list_data()
+    eq("U6: list_data ok", ok_ld, true)
+    eq("U6: list_data turret count", #ld.turrets, 5)
+    eq("U6: list_data turret 1 name", ld.turrets[1].turret_name, "Coilgun")
+    eq("U6: list_data turret 1 loaded display name", ld.turrets[1].loaded_name, "Coilgun Ammunition Box")
+    eq("U6: list_data turret 1 aboard display name",
+        ld.turrets[1].aboard[1].name, "Physicorium Coilgun Ammunition Box")
+    eq("U6: list_data turret 1 manned via ActiveUser bot", ld.turrets[1].manned_by.kind, "bot")
+    eq("U6: list_data turret 1 manned bot name", ld.turrets[1].manned_by.name, "Alice")
+    eq("U6: list_data turret 2 manned via ActiveUser player", ld.turrets[2].manned_by.kind, "player")
+    eq("U6: list_data turret 3 manned via CurrentOrders bot", ld.turrets[3].manned_by.kind, "bot")
+    eq("U6: list_data turret 3 CurrentOrders bot name", ld.turrets[3].manned_by.name, "Bob")
+    eq("U6: list_data turret 4 unmanned", ld.turrets[4].manned_by.kind, "unmanned")
+    eq("U6: list_data bots excludes player and dead", #ld.bots, 2)
+
+    -- Remove Bob's operateweapons order so turret 3 becomes unmanned.
+    api_bot_b.AIController.ObjectiveManager.CurrentOrders = {}
+    local _, ld2 = TurretAmmoOrders.list_data()
+    eq("U6: turret 3 unmanned after order cleared", ld2.turrets[3].manned_by.kind, "unmanned")
+
+    -- API set returns (ok, message) without printing; console prints exact same message.
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok_set, msg_set = TurretAmmoOrders.set(1, "physicoriumammobox")
+    print = real_print
+    eq("U6: api.set ok", ok_set, true)
+    eq("U6: api.set message", msg_set, "set [1] Coilgun -> physicoriumammobox")
+    eq("U6: api.set prints zero lines", #printed, 0)
+    check("U6: api.set wrote ammowant tag", api_coil_turret.HasTag("ammowant:physicoriumammobox"))
+
+    -- API set refusal vs console set refusal return exact same text.
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok_bad, msg_bad = TurretAmmoOrders.set(1, "railgunshell")
+    print = real_print
+    eq("U6: api.set refusal ok=false", ok_bad, false)
+    eq("U6: api.set refusal prints nothing", #printed, 0)
+
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    commands["turretammo"].fn({ "set", "1", "railgunshell" })
+    print = real_print
+    eq("U6: console set refusal prints exact api message",
+        printed[1], "[TurretAmmoOrders] " .. msg_bad)
+
+    -- API set unknown id refusal matches console.
+    local ok_unk, msg_unk = TurretAmmoOrders.set(1, "doesnotexist")
+    eq("U6: api.set unknown id ok=false", ok_unk, false)
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    commands["turretammo"].fn({ "set", "1", "doesnotexist" })
+    print = real_print
+    eq("U6: console set unknown id matches api", printed[1], "[TurretAmmoOrders] " .. msg_unk)
+
+    -- API clear returns (ok, message) without printing; console prints exact same message.
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok_clr, msg_clr = TurretAmmoOrders.clear(1)
+    print = real_print
+    eq("U6: api.clear ok", ok_clr, true)
+    eq("U6: api.clear message", msg_clr, "cleared [1] Coilgun (was physicoriumammobox)")
+    eq("U6: api.clear prints zero lines", #printed, 0)
+    check("U6: api.clear removed tag", not api_coil_turret.HasTag("ammowant:physicoriumammobox"))
+
+    -- Console clear prints the exact same message as api.clear on already-cleared turret.
+    local _, msg_clr_none = TurretAmmoOrders.clear(1)
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    commands["turretammo"].fn({ "clear", "1" })
+    print = real_print
+    eq("U6: console clear matches api", printed[1], "[TurretAmmoOrders] " .. msg_clr_none)
+
+    -- API send starts swap, returns (true, message), and status_data reflects pending + event.
+    TurretAmmoOrders.set(3, "pulselaserammobox")
+    clock = 12.0
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok_send, msg_send = TurretAmmoOrders.send("Bob", 3)
+    print = real_print
+    eq("U6: api.send ok", ok_send, true)
+    eq("U6: api.send message", msg_send, "sent Bob to [3] Pulse Laser (pulselaserammobox)")
+    check("U6: api.send logs swap start event", has_line(printed, "swap start:"))
+    check("U6: api.send does not print result line itself", not has_line(printed, "sent Bob to"))
+
+    local ok_sd, sd = TurretAmmoOrders.status_data()
+    eq("U6: status_data ok", ok_sd, true)
+    eq("U6: status_data pending count", #sd.pending, 1)
+    eq("U6: status_data events count", #sd.events, 1)
+    local _, ld_pend = TurretAmmoOrders.list_data()
+    eq("U6: list_data reports pending_bot", ld_pend.turrets[3].pending_bot, "Bob")
+
+    -- Second send to same turret refused with exact same message via API and console.
+    local ok_dup, msg_dup = TurretAmmoOrders.send("Alice", 3)
+    eq("U6: api.send duplicate refusal ok=false", ok_dup, false)
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    commands["turretammo"].fn({ "send", "Alice", "3" })
+    print = real_print
+    eq("U6: console send duplicate refusal matches api", printed[1], "[TurretAmmoOrders] " .. msg_dup)
+end)()
+
+-- Part 5: picker panel GUI glue (Lua/Autorun/turretammo_panel.lua, U1/U5/U7/U8) ---------------
+
+;(function()
+    local removed_patches = {}
+    local gui_widgets = {}
+    local key_hits = {}
+    local setting_hit = false
+    local fail_gui_button = false
+    local screen_frame_children = {}
+    local gui_update_calls = 0
+
+    local function make_widget(kind, rt, extra)
+        local w = extra or {}
+        w._kind = kind
+        w.RectTransform = { _owner = w, _rt = rt }
+        w.Children = {}
+        w.Parent = rt and rt._owner or nil
+        if w.Parent ~= nil and w.Parent.Children ~= nil then
+            w.Parent.Children[#w.Parent.Children + 1] = w
+        end
+        function w.ClearChildren()
+            w.Children = {}
+        end
+        function w.RemoveChild(child)
+            local kept = {}
+            for _, c in ipairs(w.Children) do
+                if c ~= child then
+                    kept[#kept + 1] = c
+                end
+            end
+            w.Children = kept
+        end
+        function w.Recalculate() end
+        function w.AddToGUIUpdateList(ignore_children, order)
+            gui_update_calls = gui_update_calls + 1
+            w._last_add_args = { ignore_children, order }
+        end
+        gui_widgets[#gui_widgets + 1] = w
+        return w
+    end
+
+    local function setup_panel_stubs(opts)
+        opts = opts or {}
+        removed_patches = {}
+        gui_widgets = {}
+        key_hits = {}
+        setting_hit = false
+        fail_gui_button = opts.fail_gui_button == true
+        screen_frame_children = {}
+        gui_update_calls = 0
+
+        setup_stubs(opts)
+        -- Support both 5-arg (no param types) and 6-arg Hook.Patch and 4/5-arg Hook.RemovePatch.
+        Hook.Patch = function(identifier, class_name, method_name, a4, a5, a6)
+            registration_order[#registration_order + 1] = "patch:" .. identifier
+            if opts.fail_patch then
+                error("patch boom")
+            end
+            local param_types, callback, hook_type
+            if type(a4) == "function" then
+                param_types, callback, hook_type = nil, a4, a5
+            else
+                param_types, callback, hook_type = a4, a5, a6
+            end
+            patches[identifier] = {
+                class_name = class_name,
+                method_name = method_name,
+                parameter_types = param_types,
+                callback = callback,
+                hook_type = hook_type,
+            }
+        end
+        Hook.RemovePatch = function(identifier, class_name, method_name, a4, a5)
+            local hook_type = a5 ~= nil and a5 or a4
+            removed_patches[#removed_patches + 1] = identifier .. ":" .. class_name .. "." .. method_name
+            patches[identifier] = nil
+            return hook_type
+        end
+
+        Vector2 = function(x, y) return { X = x, Y = y } end
+        Keys = { F7 = "F7", Escape = "Escape" }
+        PlayerInput = {
+            KeyHit = function(key)
+                return key_hits[key] == true
+            end,
+        }
+
+        local screen_frame = {
+            Children = screen_frame_children,
+            RemoveChild = function(child)
+                for i = #screen_frame_children, 1, -1 do
+                    if screen_frame_children[i] == child then
+                        table.remove(screen_frame_children, i)
+                    end
+                end
+            end,
+        }
+        screen_frame.RectTransform = { _owner = screen_frame }
+
+        GUI = {
+            Anchor = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+            Alignment = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+            Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
+            KeyboardDispatcher = { Subscriber = nil },
+            InputBlockingMenuOpen = false,
+            PauseMenuOpen = false,
+            SettingsMenuOpen = false,
+            Screen = { Selected = { Frame = screen_frame } },
+            RectTransform = function(size, parent_rt, anchor)
+                return { _size = size, _owner = parent_rt and parent_rt._owner or nil, _anchor = anchor }
+            end,
+            Frame = function(rt, style)
+                return make_widget("Frame", rt, { _style = style })
+            end,
+            LayoutGroup = function(rt, is_horizontal, child_anchor)
+                return make_widget("LayoutGroup", rt, {
+                    _horizontal = is_horizontal, _child_anchor = child_anchor,
+                })
+            end,
+            TextBlock = function(rt, text, color, font, align, wrap)
+                return make_widget("TextBlock", rt, {
+                    Text = text, _color = color, _font = font, _align = align, _wrap = wrap,
+                })
+            end,
+            Button = function(rt, text, align, style)
+                if fail_gui_button then
+                    error("simulated GUI.Button boom")
+                end
+                return make_widget("Button", rt, {
+                    Text = text,
+                    TextBlock = { OverflowClip = false },
+                    _align = align,
+                    _style = style,
+                    Selected = false,
+                    Enabled = true,
+                })
+            end,
+            ListBox = function(rt)
+                local content = make_widget("ListBoxContent", nil, {})
+                local lb = make_widget("ListBox", rt, {
+                    Content = content,
+                    BarScroll = 0,
+                    RecalculateChildren = function() end,
+                    UpdateScrollBarSize = function() end,
+                })
+                return lb
+            end,
+            DropDown = function(rt, text, elem_count)
+                local dd = make_widget("DropDown", rt, {
+                    Text = text,
+                    _elem_count = elem_count,
+                    _items = {},
+                    SelectedData = nil,
+                    Dropped = false,
+                    ButtonEnabled = true,
+                })
+                function dd.AddItem(label, data)
+                    dd._items[#dd._items + 1] = { label = label, data = data }
+                end
+                function dd.Select(zero_idx)
+                    local item = dd._items[zero_idx + 1]
+                    if item ~= nil then
+                        dd.SelectedData = item.data
+                        dd.Text = item.label
+                    end
+                end
+                return dd
+            end,
+        }
+
+        if opts.no_config_service then
+            ConfigService = nil
+            SettingControl = nil
+            ContentPackageManager = nil
+        else
+            SettingControl = { _type = "SettingControl" }
+            local pkgs = {
+                { Name = "Other Mod" },
+                { Name = "Turret Ammo Orders" },
+            }
+            -- Provide an iterator function (not a table) to prove pairs() is never used on C# collections.
+            local function pkg_iter()
+                local idx = 0
+                return function()
+                    idx = idx + 1
+                    return pkgs[idx]
+                end
+            end
+            ContentPackageManager = {
+                EnabledPackages = {
+                    All = pkg_iter(),
+                },
+            }
+            local key_obj = {
+                IsHit = function()
+                    return setting_hit == true
+                end,
+            }
+            ConfigService = {
+                TryGetConfig = function(setting_type, pkg, name)
+                    if setting_type == SettingControl and pkg ~= nil and pkg.Name == "Turret Ammo Orders"
+                        and name == "PanelKey" then
+                        return true, key_obj
+                    end
+                    return false, nil
+                end,
+            }
+        end
+    end
+
+    local function load_panel()
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        dofile(mod_lua_dir .. "/Autorun/turretammo_panel.lua")
+        print = real_print
+    end
+
+    local function find_in_tree(node, pred, out)
+        if node == nil then
+            return
+        end
+        if pred(node) then
+            out[#out + 1] = node
+        end
+        if node.Content ~= nil then
+            find_in_tree(node.Content, pred, out)
+        end
+        for _, child in ipairs(node.Children or {}) do
+            find_in_tree(child, pred, out)
+        end
+    end
+
+    local function find_buttons(label_exact)
+        local out = {}
+        for _, root in ipairs(screen_frame_children) do
+            find_in_tree(root, function(w)
+                return w._kind == "Button" and w.Text == label_exact
+            end, out)
+        end
+        return out
+    end
+
+    local function find_dropdowns()
+        local out = {}
+        for _, root in ipairs(screen_frame_children) do
+            find_in_tree(root, function(w)
+                return w._kind == "DropDown"
+            end, out)
+        end
+        return out
+    end
+
+    -- U1: MP client registers nothing for panel.
+    setup_panel_stubs({ client = true, is_multiplayer = true, main_sub = main_sub })
+    load_autorun()
+    load_panel()
+    eq("U1: MP client panel registers zero hooks/patches", #registration_order, 0)
+
+    -- U1: dedicated server registers nothing for panel.
+    setup_panel_stubs({ client = false, server = true, is_multiplayer = true, main_sub = main_sub })
+    load_autorun()
+    local server_regs_before_panel = #registration_order
+    load_panel()
+    eq("U1: server panel registers zero hooks/patches", #registration_order, server_regs_before_panel)
+
+    -- SP panel setup with real submarine fixtures.
+    local p_bot_a = make_bot("Alice", true, true)
+    local p_bot_b = make_bot("Bob", true, true)
+    local p_coil_loaded = make_ammo_box(901, "coilgunammobox", 80, main_sub, 10, 0)
+    local p_coil_phys = make_ammo_box(902, "physicoriumammobox", 100, main_sub, 12, 0)
+    local p_coil_loader = make_loader(
+        911, "Coilgun Loader", "coilgunloader",
+        { "coilgunequipment", "coilgunammosource", "turretammosource" },
+        1, "coilgunammo", main_sub, 10, 0, { p_coil_loaded }
+    )
+    local p_coil_turret, p_coil_comp = make_turret(
+        921, "Coilgun", "coilgun", { "turret", "smallturret" }, main_sub, { p_coil_loader }
+    )
+    local p_rail_shell = make_ammo_box(903, "railgunshell", 100, main_sub, 20, 0)
+    local p_rail_loader = make_loader(
+        912, "Railgun Loader", "railgunloadersmall",
+        { "railgunequipment", "railgunammosource", "turretammosource" },
+        6, "railgunammo", main_sub, 20, 0, { p_rail_shell }
+    )
+    local p_rail_turret = make_turret(
+        922, "Railgun", "railgun", { "turret", "largeturret" }, main_sub, { p_rail_loader }
+    )
+    main_sub_items = {
+        p_coil_turret, p_coil_loader, p_coil_loaded, p_coil_phys,
+        p_rail_turret, p_rail_loader, p_rail_shell,
+    }
+
+    setup_panel_stubs({
+        client = true,
+        is_multiplayer = false,
+        main_sub = main_sub,
+        characters = { p_bot_b, p_bot_a },
+    })
+    load_autorun()
+
+    -- Wrap TurretAmmoOrders.list_data to count calls (verify zero work while closed and <= 1/s while open).
+    local list_data_calls = 0
+    local real_list_data = TurretAmmoOrders.list_data
+    TurretAmmoOrders.list_data = function()
+        list_data_calls = list_data_calls + 1
+        return real_list_data()
+    end
+
+    load_panel()
+    check("U1/U8: panel prints ready", has_line(printed, "panel ready"), table.concat(printed, "|"))
+    check("U1: panel registers GameScreen.AddToGUIUpdateList After",
+        patches["turretammo.panel.gamescreen"] ~= nil
+        and patches["turretammo.panel.gamescreen"].hook_type == "After")
+    check("U1: panel registers GUI.TogglePauseMenu Before with {}",
+        patches["turretammo.panel.escape"] ~= nil
+        and patches["turretammo.panel.escape"].hook_type == "Before"
+        and type(patches["turretammo.panel.escape"].parameter_types) == "table"
+        and #patches["turretammo.panel.escape"].parameter_types == 0)
+    check("U1: panel registers think/roundEnd/stop hooks",
+        hook_adds["think/turretammo.panel.think"] ~= nil
+        and hook_adds["roundEnd/turretammo.panel.roundend"] ~= nil
+        and hook_adds["stop/turretammo.panel.stop"] ~= nil)
+
+    local p_think = hook_adds["think/turretammo.panel.think"]
+    local p_gs = patches["turretammo.panel.gamescreen"].callback
+    local p_esc = patches["turretammo.panel.escape"].callback
+    local p_stop = hook_adds["stop/turretammo.panel.stop"]
+    local p_roundend = hook_adds["roundEnd/turretammo.panel.roundend"]
+
+    -- Zero work while closed.
+    for i = 1, 20 do
+        clock = i * 0.5
+        p_think()
+    end
+    eq("U5: zero list_data calls while closed", list_data_calls, 0)
+    p_gs()
+    eq("U5: GameScreen AddToGUIUpdateList does nothing while closed", gui_update_calls, 0)
+
+    -- Input blocking guards: Subscriber, InputBlockingMenuOpen, PauseMenuOpen, SettingsMenuOpen, RoundStarted=false.
+    setting_hit = true
+    GUI.KeyboardDispatcher.Subscriber = { _textbox = true }
+    p_think()
+    eq("U1: key ignored while typing in chat/console", #screen_frame_children, 0)
+    GUI.KeyboardDispatcher.Subscriber = nil
+
+    GUI.InputBlockingMenuOpen = true
+    p_think()
+    eq("U1: key ignored while InputBlockingMenuOpen", #screen_frame_children, 0)
+    GUI.InputBlockingMenuOpen = false
+
+    GUI.SettingsMenuOpen = true
+    p_think()
+    eq("U1: key ignored while SettingsMenuOpen", #screen_frame_children, 0)
+    GUI.SettingsMenuOpen = false
+
+    Game.RoundStarted = false
+    p_think()
+    eq("U1: key ignored when round not started", #screen_frame_children, 0)
+    Game.RoundStarted = true
+
+    -- Press key in round: opens panel without pausing.
+    clock = 10.0
+    p_think()
+    setting_hit = false
+    eq("U1: panel opens on key press", #screen_frame_children, 1)
+    eq("U1: opening panel does NOT pause the game", Game.Paused, false)
+    eq("U5: opening panel refreshes once", list_data_calls, 1)
+    p_gs()
+    eq("U1: GameScreen hook calls panel_frame.AddToGUIUpdateList", gui_update_calls, 1)
+
+    -- Periodic rebuild at most once a second.
+    clock = 10.4
+    p_think()
+    eq("U5: no rebuild at +0.4s", list_data_calls, 1)
+    clock = 11.0
+    p_think()
+    eq("U5: rebuilds at +1.0s", list_data_calls, 2)
+
+    -- Click ammo button -> calls api.set, updates tag, rebuilds immediately with chosen mark.
+    local phys_btns = find_buttons("Physicorium Coilgun Ammunition Box x1")
+    eq("U3: coilgun ammo button rendered with real display name", #phys_btns, 1)
+    gui_widgets = {}
+    phys_btns[1].OnClicked()
+    check("U3/U6: clicking ammo button sets ammowant tag", p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    eq("U5: clicking ammo button rebuilds immediately", list_data_calls, 3)
+    local chosen_btns = find_buttons("* Physicorium Coilgun Ammunition Box x1")
+    eq("U3: chosen button marked with * after click", #chosen_btns, 1)
+    eq("U3: chosen button Selected=true", chosen_btns[1].Selected, true)
+
+    -- Periodic rebuild paused while dropdown is open.
+    local dds = find_dropdowns()
+    eq("U4: unmanned mismatched coilgun shows Send dropdown", #dds, 1)
+    dds[1].Dropped = true
+    clock = 13.0
+    p_think()
+    eq("U5: periodic rebuild skipped while dropdown dropped", list_data_calls, 3)
+    dds[1].Dropped = false
+
+    -- Select Bob in dropdown and click Send -> calls api.send("Bob", 1).
+    dds[1].OnSelected(dds[1], "Bob")
+    local send_btns = find_buttons("Send")
+    eq("U4: Send button rendered", #send_btns, 1)
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    send_btns[1].OnClicked()
+    print = real_print
+    check("U4/U6: clicking Send starts swap via shared API", has_line(printed, "swap start:"))
+    eq("U4/U6: Send constructed MoveItem for Bob", constructed_moves[#constructed_moves].character, p_bot_b)
+
+    -- Click Clear -> calls api.clear(1) and removes tag.
+    local clear_btns = find_buttons("Clear")
+    eq("U3: Clear button rendered", #clear_btns, 1)
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    clear_btns[1].OnClicked()
+    print = real_print
+    check("U3/U6: clicking Clear removes ammowant tag", not p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    check("U3/U6: clicking Clear abandons pending swap", has_line(printed, "swap abandoned (clear)"))
+
+    -- Escape closes panel and prevents pause menu from opening.
+    key_hits[Keys.Escape] = true
+    local esc_pt = { PreventExecution = false }
+    p_esc(nil, esc_pt)
+    key_hits[Keys.Escape] = false
+    eq("U1: Escape closes panel", #screen_frame_children, 0)
+    eq("U1: Escape prevents pause menu", esc_pt.PreventExecution, true)
+
+    -- Escape while already closed leaves PreventExecution untouched.
+    key_hits[Keys.Escape] = true
+    local esc_pt2 = { PreventExecution = false }
+    p_esc(nil, esc_pt2)
+    key_hits[Keys.Escape] = false
+    eq("U1: Escape while closed leaves PreventExecution false", esc_pt2.PreventExecution, false)
+
+    -- Escape the game did not route to TogglePauseMenu (player on a periscope) closes the panel from think.
+    setting_hit = true
+    p_think()
+    setting_hit = false
+    eq("U1: panel re-opened for unrouted Escape", #screen_frame_children, 1)
+    key_hits[Keys.Escape] = true
+    GUI.PauseMenuOpen = true
+    p_think()
+    eq("U1: unrouted Escape with the pause menu open leaves the panel", #screen_frame_children, 1)
+    GUI.PauseMenuOpen = false
+    -- Escape that closed the pause menu: the patch saw it with the menu open, think sees the menu closed.
+    GUI.PauseMenuOpen = true
+    local esc_pt3 = { PreventExecution = false }
+    p_esc(nil, esc_pt3)
+    GUI.PauseMenuOpen = false
+    p_think()
+    eq("U1: Escape that closed the pause menu leaves the panel", #screen_frame_children, 1)
+    eq("U1: Escape on the pause menu is not prevented", esc_pt3.PreventExecution, false)
+    p_think()
+    key_hits[Keys.Escape] = false
+    eq("U1: unrouted Escape closes the panel", #screen_frame_children, 0)
+
+    -- Re-open and close via Close button.
+    setting_hit = true
+    gui_widgets = {}
+    p_think()
+    setting_hit = false
+    eq("U1: panel re-opened", #screen_frame_children, 1)
+    local close_btns = find_buttons("Close")
+    eq("U1: Close button rendered", #close_btns, 1)
+    close_btns[1].OnClicked()
+    eq("U1: Close button closes panel", #screen_frame_children, 0)
+
+    -- Re-open and close via toggle key.
+    setting_hit = true
+    p_think()
+    eq("U1: panel opened before second toggle", #screen_frame_children, 1)
+    p_think()
+    setting_hit = false
+    eq("U1: second toggle closes panel", #screen_frame_children, 0)
+
+    -- Re-open and close on roundEnd.
+    setting_hit = true
+    p_think()
+    setting_hit = false
+    p_roundend()
+    eq("U1: roundEnd closes panel", #screen_frame_children, 0)
+
+    -- U7 failure safety: GUI error logs one line, closes panel, and leaves console + gunner swap untouched.
+    fail_gui_button = true
+    setting_hit = true
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    p_think()
+    print = real_print
+    setting_hit = false
+    fail_gui_button = false
+    eq("U7: GUI error closes panel", #screen_frame_children, 0)
+    check("U7: GUI error logs one [TurretAmmoOrders] panel error line",
+        #printed == 1 and has_line(printed, "panel error"), table.concat(printed, "|"))
+    -- Console command and gunner CrewAIOperate still work normally after panel failure!
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    commands["turretammo"].fn({ "set", "1", "physicoriumammobox" })
+    print = real_print
+    check("U7: console set still works after GUI failure",
+        has_line(printed, "set [1] Coilgun -> physicoriumammobox"), table.concat(printed, "|"))
+    local g_pt = { character = p_bot_a, objective = make_operate_objective(p_bot_a), PreventExecution = false }
+    clock = 20.0
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    eq("U7: gunner CrewAIOperate swap still works after GUI failure",
+        patches["turretammo.crewaioperate.before"].callback(p_coil_comp, g_pt), false)
+    print = real_print
+
+    -- U7 reload safety: stop hook removes both patches and cleans panel cleanly.
+    p_stop()
+    eq("U7: stop hook removes both panel patches", #removed_patches, 2)
+    eq("U7: GameScreen patch removed on stop", patches["turretammo.panel.gamescreen"], nil)
+    eq("U7: Escape patch removed on stop", patches["turretammo.panel.escape"], nil)
+
+    -- Fallback to F7 when ConfigService is unavailable.
+    setup_panel_stubs({
+        client = true,
+        is_multiplayer = false,
+        main_sub = main_sub,
+        characters = { p_bot_a },
+        no_config_service = true,
+    })
+    load_autorun()
+    load_panel()
+    check("U1: fallback logs F7 notice when ConfigService unavailable",
+        has_line(printed, "falling back to F7"), table.concat(printed, "|"))
+    key_hits[Keys.F7] = true
+    hook_adds["think/turretammo.panel.think"]()
+    key_hits[Keys.F7] = false
+    eq("U1: fallback F7 key opens panel", #screen_frame_children, 1)
+end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))
 if failed > 0 then

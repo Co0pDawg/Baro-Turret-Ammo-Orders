@@ -1,22 +1,32 @@
 # Turret Ammo Orders
 
-**Turret Ammo Orders** is a standalone MIT Barotrauma mod (Lua only, through LuaCsForBarotrauma; no C# required). Set a wanted ammo prefab identifier on a turret and crew bots swap its loader's box straight away — pulling any part-used box, storing it, and loading the chosen type.
+**Turret Ammo Orders** is a standalone MIT Barotrauma mod (Lua only, through LuaCsForBarotrauma; no C# required). Set a wanted ammo type on a turret and crew bots swap its loader's box straight away — pulling any part-used box, storing it, and loading the chosen type.
 
-Slice 1 is console-driven (`turretammo`) to prove the in-game bot swap before any UI, Orders.xml or multi-slot handling is added.
+Drive choices, clears, and sends from the in-game **picker panel** (**F7** by default, singleplayer) or from the `turretammo` F3 console command.
 
 ## Requirements
 
 - Barotrauma **1.15.38.1**
 - **LuaCsForBarotrauma** (Workshop id 2559634234), enabled. No C# scripting is needed ("Enable CSharp" can stay off).
-- Runs in **singleplayer** and on a **server**. On a multiplayer client the mod registers nothing and does not error.
+- Runs in **singleplayer** (swap logic + picker panel) and on a **server** (swap logic + console command). On a multiplayer client neither the swap logic nor the panel registers anything and nothing errors.
 
 ## Install
 
 1. Copy (or link) the `TurretAmmoOrders` folder into `<Barotrauma install>\LocalMods\TurretAmmoOrders`.
 2. In the main menu, go to **Settings -> Mods**, enable **LuaCsForBarotrauma** and **Turret Ammo Orders**.
-3. Start or load a singleplayer round. The F3 console prints `[TurretAmmoOrders] loaded (v0.1.0)`.
+3. Start or load a singleplayer round. The F3 console prints `[TurretAmmoOrders] loaded (v0.2.0)` and `[TurretAmmoOrders] panel ready`.
+
+## In-game picker panel (singleplayer)
+
+- **Open / close:** press **F7** (rebindable under **Settings -> Mod Settings -> Turret Ammo Orders** -> `PanelKey`). **Esc** or the **Close** button closes the panel. The panel does not pause the game, and the key does nothing while typing in a text box, in a blocking menu, or outside a round.
+- **Rows:** one row per turret on the main submarine (same order as `turretammo list`), showing the turret name, loader state (`loaded: <ammo display name> <pct>%`, `empty`, `no loader`, or `multi-slot: not yet`), current choice, who mans the turret (bot name, `player`, or `unmanned`), and swap state (`swapping: <bot>`, `paused <n> s`, or blank).
+- **Ammo buttons & Clear:** single-slot loaders show one button per accepted ammo type aboard (`<display name> x<count>`, boxes outside loaders with `Condition > 0`), marking the chosen type with `* `. A chosen type with none aboard still shows as `* <display name> x0`. Click any ammo button to set the choice, or **Clear** to remove it. Multi-slot loaders show no buttons.
+- **Send:** when a single-slot turret has no bot gunner and its loader does not hold the chosen type, a dropdown of living player-team bots and a **Send** button appear on that row.
+- **Feedback & refresh:** the footer displays the last action result and the last 5 events. Rows refresh once per second while open and immediately after any click; no panel work runs while closed. Any GUI error closes the panel, logs one `[TurretAmmoOrders]` line, and leaves console commands and bot swaps working.
 
 ## Console commands (`turretammo`)
+
+Console commands share the exact same code path as the picker panel and remain available as a fallback (and on servers):
 
 | Command | What it does |
 |---|---|
@@ -41,8 +51,9 @@ Slice 1 is console-driven (`turretammo`) to prove the in-game bot swap before an
 
 ## Development
 
-- Pure logic: `TurretAmmoOrders/Lua/TurretAmmoOrders/logic.lua` (no game globals, Lua 5.2 / MoonSharp).
-- Game glue: `TurretAmmoOrders/Lua/Autorun/turretammo.lua`.
+- Packaging & settings: `TurretAmmoOrders/ModConfig.xml`, `TurretAmmoOrders/Config/Settings.xml`, `TurretAmmoOrders/filelist.xml`.
+- Pure logic: `TurretAmmoOrders/Lua/TurretAmmoOrders/logic.lua` and `TurretAmmoOrders/Lua/TurretAmmoOrders/panel_model.lua` (no game globals, Lua 5.2 / MoonSharp).
+- Game glue: `TurretAmmoOrders/Lua/Autorun/turretammo.lua` (swap logic, console command, shared `TurretAmmoOrders` API) and `TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua` (client-only singleplayer GUI).
 - Offline tests (PUC-Rio Lua 5.4): `lua tests/run_tests.lua`
 - Offline tests (MoonSharp): `pwsh -NoProfile -File tools/run_moonsharp.ps1`
 - Lint: `luacheck --config tests/.luacheckrc TurretAmmoOrders/Lua tests/run_tests.lua`
