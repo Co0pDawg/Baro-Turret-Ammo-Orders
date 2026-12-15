@@ -9723,7 +9723,7 @@ end)()
     print = function() end
     hook_adds["roundEnd/turretammo.roundend"]()
     print = real_print
-    clock = clock + 5
+    man(10, true)
     phys.Condition = 0
     loader.ContainedItems = { std }
     man(10)
