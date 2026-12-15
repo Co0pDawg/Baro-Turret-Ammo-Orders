@@ -285,7 +285,7 @@ local function resolve_icon(identifier)
     local ok, sprite, raw_col = pcall(function()
         local prefab = find_item_prefab(identifier)
         if prefab == nil then
-            return nil, nil
+            error("prefab not found", 0)
         end
         local inv = prefab.InventoryIcon
         if inv ~= nil then
@@ -297,14 +297,9 @@ local function resolve_icon(identifier)
         end
         return nil, nil
     end)
-    if not ok then
-        log_line("icon fallback for " .. tostring(identifier) .. ": " .. first_error_line(sprite))
-        local entry = { ok = false }
-        icon_cache[identifier] = entry
-        return entry
-    end
-    if sprite == nil then
-        log_line("icon fallback for " .. tostring(identifier) .. ": no sprite")
+    if not ok or sprite == nil then
+        local reason = ok and "no sprite" or first_error_line(sprite)
+        log_line("icon fallback for " .. tostring(identifier) .. ": " .. reason)
         local entry = { ok = false }
         icon_cache[identifier] = entry
         return entry
@@ -376,32 +371,10 @@ local function is_escape_hit()
     return ok and hit == true
 end
 
-local read_status
-
-local function current_event_order()
-    if type(last_event_seq) == "number" then
-        return last_event_seq
-    end
-    for i = #last_status_events, 1, -1 do
-        local ev = last_status_events[i]
-        if type(ev) == "table" then
-            if type(ev.seq) == "number" then
-                return ev.seq
-            end
-            if type(ev.at) == "number" then
-                return ev.at
-            end
-        end
-    end
-    return 0
-end
-
-local function set_last_result(text, refresh_seq)
+-- A panel error stays in the footer until the player's next action: no swap event counts as newer than it.
+local function set_panel_error_result(text)
     last_result = text
-    if refresh_seq then
-        pcall(read_status)
-    end
-    last_result_seq = current_event_order()
+    last_result_seq = math.huge
 end
 
 local function is_toggle_key_hit()
@@ -413,7 +386,7 @@ local function is_toggle_key_hit()
             return hit == true
         end
         local first = log_panel_error("PanelKey.IsHit", hit)
-        set_last_result("panel error (PanelKey.IsHit): " .. first, true)
+        set_panel_error_result("panel error (PanelKey.IsHit): " .. first)
         key_setting = nil
         if title_block ~= nil then
             local new_title = panel_title()
@@ -585,7 +558,7 @@ end
 -- Q2: keep the first line of the last panel error so it shows in the footer on the next open.
 local function handle_gui_failure(context, err)
     local first = log_panel_error(context, err)
-    set_last_result("panel error (" .. context .. "): " .. first, true)
+    set_panel_error_result("panel error (" .. context .. "): " .. first)
     close_panel()
 end
 
@@ -625,7 +598,7 @@ local function update_title_and_footer()
     end
 end
 
-read_status = function()
+local function read_status()
     local ok_status, status_res = api.status_data()
     if ok_status and type(status_res) == "table" then
         last_status_events = status_res.events or {}
@@ -653,7 +626,7 @@ local function run_action(context, turret_id, fn)
     elseif action_ok == false then
         last_result = context .. " failed"
     end
-    local ok_ref, ref_err = pcall(refresh_after_click, turret_id, true)
+    local ok_ref, ref_err = pcall(refresh_after_click, turret_id)
     if not ok_ref then
         handle_gui_failure("refresh after " .. context, ref_err)
     end
@@ -717,7 +690,8 @@ local function build_tile_widget(parent_rt, spec, tile_layout, row_index, row_tu
             img_rt.RelativeOffset = Vector2(0.0, 0.06)
             local built = GUI.Image(img_rt, icon.sprite, true)
             built.CanBeFocused = false
-            built.LoadAsynchronously = true
+            -- GUIImage skips at least one frame when it loads asynchronously, even for a texture already in memory.
+            built.LoadAsynchronously = icon.sprite.Loaded ~= true
             set_all_state_colors(built, is_dimmed and icon.dim_color or icon.full_color)
             return built
         end)
@@ -1218,10 +1192,12 @@ local function is_build_budget_spent(start_t)
     return get_real_clock() - start_t >= ROW_BUILD_BUDGET
 end
 
--- N1 & F2: clear the list and build the first ROWS_PER_BUILD rows immediately, leaving the rest for later thinks.
+-- N1 & F2: clear the list and build up to ROWS_PER_BUILD rows immediately (at least 1; stops once ROW_BUILD_BUDGET
+-- is spent), leaving the rest for later thinks.
 local function start_full_rebuild(rows)
-    local prev_scroll = nil
-    if list_mode == "rows" then
+    -- A rebuild that interrupts another one keeps the position the first one still had to restore.
+    local prev_scroll = rebuild_prev_scroll
+    if prev_scroll == nil and list_mode == "rows" then
         local ok_sc, sc = pcall(function() return list_box.BarScroll end)
         if ok_sc and type(sc) == "number" and sc ~= 0 then
             prev_scroll = sc
@@ -1436,7 +1412,7 @@ local function apply_list_data(ok_list, list_res, force, priority_turret_id)
     apply_list_state("rows", rows, nil, force, priority_turret_id)
 end
 
-refresh_after_click = function(turret_id, stamp_result_seq)
+refresh_after_click = function(turret_id)
     if panel_frame == nil or list_box == nil then
         return
     end
@@ -1445,9 +1421,7 @@ refresh_after_click = function(turret_id, stamp_result_seq)
     queued_data = nil
     pending_apply = nil
     read_status()
-    if stamp_result_seq then
-        last_result_seq = current_event_order()
-    end
+    last_result_seq = last_event_seq or 0
     local ok_list, list_res = api.panel_refresh_row(turret_id)
     if ok_list and list_res == nil then
         apply_list_state("reading", nil, READING_TEXT, true)
@@ -1460,7 +1434,7 @@ end
 
 -- F3 & N1-N2: unpacks a finished pass outside the scan's think. For an unchanged turret list, classifies
 -- built rows into dirty_rebuild / dirty_update (later thinks build/rebuild <= ROWS_PER_BUILD or update
--- <= ROWS_PER_THINK rows each); for a new turret list or initial draw, starts a spread build (first 2 rows).
+-- <= ROWS_PER_THINK rows each); for a new turret list or initial draw, starts a spread build (1-2 rows).
 local function step_queued_data()
     local data = queued_data
     queued_data = nil
@@ -1686,11 +1660,12 @@ local function open_panel()
         -- F2: lay out root, header, and legend groups top-down in the same tick before first draw.
         root.Recalculate()
         header.Recalculate()
+        title_block.SetTextPos()
         legend_group.Recalculate()
         choice_legend.Recalculate()
         loaded_legend.Recalculate()
 
-        -- F6: first open shows "Reading turrets..." at once; reopen shows last known rows at once.
+        -- F6: first open shows "Reading turrets..." at once; reopen starts drawing the last known rows at once.
         local ok_snap, snap = api.panel_snapshot()
         if not ok_snap then
             read_status()

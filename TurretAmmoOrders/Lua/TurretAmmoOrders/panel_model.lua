@@ -416,9 +416,7 @@ function M.build_footer(last_result, events, swap_disabled, result_seq, event_se
         text = last_result
         source = "result"
     elseif has_result and has_event then
-        local ev_ord = type(event_seq) == "number" and event_seq
-            or (type(newest_ev.seq) == "number" and newest_ev.seq
-                or (type(newest_ev.at) == "number" and newest_ev.at or 0))
+        local ev_ord = type(event_seq) == "number" and event_seq or 0
         local res_ord = type(result_seq) == "number" and result_seq or -1
         if ev_ord > res_ord then
             text = newest_ev.message
@@ -503,23 +501,6 @@ function M.is_same_turret_list(a_rows, b_rows)
             return false
         end
         if a.turret_id == nil and a.index ~= b.index then
-            return false
-        end
-    end
-    return true
-end
-
--- F1 & M10: two ordered row lists share one widget structure when every row matches in order.
-function M.is_same_list_structure(a_rows, b_rows)
-    if type(a_rows) ~= "table" or type(b_rows) ~= "table" then
-        return false
-    end
-    local n = #a_rows
-    if n ~= #b_rows then
-        return false
-    end
-    for i = 1, n do
-        if not M.is_same_row_structure(a_rows[i], b_rows[i]) then
             return false
         end
     end

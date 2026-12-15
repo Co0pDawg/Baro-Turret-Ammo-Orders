@@ -730,15 +730,15 @@ for _ = 1, OPEN_ITERS do
     toggle_hit = true
     panel_think()
     toggle_hit = false
-    -- Time opening think with data (builds first 2 rows, N1).
+    -- Time opening think with data (builds 1-2 rows, N1).
     toggle_hit = true
     local t0 = os.clock()
     panel_think()
     local dt = (os.clock() - t0) * 1000
     toggle_hit = false
     local lb = find_list_box()
-    assert(#lb.Content.Children == 2,
-        "N1 violation: opening with data should build 2 rows, got " .. tostring(#lb.Content.Children))
+    assert(#lb.Content.Children == 1 or #lb.Content.Children == 2,
+        "N1 violation: opening with data should build 1 or 2 rows, got " .. tostring(#lb.Content.Children))
     local iter_worst = dt
     local iter_total = dt
     local iter_thinks = 1
@@ -850,13 +850,18 @@ for iter = 1, INPLACE_ITERS do
         b.ConditionPercentage = new_cond
     end
     local prev_c = select(2, TurretAmmoOrders.panel_snapshot()).completed_at
+    local pass_done = false
     clock = clock + 2.0
     for _ = 1, 500 do
         panel_think()
         local snap = select(2, TurretAmmoOrders.panel_snapshot())
-        if snap ~= nil and snap.completed_at ~= prev_c then break end
+        if snap ~= nil and snap.completed_at ~= prev_c then
+            pass_done = true
+            break
+        end
         clock = clock + (1 / 60)
     end
+    assert(pass_done, "in-place update: the scan pass never completed")
     -- Time the draw thinks (1 model build + ceil(14/4) = 4 row-update thinks = 5 thinks).
     local t0 = os.clock()
     for _ = 1, 5 do
@@ -875,8 +880,9 @@ for _ = 1, SEND_ITERS do
     bot_bob.AIController.ObjectiveManager._objectives = {}
     bot_bob.AIController.ObjectiveManager.Objectives = bot_bob.AIController.ObjectiveManager._objectives
     local t0 = os.clock()
-    TurretAmmoOrders.send(bot_bob.ID, 3, { turret_id = send_turret.ID })
+    local ok_send, send_msg = TurretAmmoOrders.send(bot_bob.ID, 3, { turret_id = send_turret.ID })
     send_total_ms = send_total_ms + (os.clock() - t0) * 1000
+    assert(ok_send == true, "Send was refused: " .. tostring(send_msg))
     -- Clear pending swap outside timed region.
     TurretAmmoOrders.clear(3, { turret_id = send_turret.ID })
     TurretAmmoOrders.set(3, "physicoriumammobox", { turret_id = send_turret.ID })
@@ -889,8 +895,8 @@ gunner_turret.AddTag("ammowant:physicoriumammobox")
 local GUNNER_ITERS = 200
 local gunner_total_ms = 0
 for _ = 1, GUNNER_ITERS do
-    -- Refresh published completed_at freshness by advancing < 1 s? Keep clock within 2 s of published.completed_at,
-    -- and invalidate cache by resetting via set (outside timed region) so each timed call runs full evaluate_turret!
+    -- The clock stays within 2 s of published.completed_at; set (outside the timed region) resets the decision
+    -- cache, so each timed call runs the full evaluate_turret.
     TurretAmmoOrders.set(1, "physicoriumammobox", { turret_id = gunner_turret.ID })
     local pt = {
         character = bot_alice,
@@ -906,6 +912,8 @@ for _ = 1, GUNNER_ITERS do
     gunner_total_ms = gunner_total_ms + (os.clock() - t0) * 1000
 end
 local gunner_ms = gunner_total_ms / GUNNER_ITERS
+
+assert(select(2, TurretAmmoOrders.status_data()).mode == "active", "swap logic was disabled during the benchmark")
 
 -- Close panel cleanly and print results.
 toggle_hit = true

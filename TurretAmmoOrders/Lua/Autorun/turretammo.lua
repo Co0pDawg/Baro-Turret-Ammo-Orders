@@ -1028,27 +1028,32 @@ end
 
 -- J1 & L3: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
 -- MoonSharp calls it with a null objective, which the game ignores without an error. Confirms directly with
--- to_list_checked so an unreadable list fails closed (is_pending_attached keeps its fail-open behaviour).
+-- to_list_checked so an unreadable list fails closed (is_pending_attached keeps its fail-open behaviour). An
+-- objective that may already be in the list is abandoned on a failure, so the bot never runs an untracked swap.
 local function add_top_level_objective(obj_mgr, objective)
     local list = read_live_objective_list(obj_mgr)
     if list == nil then
         error("the bot's objective list cannot be changed", 0)
     end
+    local function fail_after_add(message)
+        pcall(function() objective.Abandon = true end)
+        error(message, 0)
+    end
     list.Add(objective)
     local ok_read, objs = pcall(function() return obj_mgr.Objectives end)
     if not ok_read then
-        error("could not confirm the bot got the objective", 0)
+        fail_after_add("could not confirm the bot got the objective")
     end
     local items, ok_iter = to_list_checked(objs)
     if not ok_iter then
-        error("could not confirm the bot got the objective", 0)
+        fail_after_add("could not confirm the bot got the objective")
     end
     for _, obj in ipairs(items) do
         if obj == objective then
             return
         end
     end
-    error("the bot did not get the objective", 0)
+    fail_after_add("the bot did not get the objective")
 end
 
 local function is_move_item_objective(obj)

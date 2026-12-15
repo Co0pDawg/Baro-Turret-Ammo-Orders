@@ -2384,6 +2384,7 @@ do
     lines = run_cmd({ "send", "Bob", "1" })
     check("J1: a silently dropped objective is reported",
         has_line(lines, "the bot did not get the objective"), table.concat(lines, "|"))
+    eq("J1: a dropped objective is abandoned", constructed_moves[#constructed_moves].Abandon, true)
     helper_bot.AIController.ObjectiveManager = saved_j1_mgr
     -- J1: a list type another mod already registered stays registered.
     registered_types[OBJECTIVE_LIST_TYPE] = true
@@ -2447,6 +2448,8 @@ do
     eq("L3: non-iterable Objectives after Add refused", ok_l3_iter, false)
     eq("L3: exact message on non-iterable Objectives after Add",
         msg_l3_iter, "could not add objective to Bob Security: could not confirm the bot got the objective")
+    eq("L3: the objective added before the failed check is abandoned",
+        constructed_moves[#constructed_moves].Abandon, true)
     lines = run_cmd({ "status" })
     check("L3: unreadable post-add starts no swap",
         has_line(lines, "pending swaps: none"), table.concat(lines, "\n"))
@@ -2472,6 +2475,8 @@ do
     eq("L3: throwing Objectives read after Add refused", ok_l3_read, false)
     eq("L3: exact message on throwing Objectives read after Add",
         msg_l3_read, "could not add objective to Bob Security: could not confirm the bot got the objective")
+    eq("L3: the objective added before the throwing read is abandoned",
+        constructed_moves[#constructed_moves].Abandon, true)
 
     -- L3: is_pending_attached keeps its fail-open behaviour when Objectives becomes unreadable during poll.
     local l3_live_list = {}
@@ -6307,7 +6312,8 @@ end)()
     check("F7: steps are counted", (tonumber(f7_steps) or 0) > 100, tostring(f7_steps))
     check("F7: rebuilds are counted", (tonumber(f7_rebuilds) or 0) >= 2, tostring(f7_rebuilds))
 
-    -- F6: closed does zero work, and reopening in the same round shows all 14 loader-backed rows AT ONCE with 0 scans!
+    -- F6: closed does zero work, and reopening in the same round shows rows at once (first 2, rest spread)
+    -- with 0 scans.
     non_ammo_reads = {}
     local scans_while_closed_start = sub_3k_get_items_calls
     for _ = 1, 20 do
@@ -7933,7 +7939,7 @@ end)()
         -- N2d: full rebuild happens when turret order changes (same turret IDs, swapped order of rows 3 & 4).
         local real_step_n2d = TurretAmmoOrders.panel_step
         local swapped_once = false
-        TurretAmmoOrders.panel_step = function(on_before)
+        local function swapping_step(on_before)
             local res = real_step_n2d(on_before)
             if not swapped_once and type(res) == "table" and res.completed == true and type(res.data) == "table" then
                 swapped_once = true
@@ -7950,24 +7956,32 @@ end)()
             end
             return res
         end
-        clock = clock + 1.5
-        last_step_completed = false
-        for _ = 1, 200 do
-            f_think()
-            if last_step_completed then break end
-            clock = clock + (1 / 60)
+        local function deliver_swapped_pass()
+            swapped_once = false
+            TurretAmmoOrders.panel_step = swapping_step
+            clock = clock + 1.5
+            last_step_completed = false
+            for _ = 1, 200 do
+                f_think()
+                if last_step_completed then break end
+                clock = clock + (1 / 60)
+            end
+            TurretAmmoOrders.panel_step = real_step_n2d
         end
-        TurretAmmoOrders.panel_step = real_step_n2d
+        active_list_box.BarScroll = 0.5
+        deliver_swapped_pass()
         eq("N2d setup: intercepted completed pass with swapped order", swapped_once, true)
         reset_gui_metrics()
         clock = clock + (1 / 60)
         f_think()
         eq("N2d: changed turret order triggers 1 full-list ClearChildren", content_clear_calls, 1)
         eq("N2d: full rebuild spreads at 2 rows on first think", #active_list_box.Content.Children, 2)
+        active_list_box.BarScroll = 0 -- the game resets the bar while the list is short
         for _ = 1, 6 do clock = clock + (1 / 60); f_think() end
         local swapped_names = collect_row_names()
         eq("N2d: swapped order has Coilgun 4 at row 3 and Coilgun 3 at row 4",
             swapped_names[3] .. "|" .. swapped_names[4], "Coilgun 4|Coilgun 3")
+        eq("N2d: scroll position restored once the last row is built", active_list_box.BarScroll, 0.5)
         -- Restore original order via next normal pass.
         clock = clock + 1.5
         last_step_completed = false
@@ -7976,6 +7990,22 @@ end)()
             if last_step_completed then break end
             clock = clock + (1 / 60)
         end
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+
+        -- N2e: a second full rebuild that interrupts the first keeps the scroll position still to be restored.
+        active_list_box.BarScroll = 0.5
+        deliver_swapped_pass()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2e setup: rebuild with the swapped order is under way", #active_list_box.Content.Children, 2)
+        active_list_box.BarScroll = 0
+        reset_gui_metrics()
+        find_row_btn(1, function(w) return type(w.ToolTip) == "string" and w._kind == "Button" end).OnClicked()
+        eq("N2e setup: the click brings back the published order with a full rebuild", content_clear_calls, 1)
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+        eq("N2e: all rows are back", table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N2e: scroll position survives the interrupted rebuild", active_list_box.BarScroll, 0.5)
+        find_row_btn(1, function(w) return type(w.ToolTip) == "string" and w._kind == "Button" end).OnClicked()
         for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
 
         -- N3a: open bot dropdown on row 3 defers ONLY row 3; row 4 rebuilds without waiting for row 3.
@@ -8624,6 +8654,13 @@ end)()
         eq("M8 #3 backed off text", r3.status_text, "Retrying in 12 s")
         eq("M8 #3 backed off color", r3.status_color, "orange")
 
+        -- Q7: with a spare aboard, Send stays visible during a back-off but is disabled.
+        local r3_spare = panel_model.build_row(make_m8_entry({ backoff_seconds = 11.2 }), bots)
+        eq("Q7: Send shown while backed off with a spare aboard", r3_spare.show_send, true)
+        eq("Q7: Send disabled while backed off", r3_spare.send_enabled, false)
+        eq("Q7: Send enabled once the back-off ends",
+            panel_model.build_row(make_m8_entry({}), bots).send_enabled, true)
+
         -- 4. Chosen type loaded (beats none aboard) -> green
         local r4 = panel_model.build_row(make_m8_entry({
             contained = { { identifier = "swarm_aa", condition = 70 } },
@@ -8732,7 +8769,7 @@ end)()
     add_kd_prefab("nucleardepthcharge", "Nuclear Depth Charge", "depthchargeammo")
     add_kd_prefab("thales_std", "Thales Ammo", "thalesammo", {
         no_inventory_icon = true,
-        sprite = { _sprite_id = "thales_std_spr" },
+        sprite = { _sprite_id = "thales_std_spr", Loaded = true },
         sprite_color = { R = 120, G = 180, B = 240, A = 255 },
     })
     add_kd_prefab("thales_chain", "Chaining Thales Ammo", "thalesammo")
@@ -8846,6 +8883,8 @@ end)()
     local kd_screen_children = {}
     local kd_widgets_created = 0
     local kd_clear_calls = 0
+    local kd_fail_image = nil
+    local kd_fail_image_calls = 0
     local kd_setting_hit = false
     local function make_kd_widget(kind, rt, initial)
         kd_widgets_created = kd_widgets_created + 1
@@ -8926,6 +8965,10 @@ end)()
             return tb
         end,
         Image = function(rt, sprite, scale_to_fit)
+            if sprite._sprite_id == kd_fail_image then
+                kd_fail_image_calls = kd_fail_image_calls + 1
+                error("simulated image boom", 0)
+            end
             return make_kd_widget("Image", rt, {
                 Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
             })
@@ -9116,7 +9159,11 @@ end)()
     eq("M5: swarm_aa applied InventoryIconColor G", swarm_aa_img.Color.G, 200)
     eq("M5: swarm_aa applied InventoryIconColor B", swarm_aa_img.Color.B, 120)
     eq("M5: GUIImage scaleToFit is true", swarm_aa_img._scale_to_fit, true)
-    eq("M5: GUIImage LoadAsynchronously is true", swarm_aa_img.LoadAsynchronously, true)
+    eq("M5: a texture not yet in memory loads asynchronously", swarm_aa_img.LoadAsynchronously, true)
+    local title_tbs = kd_find("TextBlock", function(w)
+        return string.sub(tostring(w.Text), 1, 18) == "Turret Ammo Orders"
+    end)
+    check("Title is laid out again after OverflowClip is set", title_tbs[1] ~= nil and title_tbs[1]._laid_clip == true)
 
     -- M6: chosen tile has 4 orange border frames drawn LAST!
     local n_ch = #swarm_aa_tile.Children
@@ -9142,6 +9189,7 @@ end)()
     local thales_std_tile = find_kd_tile("Thales Ammo")
     local thales_img = thales_std_tile.Children[1]
     eq("M5: thales_std falls back to Sprite when InventoryIcon nil", thales_img.Sprite._sprite_id, "thales_std_spr")
+    eq("M5: a texture already in memory draws without an async frame", thales_img.LoadAsynchronously, false)
     eq("M5: thales_std uses SpriteColor R", thales_img.Color.R, 120)
     eq("M5: thales_std uses SpriteColor G", thales_img.Color.G, 180)
     eq("M5: thales_std uses SpriteColor B", thales_img.Color.B, 240)
@@ -9267,6 +9315,7 @@ end)()
         string.find(kd_footer_after, "swap start:", 1, true) ~= nil, tostring(kd_footer_after))
 
     -- M1: sub where EVERY turret is filtered out (only plasmathruster + turrethardpoint) shows M1 empty message!
+    local kd_all_items = kd_items
     kd_items = { kd_thruster, kd_blankloader, kd_hardpoint }
     clock = clock + 32.0
     kd_step_draw()
@@ -9275,8 +9324,60 @@ end)()
             return w.Text == "No turrets with an ammo loader on the main submarine."
         end), 1)
 
-    -- M5: roundEnd clears icon cache cleanly.
+    -- M5: roundEnd clears the icon cache; a refused GUI.Image and a missing prefab fall back to text, once each.
     print = function() end
+    kd_roundend()
+    print = real_print
+    kd_items = kd_all_items
+    kd_fail_image = "swarm_aa_inv"
+    prefab_map["thales_power"] = nil
+    local reads_before_reopen = kd_prefab_reads["swarm_aa"] or 0
+    local function kd_toggle()
+        kd_setting_hit = true
+        kd_think()
+        kd_setting_hit = false
+        kd_step_draw()
+    end
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    clock = clock + 32.0
+    kd_toggle()
+    check("M5: round end cleared the icon cache", (kd_prefab_reads["swarm_aa"] or 0) > reads_before_reopen)
+    check("M5: a refused image is logged",
+        has_line(printed, "icon fallback for swarm_aa: simulated image boom"), table.concat(printed, "|"))
+    check("M5: a missing prefab is logged as such",
+        has_line(printed, "icon fallback for thales_power: prefab not found"), table.concat(printed, "|"))
+    local refused_tile = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    check("M5: the panel stays open with a refused image", refused_tile ~= nil)
+    eq("M5: a refused image shows the name as text", refused_tile.Text, "Anti-Armor Swarm Torpedoes")
+    check("M5: a refused image leaves the count as the first child", refused_tile.Children[1]._kind == "TextBlock")
+    kd_toggle()
+    kd_toggle()
+    eq("M5: a refused image is not tried again this round", kd_fail_image_calls, 1)
+
+    -- A panel error stays in the footer when a newer swap event arrives, until the next click.
+    kd_toggle()
+    local real_kd_listbox = GUI.ListBox
+    GUI.ListBox = function() error("simulated list boom", 0) end
+    kd_toggle()
+    GUI.ListBox = real_kd_listbox
+    commands["turretammo"].fn({ "set", "8", "torp_exp" })
+    printed = {}
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    check("Q2 setup: a swap event was logged after the panel error",
+        has_line(printed, "swap start:"), table.concat(printed, "|"))
+    clock = clock + 2.0
+    kd_toggle()
+    local function kd_footer_text()
+        local tbs = kd_find("TextBlock")
+        return tostring(tbs[#tbs].Text)
+    end
+    check("Q2: a panel error is not replaced by a newer swap event",
+        string.find(kd_footer_text(), "panel error (open_panel): simulated list boom", 1, true) ~= nil,
+        kd_footer_text())
+    find_kd_tile("Explosive Swarm Torpedoes").OnClicked()
+    check("Q2: the next click replaces the panel error",
+        string.find(kd_footer_text(), "[3]", 1, true) ~= nil, kd_footer_text())
     kd_roundend()
     print = real_print
 end)()
