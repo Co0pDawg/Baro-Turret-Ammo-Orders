@@ -9555,7 +9555,9 @@ end)()
     local std = make_ammo_box(9912, "coilgunammobox", 100, o_sub, 10, 0)
     local spare_phys = make_ammo_box(9913, "physicoriumammobox", 100, o_sub, 12, 0)
     local loader = make_loader(9914, "Coilgun Loader", "coilgunloader",
-        { "coilgunequipment", "coilgunammosource", "turretammosource" }, 2, "coilgunammo", o_sub, 10, 0, { phys })
+        { "coilgunequipment", "coilgunammosource", "turretammosource" }, 1, "coilgunammo", o_sub, 10, 0, { phys })
+    local container = loader.GetComponentString("ItemContainer")
+    local turret2, comp2 = make_turret(9916, "Coilgun", "coilgun", { "turret" }, o_sub, { loader })
     local turret, comp = make_turret(9915, "Coilgun", "coilgun", { "turret" }, o_sub, { loader })
     local patch, think
 
@@ -9652,7 +9654,83 @@ end)()
     man(20)
     eq("O1: a count started before the change is not used", #spoken, 0)
 
+    -- Two gunners on turrets that share the loader: one callout.
     start()
+    items[#items + 1] = turret2
+    print = function() end
+    for step = 1, 130 do
+        clock = clock + 0.1
+        if step == 30 then phys.Condition = 0 end
+        if step == 60 then loader.ContainedItems = { std } end
+        for _, c in ipairs({ comp, comp2 }) do
+            patch(c, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+        end
+        think()
+    end
+    print = real_print
+    eq("O1: two gunners sharing a loader call out once", #spoken, 1)
+
+    -- A chosen type that is aboard: the swap and the callout both happen.
+    start()
+    man(3)
+    commands["turretammo"].fn({ "set", "1", "coilgunammobox" })
+    phys.Condition = 0
+    man(3)
+    eq("O1: the swap to the chosen type still starts", #constructed_moves, 1)
+    loader.ContainedItems = { std }
+    man(8)
+    eq("O1: the callout follows the mod's own swap", #spoken, 1)
+    turret.RemoveTag("ammowant:coilgunammobox")
+
+    -- The loader is read once a second, not every tick.
+    start()
+    local reads = 0
+    local real_contained = loader.ContainedItems
+    loader.ContainedItems = nil
+    setmetatable(loader, { __index = function(_, key)
+        if key == "ContainedItems" then
+            reads = reads + 1
+            return real_contained
+        end
+        return nil
+    end })
+    man(10)
+    setmetatable(loader, nil)
+    check("O1: the loader is read about once a second", reads >= 9 and reads <= 12, tostring(reads))
+
+    -- L1: a count that fails is not asked for again by a waiting callout, and the callout gives up after 15 s.
+    start()
+    man(3)
+    phys.Condition = 0
+    man(2)
+    loader.ContainedItems = { std }
+    local scan_module = require("TurretAmmoOrders.scan")
+    local real_scan_step, failed_steps = scan_module.step, 0
+    scan_module.step = function()
+        failed_steps = failed_steps + 1
+        error("scan boom")
+    end
+    man(14)
+    eq("O1/L1: a failed count is not repeated while a callout waits", failed_steps, 1)
+    man(4)
+    scan_module.step = real_scan_step
+    man(40)
+    eq("O1: a callout that waited over 15 s for a count is dropped", #spoken, 0)
+
+    -- Round end forgets what the loaders held.
+    start()
+    man(3)
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
+    print = real_print
+    clock = clock + 5
+    phys.Condition = 0
+    loader.ContainedItems = { std }
+    man(10)
+    eq("O1: nothing is remembered across rounds", #spoken, 0)
+
+    start()
+    container.Capacity = 2
     loader.ContainedItems = { phys, std }
     man(3)
     loader.ContainedItems = { std }
@@ -9667,6 +9745,7 @@ end)()
     loader.ContainedItems = { phys, std }
     man(5)
     eq("O1: silent while the old type is still in another slot", #spoken, 0)
+    container.Capacity = 1
     std.Container = nil
 
     start()

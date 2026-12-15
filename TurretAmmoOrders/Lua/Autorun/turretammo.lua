@@ -59,6 +59,7 @@ local last_wall_time = nil
 local last_poll_time = -1
 local move_item_ctor = nil
 local callout_memory = {}
+local callout_checks = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
 local panel_stepping = false
@@ -1360,7 +1361,8 @@ end
 local function check_ammo_callout(character, turret_item)
     local turret_id = turret_item.ID
     local t = now()
-    if not logic.is_callout_check_due(callout_memory, turret_id, t) then
+    -- At most one look per turret and CALLOUT_INTERVAL, also when the look ends early.
+    if not logic.is_report_due(callout_checks, turret_id, t, logic.CALLOUT_INTERVAL) then
         return
     end
     local main_sub = get_main_sub()
@@ -1373,7 +1375,7 @@ local function check_ammo_callout(character, turret_item)
     end
     local wall_now = get_wall_clock()
     local rec = logic.observe_loaded_ammo(
-        callout_memory, turret_id, read_contained_descriptors(loader_item), t, wall_now
+        callout_memory, loader_item.ID, read_contained_descriptors(loader_item), t, wall_now
     )
     if rec == nil then
         return
@@ -1388,7 +1390,8 @@ local function check_ammo_callout(character, turret_item)
         end
     elseif t - rec.change.at > logic.CALLOUT_WAIT_SECONDS then
         logic.finish_ammo_change(rec)
-    else
+    elseif not is_core_scan_in_fallback(wall_now) then
+        -- L1: a scan that just failed is not asked for again until its 30 s are over.
         gunner_scan_requested = true
         scan.request_pass(panel_scan)
     end
@@ -1510,6 +1513,7 @@ end
 local function reset_runtime_state()
     state = logic.new_state()
     callout_memory = {}
+    callout_checks = {}
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false

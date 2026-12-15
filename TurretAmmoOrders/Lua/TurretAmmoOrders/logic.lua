@@ -275,22 +275,18 @@ function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate
     return true, "needs_swap"
 end
 
--- O1: remembers the ammo type each manned turret last held. Returns the turret's record while its type has changed to
+-- O1: remembers the ammo type each loader of a manned turret last held (per loader, so two gunners sharing one call
+-- out once). Returns the loader's record while its type has changed to
 -- another one and none of the old type is left in the loader (record.change = { id, name, at, wall }); the caller then
--- checks the boxes aboard and calls M.finish_ammo_change. Looks at a turret at most once per CALLOUT_INTERVAL.
-function M.is_callout_check_due(memory, turret_id, now)
-    local rec = memory[turret_id]
-    return rec == nil or now < rec.seen_at or now - rec.seen_at >= M.CALLOUT_INTERVAL
-end
-
-function M.observe_loaded_ammo(memory, turret_id, contained, now, wall)
-    local rec = memory[turret_id]
+-- checks the boxes aboard and calls M.finish_ammo_change.
+function M.observe_loaded_ammo(memory, loader_id, contained, now, wall)
+    local rec = memory[loader_id]
     if rec ~= nil and (now < rec.seen_at or now - rec.seen_at > M.CALLOUT_MEMORY_SECONDS) then
         rec = nil
     end
     local shown = M.first_usable_item(contained)
     if rec == nil then
-        memory[turret_id] = { id = shown and shown.identifier, name = shown and shown.name, seen_at = now }
+        memory[loader_id] = { id = shown and shown.identifier, name = shown and shown.name, seen_at = now }
         return nil
     end
     rec.seen_at = now
