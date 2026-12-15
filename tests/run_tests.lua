@@ -9875,6 +9875,40 @@ end)()
     scan_module.step = real_scan_step
     man(40)
     eq("O1: a callout that waited over 15 s for a count is dropped", #spoken, 0)
+    local skipped = 0
+    for _, line in ipairs(printed) do
+        if string.find(line, "callout skipped on Coilgun: no fresh box count (", 1, true) then skipped = skipped + 1 end
+    end
+    eq("O1: the dropped callout is logged once", skipped, 1)
+
+    -- A loader first seen empty: its first box is no change, the next type is.
+    start()
+    phys.Condition = 0
+    man(3)
+    loader.ContainedItems = { std }
+    man(10)
+    eq("O1: silent when a loader first seen empty gets its first box", #spoken, 0)
+    check("O1: and no error is logged", not has_line(printed, "error in callout"), table.concat(printed, "|"))
+    std.Condition = 0
+    man(2)
+    phys.Condition = 100
+    loader.ContainedItems = { phys }
+    man(5)
+    eq("O1: the next change of that loader is called out", #spoken, 1)
+    std.Condition = 100
+
+    do
+        local box_a = { { identifier = "a", condition = 100, name = "A" } }
+        local box_b = { { identifier = "b", condition = 100, name = "B" } }
+        local memory = {}
+        logic.observe_loaded_ammo(memory, 1, box_a, 100, 100)
+        check("O1: a change is seen while the clock runs on",
+            logic.observe_loaded_ammo(memory, 1, box_b, 101, 101) ~= nil)
+        memory = {}
+        logic.observe_loaded_ammo(memory, 1, box_a, 100, 100)
+        eq("O1: a clock that went back forgets the old type",
+            logic.observe_loaded_ammo(memory, 1, box_b, 50, 50), nil)
+    end
 
     -- Round end forgets what the loaders held.
     start()
@@ -9929,6 +9963,14 @@ end)()
     run_dry_and_reload()
     text_fails = false
     eq("O1: built-in line when the text cannot be read", spoken[1] and spoken[1].text,
+        "That was our last " .. prefab_map["physicoriumammobox"].Name.Value .. ". Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+
+    start()
+    TextManager = { Get = function(key) return { Value = key } end }
+    man(3)
+    run_dry_and_reload()
+    eq("O1: built-in line when the text is missing", spoken[1] and spoken[1].text,
         "That was our last " .. prefab_map["physicoriumammobox"].Name.Value .. ". Switching to "
             .. prefab_map["coilgunammobox"].Name.Value .. ".")
 

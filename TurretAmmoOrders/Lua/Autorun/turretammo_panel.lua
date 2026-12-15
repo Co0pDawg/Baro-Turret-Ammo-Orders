@@ -1440,7 +1440,7 @@ refresh_after_click = function(turret_id, changed_ids)
     pending_apply = nil
     read_status()
     last_result_seq = last_event_seq or 0
-    -- O2: the other changed rows first; they are drawn in later thinks, the clicked row in this one.
+    -- O2: the type's other rows first; they are drawn in later thinks, the clicked row in this one.
     for _, id in ipairs(changed_ids or {}) do
         if id ~= turret_id then
             api.panel_refresh_row(id)

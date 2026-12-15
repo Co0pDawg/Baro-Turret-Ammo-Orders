@@ -1394,6 +1394,10 @@ local function check_ammo_callout(character, turret_item)
             speak_out_of_ammo(character, turret_item, old_name, new_name, t)
         end
     elseif t - rec.change.at > logic.CALLOUT_WAIT_SECONDS then
+        log_event(t, "callout", string.format(
+            "callout skipped on %s: no fresh box count (%s -> %s)",
+            item_display_name(turret_item), rec.name or rec.id, rec.change.name or rec.change.id
+        ))
         logic.finish_ammo_change(rec)
     elseif not is_core_scan_in_fallback(wall_now) then
         -- L1: a scan that just failed is not asked for again until its 30 s are over.
