@@ -123,6 +123,8 @@ local pending_apply = nil
 -- F3 & N1-N2: a finished pass waits here and is drawn in later thinks, never in the think that scanned.
 local queued_data = nil
 local ROWS_PER_BUILD = 2
+-- Real widgets cost more than the benchmark's stubs: no further row is started in a think after this many seconds.
+local ROW_BUILD_BUDGET = 0.006
 local ROWS_PER_THINK = 4
 local selected_bots = {}
 local last_result = ""
@@ -917,6 +919,7 @@ local function populate_row_frame(row_frame, row)
     local dd_enabled = false
     local send_btn = nil
     local send_enabled = false
+    local send_borders = nil
     local turret_key = row_turret_id ~= nil and row_turret_id or row_index
 
     if row.show_send then
@@ -975,7 +978,9 @@ local function populate_row_frame(row_frame, row)
         send_btn.SelectedTextColor = COLOR_SEND_TEXT
         send_btn.TextBlock.PressedTextColor = COLOR_SEND_TEXT
         send_btn.TextBlock.DisabledTextColor = COLOR_TEXT_MUTED
-        build_border_frames(send_btn.RectTransform, COLOR_SEND_BORDER, 0.02, 0.04)
+        send_borders = build_border_frames(
+            send_btn.RectTransform, send_enabled and COLOR_SEND_BORDER or COLOR_TILE_BORDER, 0.02, 0.04
+        )
         send_btn.Enabled = send_enabled
         send_btn.OnClicked = function()
             local chosen_id = selected_bots[turret_key]
@@ -1014,6 +1019,7 @@ local function populate_row_frame(row_frame, row)
         dd_enabled = dd_enabled,
         send_btn = send_btn,
         send_enabled = send_enabled,
+        send_borders = send_borders,
         turret_key = turret_key,
     }
 end
@@ -1094,6 +1100,7 @@ local function update_row_in_place(entry, row)
         end
         if entry.send_btn ~= nil and entry.send_enabled ~= send_en then
             entry.send_btn.Enabled = send_en
+            set_border_color(entry.send_borders, send_en and COLOR_SEND_BORDER or COLOR_TILE_BORDER)
             entry.send_enabled = send_en
         end
     end
@@ -1140,6 +1147,15 @@ local function recalculate_row_layout(entry)
     entry.right_col.Recalculate()
     if entry.send_row ~= nil then
         entry.send_row.Recalculate()
+    end
+    -- GUITextBlock reads Wrap and OverflowClip only in SetTextPos, which setting them does not call.
+    entry.name_tb.SetTextPos()
+    entry.crew_tb.SetTextPos()
+    for i = 1, entry.ammo_widget_count do
+        local w = entry.ammo_widgets[i]
+        if w.img == nil then
+            w.btn.TextBlock.SetTextPos()
+        end
     end
 end
 
@@ -1198,6 +1214,10 @@ local function finish_new_rows(first_idx, last_idx)
     end
 end
 
+local function is_build_budget_spent(start_t)
+    return get_real_clock() - start_t >= ROW_BUILD_BUDGET
+end
+
 -- N1 & F2: clear the list and build the first ROWS_PER_BUILD rows immediately, leaving the rest for later thinks.
 local function start_full_rebuild(rows)
     local prev_scroll = nil
@@ -1218,9 +1238,12 @@ local function start_full_rebuild(rows)
     rebuild_prev_scroll = prev_scroll
     session_rebuilds = session_rebuilds + 1
 
-    local first_batch = math.min(ROWS_PER_BUILD, count)
-    for i = 1, first_batch do
-        build_new_row(i, rows[i])
+    local build_start = get_real_clock()
+    local first_batch = 0
+    while first_batch < math.min(ROWS_PER_BUILD, count)
+        and (first_batch == 0 or not is_build_budget_spent(build_start)) do
+        first_batch = first_batch + 1
+        build_new_row(first_batch, rows[first_batch])
     end
     rendered_count = first_batch
     finish_new_rows(1, first_batch)
@@ -1273,6 +1296,7 @@ end
 -- N1, N2 & N3: build or rebuild at most ROWS_PER_BUILD rows in one think, laying each out top-down (F2).
 -- Skips any dirty_rebuild row whose own dropdown is open (N3) while still rebuilding other rows.
 local function step_row_builds()
+    local build_start = get_real_clock()
     local built = 0
     local rebuilt_any = false
     for i = 1, rendered_count do
@@ -1280,7 +1304,7 @@ local function step_row_builds()
             rebuild_single_row(i, target_rows[i])
             built = built + 1
             rebuilt_any = true
-            if built >= ROWS_PER_BUILD then
+            if built >= ROWS_PER_BUILD or is_build_budget_spent(build_start) then
                 break
             end
         end
@@ -1288,7 +1312,8 @@ local function step_row_builds()
 
     local new_first = rendered_count + 1
     local new_last = rendered_count
-    while built < ROWS_PER_BUILD and rendered_count < target_count do
+    while rendered_count < target_count
+        and (built == 0 or (built < ROWS_PER_BUILD and not is_build_budget_spent(build_start))) do
         local next_idx = rendered_count + 1
         build_new_row(next_idx, target_rows[next_idx])
         rendered_count = next_idx

@@ -62,7 +62,7 @@ local STRICT_GUI = {
         Text = true, TextColor = true, HoverTextColor = true, PressedTextColor = true,
         SelectedTextColor = true, HoverSelectedTextColor = true, DisabledTextColor = true,
         Wrap = true, OverflowClip = true, Shadow = true, TextScale = true, Padding = true,
-        OverrideTextColor = true,
+        OverrideTextColor = true, SetTextPos = true,
     },
     Button = {
         Text = true, TextBlock = true, Frame = true,
@@ -171,6 +171,9 @@ local function make_widget(kind, rt, initial)
             if c ~= child then kept[#kept + 1] = c end
         end
         backing.Children = kept
+    end
+    if kind == "TextBlock" then
+        backing.SetTextPos = function() end
     end
     if kind == "LayoutGroup" then
         backing.Recalculate = function() end

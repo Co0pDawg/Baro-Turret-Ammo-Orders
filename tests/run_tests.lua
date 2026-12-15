@@ -3783,7 +3783,7 @@ local STRICT_GUI_MEMBERS = {
         Text = true, TextColor = true, HoverTextColor = true, PressedTextColor = true,
         SelectedTextColor = true, HoverSelectedTextColor = true, DisabledTextColor = true,
         Wrap = true, OverflowClip = true, Shadow = true, TextScale = true, Padding = true,
-        OverrideTextColor = true,
+        OverrideTextColor = true, SetTextPos = true, _laid_wrap = true, _laid_clip = true,
     },
     Button = {
         Text = true, TextBlock = true, Frame = true,
@@ -3938,6 +3938,12 @@ local function make_strict_widget(kind, rt, initial, hooks)
             end
         end
         backing.Children = kept
+    end
+    if kind == "TextBlock" then
+        backing.SetTextPos = function()
+            backing._laid_wrap = backing.Wrap == true
+            backing._laid_clip = backing.OverflowClip == true
+        end
     end
     if kind == "LayoutGroup" then
         backing.Recalculate = function()
@@ -6141,6 +6147,8 @@ end)()
             return w.Text == "Bob is swapping to Physicorium Coilgun Ammunition Box"
         end) == 1)
     eq("F1: Send dropdown disabled in place while swapping", kept_dd.ButtonEnabled, false)
+    local off_send = find_f_widgets("Button", function(w) return w.Text == "Send" end)[1]
+    eq("F1: disabled Send button loses its bright border", off_send.Children[#off_send.Children].Color.R, 54)
     eq("F1: Send button disabled in place while swapping",
         find_f_widgets("Button", function(w) return w.Text == "Send" end)[1].Enabled, false)
 
@@ -7613,6 +7621,30 @@ end)()
         local baseline_names = collect_row_names()
         eq("N1a: all 14 rows present in order", #baseline_names, 14)
 
+        -- N1 budget: when one row already uses the think's build time, each think builds one row and all still arrive.
+        close_panel_quiet()
+        do
+            local slow_t = 0
+            TurretAmmoOrders.clock = function()
+                slow_t = slow_t + 0.010
+                return slow_t
+            end
+            open_with_toggle()
+            local max_step, prev = #active_list_box.Content.Children, #active_list_box.Content.Children
+            eq("N1 budget: slow opening think builds 1 row", prev, 1)
+            for _ = 1, 20 do
+                if #active_list_box.Content.Children >= 14 then break end
+                clock = clock + (1 / 60)
+                f_think()
+                local n = #active_list_box.Content.Children
+                max_step = math.max(max_step, n - prev)
+                prev = n
+            end
+            eq("N1 budget: never more than 1 slow row per think", max_step, 1)
+            eq("N1 budget: all 14 rows still arrive", prev, 14)
+            TurretAmmoOrders.clock = function() return 0 end
+        end
+
         -- N1a (reopen with data): builds first 2 rows in opening think, then 2 per think until 14, laid out each think.
         close_panel_quiet()
         reset_gui_metrics()
@@ -8604,7 +8636,7 @@ end)()
 
         -- 5. None aboard -> red, and Send is NOT offered!
         local r5 = panel_model.build_row(make_m8_entry({ aboard = {} }), bots)
-        eq("M8 #5 none aboard text", r5.status_text, "None aboard: Anti-Armor Swarm Torpedoes")
+        eq("M8 #5 none aboard text", r5.status_text, "None left: Anti-Armor Swarm Torpedoes")
         eq("M8 #5 none aboard color", r5.status_color, "red")
         eq("M8 #5 none aboard hides Send", r5.show_send, false)
 
@@ -9138,11 +9170,15 @@ end)()
     eq("M4: chosen x0 non-loaded tile is dimmed", cut_bio_tile.Children[1].TextColor.A, 180)
     local torp_hull_tile = find_kd_tile("Hullbuster Torpedo")
     eq("M5: throwing-icon tile shows name as button text", torp_hull_tile.Text, "Hullbuster Torpedo")
+    check("M5: text tile is laid out again after Wrap is set", torp_hull_tile.TextBlock._laid_wrap == true)
+    local laid_names = kd_find("TextBlock", function(w) return w.Text == "Depth Charge Tube 1" end)
+    check("M3: turret name is laid out again after OverflowClip is set",
+        laid_names[1] ~= nil and laid_names[1]._laid_clip == true)
 
     -- M8 in panel: check status lines & colours across the Knuckle Duster rows!
     local ready_tb = kd_find("TextBlock", function(w) return w.Text == "Ready: Anti-Armor Swarm Torpedoes" end)[1]
     check("M8 panel: Swarm status Ready", ready_tb ~= nil and ready_tb.TextColor.G == 214)
-    local none_tb = kd_find("TextBlock", function(w) return w.Text == "None aboard: Anti-Bio Cutting Laser Ammo" end)[1]
+    local none_tb = kd_find("TextBlock", function(w) return w.Text == "None left: Anti-Bio Cutting Laser Ammo" end)[1]
     check("M8 panel: Cutting Laser status None aboard (red)", none_tb ~= nil and none_tb.TextColor.R == 255)
     local wait_tb = kd_find("TextBlock", function(w) return w.Text == "Waiting for Ignatius May" end)[1]
     check("M8 panel: Thales status Waiting for Ignatius May (orange)", wait_tb ~= nil and wait_tb.TextColor.R == 246)

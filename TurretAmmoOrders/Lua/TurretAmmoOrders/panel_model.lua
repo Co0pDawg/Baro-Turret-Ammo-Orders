@@ -290,7 +290,7 @@ function M.format_status(entry, manned_text, manned_kind)
         return "Ready: " .. ammo_name, "green"
     end
     if spare_count_for(entry, wanted) <= 0 then
-        return "None aboard: " .. ammo_name, "red"
+        return "None left: " .. ammo_name, "red"
     end
     if manned_kind == "bot" then
         return "Waiting for " .. tostring(manned_text or "bot"), "orange"
