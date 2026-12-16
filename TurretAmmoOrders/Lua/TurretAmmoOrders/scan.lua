@@ -1,4 +1,4 @@
--- Resumable, budgeted submarine scan for the Turret Ammo Orders picker panel (rules F3, F4, F6).
+-- Resumable, budgeted submarine scan shared by the picker panel and main-sub gunners (rules F3, F4, F6, H7).
 -- Pure Lua logic with all game reads and clocks injected; no game globals.
 -- Target: Lua 5.2 semantics (MoonSharp and PUC-Rio Lua 5.4).
 
@@ -168,6 +168,13 @@ function M.replace_row(state, turret_id, entry, bots)
     return pub
 end
 
+local function is_turret_record_stale(ops, rec, sub)
+    if ops.is_removed(rec.item) or not ops.is_same_sub(rec.item, sub) then
+        return true
+    end
+    return rec.loader_item ~= nil and ops.is_removed(rec.loader_item)
+end
+
 local function is_turret_cache_stale(state, ops, sub, sub_id, wall_now)
     local tc = state.turret_cache
     if tc == nil or tc.sub_id ~= sub_id then
@@ -177,15 +184,21 @@ local function is_turret_cache_stale(state, ops, sub, sub_id, wall_now)
         return true
     end
     for i = 1, tc.count do
-        local rec = tc.turrets[i]
-        if ops.is_removed(rec.item) or not ops.is_same_sub(rec.item, sub) then
-            return true
-        end
-        if rec.loader_item ~= nil and ops.is_removed(rec.loader_item) then
+        if is_turret_record_stale(ops, tc.turrets[i], sub) then
             return true
         end
     end
     return false
+end
+
+local function build_entry_for_record(state, ops, pass, sub, idx, rec)
+    if is_turret_record_stale(ops, rec, sub) then
+        -- A cached turret or loader was removed mid-pass: drop this pass and rediscover on next step.
+        M.invalidate_turrets(state)
+        return nil
+    end
+    local aboard_info = rec.loader_id ~= nil and pass.aboard_by_loader_id[rec.loader_id] or nil
+    return ops.build_turret_entry(idx, rec, aboard_info, pass.bots_raw)
 end
 
 local function check_any_loader_accepts(state, ops, tc, identifier, prefab)
@@ -246,6 +259,7 @@ local function build_aboard_by_loader_id(state, ops, tc, pass)
                         identifier = bucket.identifier,
                         name = bucket.name,
                         count = bucket.count,
+                        boxes = bucket.boxes,
                     }
                     parts[a_count] = bucket.identifier .. " x " .. tostring(bucket.count)
                 end
@@ -275,6 +289,7 @@ local function start_new_pass(state, ops, sub, sub_id, wall_now)
         snap = snap,
         items_total = snap.count,
         first_scan = first_scan,
+        started_at = wall_now,
         budget = first_scan and cfg.first_scan_budget or cfg.steady_budget,
         item_cap = first_scan and cfg.first_scan_item_cap or cfg.steady_item_cap,
         turret_cap = first_scan and cfg.first_scan_turret_cap or cfg.steady_turret_cap,
@@ -553,15 +568,10 @@ function M.step(state, ops)
                 return { state = "working", did_work = true, completed = false, items_in_pass = pass.items_total }
             end
             local idx = pass.entry_idx
-            local rec = tc.turrets[idx]
-            if ops.is_removed(rec.item) or not ops.is_same_sub(rec.item, sub)
-                or (rec.loader_item ~= nil and ops.is_removed(rec.loader_item)) then
-                -- A cached turret or loader was removed mid-pass: drop this pass and rediscover on next step.
-                M.invalidate_turrets(state)
+            local entry = build_entry_for_record(state, ops, pass, sub, idx, tc.turrets[idx])
+            if entry == nil then
                 return { state = "working", did_work = true, completed = false, items_in_pass = pass.items_total }
             end
-            local aboard_info = rec.loader_id ~= nil and pass.aboard_by_loader_id[rec.loader_id] or nil
-            local entry = ops.build_turret_entry(idx, rec, aboard_info, pass.bots_raw)
             pass.entry_count = pass.entry_count + 1
             pass.entries[pass.entry_count] = entry
             pass.entry_idx = idx + 1
@@ -583,9 +593,8 @@ function M.step(state, ops)
                             items_in_pass = pass.items_total,
                         }
                     end
-                    if ops.is_removed(rec.item) or not ops.is_same_sub(rec.item, sub)
-                        or (rec.loader_item ~= nil and ops.is_removed(rec.loader_item)) then
-                        M.invalidate_turrets(state)
+                    local entry = build_entry_for_record(state, ops, pass, sub, i, rec)
+                    if entry == nil then
                         return {
                             state = "working",
                             did_work = true,
@@ -593,8 +602,7 @@ function M.step(state, ops)
                             items_in_pass = pass.items_total,
                         }
                     end
-                    local aboard_info = rec.loader_id ~= nil and pass.aboard_by_loader_id[rec.loader_id] or nil
-                    pass.entries[i] = ops.build_turret_entry(i, rec, aboard_info, pass.bots_raw)
+                    pass.entries[i] = entry
                     pass.dirty_turrets[rec.id] = nil
                     built_this_step = built_this_step + 1
                     did_any = true
@@ -617,6 +625,7 @@ function M.step(state, ops)
         local completed_at = wall_clock()
         local published = {
             sub_id = sub_id,
+            started_at = pass.started_at,
             completed_at = completed_at,
             turrets = pass.entries,
             bots = bot_list,

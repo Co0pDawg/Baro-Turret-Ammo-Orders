@@ -405,6 +405,21 @@ eq("timeout sets 30 s back-off", logic.is_backed_off(st, 200, 289.9), true)
 eq("timeout back-off ends at +30 s", logic.is_backed_off(st, 200, 290.0), false)
 eq("timeout excludes box for 180 s", logic.is_box_excluded(st, 200, 407, 439.9), true)
 logic.clear_box_exclusions(st, 200)
+;(function()
+    local function id_of(box) return box.ID end
+    local rst = logic.new_state()
+    eq("retry: 0 with no skipped boxes", logic.seconds_until_box_allowed(rst, 1, { { ID = 5 } }, id_of, 10), 0)
+    logic.exclude_box(rst, 1, 5, 10, 180)
+    logic.exclude_box(rst, 1, 6, 50, 180)
+    eq("retry: counts down to the first skipped box",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 6 }, { ID = 5 } }, id_of, 60), 130)
+    eq("retry: 0 when another box may be tried",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 5 }, { ID = 7 } }, id_of, 60), 0)
+    eq("retry: 0 once the first skip ends",
+        logic.seconds_until_box_allowed(rst, 1, { { ID = 5 }, { ID = 6 } }, id_of, 190), 0)
+    eq("retry: 0 for another turret", logic.seconds_until_box_allowed(rst, 2, { { ID = 5 } }, id_of, 60), 0)
+    eq("retry: 0 with no boxes", logic.seconds_until_box_allowed(rst, 1, {}, id_of, 60), 0)
+end)()
 eq("clear_box_exclusions clears turret exclusion", logic.is_box_excluded(st, 200, 407, 261.0), false)
 
 -- Events capped at last 10.
@@ -504,15 +519,28 @@ local constructed_moves = {}
 local printed = {}
 local registration_order = {}
 
-local function make_prefab(id, tags, name)
+local function make_prefab(id, tags, name, icon_opts)
     local tag_set = {}
     for _, t in ipairs(tags or {}) do
         tag_set[string.lower(t)] = true
+    end
+    icon_opts = icon_opts or {}
+    local inv_icon = icon_opts.inventory_icon
+    if inv_icon == nil and not icon_opts.no_inventory_icon and not icon_opts.no_sprite then
+        inv_icon = { _sprite_id = id, _kind = "inventory" }
+    end
+    local spr = icon_opts.sprite
+    if spr == nil and not icon_opts.no_sprite then
+        spr = { _sprite_id = id, _kind = "sprite" }
     end
     return {
         Identifier = { Value = id },
         Name = name ~= nil and { Value = name } or nil,
         Tags = tags or {},
+        InventoryIcon = inv_icon,
+        InventoryIconColor = icon_opts.inventory_icon_color or { R = 255, G = 255, B = 255, A = 255 },
+        Sprite = spr,
+        SpriteColor = icon_opts.sprite_color or { R = 255, G = 255, B = 255, A = 255 },
         _tag_set = tag_set,
     }
 end
@@ -737,9 +765,9 @@ local function make_operate_objective(bot)
         SubObjectives = {},
         added_subs = {},
     }
-    function obj.AddSubObjective(sub_obj)
+    function obj.AddSubObjective(sub_obj, add_first)
         obj.added_subs[#obj.added_subs + 1] = sub_obj
-        obj.SubObjectives[#obj.SubObjectives + 1] = sub_obj
+        table.insert(obj.SubObjectives, add_first and 1 or #obj.SubObjectives + 1, sub_obj)
     end
     return obj
 end
@@ -747,7 +775,7 @@ end
 local function make_move_ctor(direct_call_only, fail_fn)
     local function create(via)
         return function(character, box, objective_manager, source_container, target_container)
-            if fail_fn ~= nil and fail_fn(character, box, target_container) then
+            if constructed_moves.fail or fail_fn ~= nil and fail_fn(character, box, target_container) then
                 error("move_item ctor boom")
             end
             local m = {
@@ -856,7 +884,16 @@ local function setup_stubs(opts)
     Identifier = function(s) return { Value = tostring(s) } end
     ItemPrefab = { Prefabs = prefab_map }
     Submarine = { MainSub = opts.main_sub }
-    Character = { CharacterList = opts.characters or {} }
+    local controlled_char = opts.controlled_character
+    if controlled_char == nil then
+        controlled_char = { ID = 1, Name = "Player" }
+    elseif controlled_char == false then
+        controlled_char = nil
+    end
+    if type(controlled_char) == "table" and rawget(controlled_char, "Speak") == nil then
+        controlled_char.Speak = function() end
+    end
+    Character = { CharacterList = opts.characters or {}, Controlled = controlled_char }
 end
 
 local function load_autorun()
@@ -897,10 +934,11 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.2.2)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.1)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
+eq("AIObjectiveOperateItem registered", registered_types["Barotrauma.AIObjectiveOperateItem"], true)
 local crew_patch = patches["turretammo.crewaioperate.before"]
 check("CrewAIOperate patch registered", crew_patch ~= nil)
 eq("CrewAIOperate class", crew_patch.class_name, "Barotrauma.Items.Components.Turret")
@@ -1019,6 +1057,8 @@ main_sub_items = {
 }
 
 local gunner = make_bot("Artie Dolittle", true, true)
+-- Another bot that reads like this one, because one bot works one turret at a time.
+gunner.clone = function(id) return setmetatable({ ID = id }, { __index = gunner }) end
 local helper_bot = make_bot("Bob Security", true, true)
 local human_player = make_bot("Captain", false, true)
 local enemy_bot = make_bot("Pirate", true, false)
@@ -1051,9 +1091,10 @@ local run_cmd = function(args)
 end
 
 local function prime_gunner_scan(comp, bot, think_fn)
+    bot = bot or gunner.clone(9000)
     local pt = {
-        character = bot or gunner,
-        objective = make_operate_objective(bot or gunner),
+        character = bot,
+        objective = make_operate_objective(bot),
         PreventExecution = false,
     }
     local before = get_items_calls
@@ -1191,7 +1232,7 @@ check("swap start logged with [TurretAmmoOrders]", has_line(printed, "[TurretAmm
 -- Verify the exact return value is `false` on a second turret (chaingun).
 run_cmd({ "set", "2", "chaingunammoboxshredder" })
 local chain_op2 = make_operate_objective(gunner)
-local ptable2 = { character = gunner, objective = chain_op2, PreventExecution = false }
+local ptable2 = { character = gunner.clone(9002), objective = chain_op2, PreventExecution = false }
 clock = 12.0
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1204,7 +1245,7 @@ eq("chaingun picked shredder box", constructed_moves[2].box, shred_box)
 -- Flak and Pulse Laser (capacity 1) also trigger swaps cleanly.
 run_cmd({ "set", "3", "flakcannonammoboxexplosive" })
 local flak_op = make_operate_objective(gunner)
-local flak_pt = { character = gunner, objective = flak_op, PreventExecution = false }
+local flak_pt = { character = gunner.clone(9003), objective = flak_op, PreventExecution = false }
 clock = 13.0
 prime_gunner_scan(flak_comp)
 printed = {}
@@ -1215,7 +1256,7 @@ eq("flak picked explosive box", constructed_moves[3].box, flak_exp_box)
 
 run_cmd({ "set", "4", "pulselaserammobox_emp" })
 local laser_op = make_operate_objective(gunner)
-local laser_pt = { character = gunner, objective = laser_op, PreventExecution = false }
+local laser_pt = { character = gunner.clone(9004), objective = laser_op, PreventExecution = false }
 clock = 14.0
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1227,7 +1268,7 @@ eq("pulse laser picked EMP box", constructed_moves[4].box, laser_emp_box)
 lines = run_cmd({ "set", "5", "nuclearshell" })
 check("railgun set notes multi-slot", has_line(lines, "multi-slot"), table.concat(lines, "|"))
 local rail_op = make_operate_objective(gunner)
-local rail_pt = { character = gunner, objective = rail_op, PreventExecution = false }
+local rail_pt = { character = gunner.clone(9005), objective = rail_op, PreventExecution = false }
 clock = 15.0
 get_items_calls = 0
 eq("railgun cap 6: returns 0 values", select("#", crew_patch.callback(rail_comp, rail_pt)), 0)
@@ -1238,7 +1279,7 @@ eq("railgun cap 6: no MoveItem built", #constructed_moves, 4)
 -- Self-loading turret (Behaviour 2: turretammosource + ItemContainer on turret itself).
 run_cmd({ "set", "6", "physicoriumammobox" })
 local self_op = make_operate_objective(gunner)
-local self_pt = { character = gunner, objective = self_op, PreventExecution = false }
+local self_pt = { character = gunner.clone(9006), objective = self_op, PreventExecution = false }
 clock = 16.0
 prime_gunner_scan(self_comp)
 printed = {}
@@ -1249,8 +1290,7 @@ eq("self-loading turret targetContainer is self_container", constructed_moves[5]
 eq("self-loading turret skips box #403 reserved by coilgun and picks #402", constructed_moves[5].box, phys_box_far)
 
 -- Behaviour 7: one swap objective per turret at a time.
-local coil_op_second = make_operate_objective(gunner)
-local pt_dup = { character = gunner, objective = coil_op_second, PreventExecution = false }
+local pt_dup = { character = gunner, objective = coil_op, PreventExecution = false }
 clock = 16.5
 eq("pending swap blocks second objective on coilgun",
     select("#", crew_patch.callback(coil_comp, pt_dup)), 0)
@@ -1288,13 +1328,15 @@ check("abandon logged",
 check("back-off logged", has_line(printed, "[TurretAmmoOrders] back-off: Chaingun"), table.concat(printed, "|"))
 -- During 30 s back-off (21..51), chaingun gets no new objective.
 clock = 40.0
-local pt_bo = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+local pt_bo = { character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false }
 eq("during back-off: returns 0 values", select("#", crew_patch.callback(chain_comp, pt_bo)), 0)
 eq("during back-off: still 5 MoveItems", #constructed_moves, 5)
 -- After 30 s back-off expires (at 51.0), chaingun swaps again and skips excluded shred_box (#407) for shred_box_2.
 clock = 51.0
 prime_gunner_scan(chain_comp)
-local pt_after_bo = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+local pt_after_bo = {
+    character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false,
+}
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
 eq("after back-off expires: swaps again", crew_patch.callback(chain_comp, pt_after_bo), false)
@@ -1745,7 +1787,7 @@ do
     mv_pending.IsCompleted = true
     clock = 190.2
     local pt_pending_frame = {
-        character = gunner, objective = make_operate_objective(gunner), PreventExecution = false,
+        character = gunner, objective = pt_pending_start.objective, PreventExecution = false,
     }
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
@@ -1855,7 +1897,9 @@ do
     crew_patch.callback(coil_comp, { character = gunner, objective = busy_res, PreventExecution = false })
     -- Cache for turret 1 now holds phys_box_near (#403). Turret 6 starts a swap and reserves #403.
     clock = 230.2
-    local pt_res_other = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
+    local pt_res_other = {
+        character = gunner.clone(9006), objective = make_operate_objective(gunner), PreventExecution = false,
+    }
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     local res_other_ret = crew_patch.callback(self_comp, pt_res_other)
@@ -2060,6 +2104,296 @@ do
         think_hook()
         print = real_print
         eq("never-live parent stays pending", mv_never.Abandon, false)
+        round_end_hook()
+
+        ;(function()
+        -- N5: the order is given again while the swap runs (seen in game with KAIO on 2026-12-15). As in the game, a
+        -- new order replaces the old one at once, but the bot runs the old objective until its next sort.
+        local order = nil
+        mgr.IsOrder = function(o) return o == order end
+        local function operate(comp)
+            local op = make_operate_objective(gunner)
+            op.Component = comp
+            return op
+        end
+        local function sort() rawset(mgr, "CurrentObjective", order) end
+        local function quietly(fn, ...)
+            printed = {}
+            print = function(line) printed[#printed + 1] = tostring(line) end
+            local ret = fn(...)
+            print = real_print
+            -- MoonSharp keeps "no value" apart from nil.
+            if ret == nil then return nil end
+            return ret
+        end
+        local function gunner_tick(comp, op)
+            return quietly(crew_patch.callback, comp, { character = gunner, objective = op, PreventExecution = false })
+        end
+        local function poll(at)
+            clock = at
+            quietly(think_hook)
+        end
+        -- early: the order is already given again when the swap begins on the old objective.
+        local function start_swap(at, early)
+            clock = at
+            prime_gunner_scan(coil_comp)
+            local op = operate(coil_comp)
+            order = op
+            sort()
+            if early then
+                order = operate(coil_comp)
+            end
+            eq("N5: swap starts at " .. at, gunner_tick(coil_comp, op), false)
+            return op, constructed_moves[#constructed_moves]
+        end
+        local function carried_over(label, mv_old, op_new)
+            local mv_new = constructed_moves[#constructed_moves]
+            check(label .. ": a new move is made", mv_new ~= mv_old)
+            eq(label .. ": the old move is dead", mv_old.Abandon, true)
+            eq(label .. ": the box in hand is not dropped", mv_old.DropIfFails, false)
+            eq(label .. ": the same box goes on", mv_new.box, mv_old.box)
+            eq(label .. ": it runs before the walk to the gun", op_new.SubObjectives[1], mv_new)
+            check(label .. ": logged, and not as abandoned",
+                has_line(printed, "swap goes on under a new order: Coilgun")
+                and not has_line(printed, "abandoned") and not has_line(printed, "back-off:"),
+                table.concat(printed, "|"))
+            return mv_new
+        end
+
+        for _, early in ipairs({ true, false }) do
+            local label = early and "N5 order replaced before the swap" or "N5 order replaced during the swap"
+            local base = early and 540.0 or 570.0
+            local op_old, mv_1 = start_swap(base, early)
+            poll(base + 1.5)
+            eq(label .. ": the swap runs", mv_1.Abandon, false)
+            if not early then
+                order = operate(coil_comp)
+            end
+            poll(base + 3.0)
+            eq(label .. ": left alone until the bot has changed over", mv_1.Abandon, false)
+            eq(label .. ": the old objective starts no second swap", gunner_tick(coil_comp, op_old), nil)
+            sort()
+            order.SubObjectives = { { Identifier = { Value = "go to" } } }
+            poll(base + 4.5)
+            local mv_2 = carried_over(label, mv_1, order)
+            -- KAIO gives the order again and again: the swap goes on each time.
+            order = operate(coil_comp)
+            poll(base + 6.0)
+            eq(label .. ": second new order, left alone at first", mv_2.Abandon, false)
+            sort()
+            poll(base + 7.5)
+            local mv_3 = carried_over(label .. ", again", mv_2, order)
+            poll(base + 9.0)
+            eq(label .. ": then it stays with that order", constructed_moves[#constructed_moves], mv_3)
+            eq(label .. ": one swap only", gunner_tick(coil_comp, order), nil)
+            poll(base + 61.0)
+            check(label .. ": the 60 s limit counts from the first start", has_line(printed, "timeout 60 s"),
+                table.concat(printed, "|"))
+            round_end_hook()
+        end
+
+        -- The bot is at the gun before the poll sees the new order.
+        local _, mv_hook = start_swap(640.0)
+        order = operate(coil_comp)
+        sort()
+        clock = 640.2
+        eq("N5: the gun is not worked in the tick the swap moves over", gunner_tick(coil_comp, order), false)
+        carried_over("N5 at the gun", mv_hook, order)
+        round_end_hook()
+
+        -- The same when the bot's current objective cannot be read.
+        local _, mv_blind = start_swap(650.0)
+        rawset(mgr, "IsOrder", function() return true end)
+        rawset(mgr, "CurrentObjective", nil)
+        local op_blind = operate(coil_comp)
+        eq("N5: current objective unreadable, at the gun", gunner_tick(coil_comp, op_blind), false)
+        carried_over("N5 unreadable", mv_blind, op_blind)
+        mgr.IsOrder = function(o) return o == order end
+        round_end_hook()
+
+        -- The box is gone, empty, ignored or in someone else's hands: the swap starts over with another one.
+        local cases = {
+            { "empty", function() phys_box_near.Condition = 0 end, "box gone or empty" },
+            { "removed", function() phys_box_near.Removed = true end, "box gone or empty" },
+            { "ignored", function() phys_box_near._ignored_by_ai = true end, "box ignored by the bot" },
+            { "no loader", function() coil_turret.linkedTo = {} end, "no usable loader" },
+            { "taken", function() phys_box_near.ParentInventory = { Owner = gunner.clone(9012) } end,
+                "box taken by someone else" },
+            { "construct", function() constructed_moves.fail = true end, "could not build the move: " },
+        }
+        for i, case in ipairs(cases) do
+            local at = 650.0 + i * 10
+            local _, mv_bad = start_swap(at)
+            local saved_condition, saved_parent = phys_box_near.Condition, phys_box_near.ParentInventory
+            order = operate(coil_comp)
+            sort()
+            local saved_links = coil_turret.linkedTo
+            case[2]()
+            poll(at + 1.5)
+            constructed_moves.fail = nil
+            coil_turret.linkedTo = saved_links
+            eq("N5 " .. case[1] .. ": the swap ends", mv_bad.Abandon, true)
+            check("N5 " .. case[1] .. ": logged with the reason",
+                has_line(printed, "swap abandoned (new order, " .. case[3])
+                and not has_line(printed, "back-off:"), table.concat(printed, "|"))
+            check("N5 " .. case[1] .. ": the box is let go", mv_bad.DropIfFails ~= false)
+            phys_box_near.Condition, phys_box_near.Removed = saved_condition, false
+            phys_box_near._ignored_by_ai, phys_box_near.ParentInventory = false, saved_parent
+            round_end_hook()
+        end
+
+        -- The new order is for something else: the gun is free for another gunner, also when the swap began on an
+        -- objective that was already replaced.
+        for i, early in ipairs({ true, false }) do
+            for j, new_order in ipairs({ operate(chain_comp), make_operate_objective(gunner) }) do
+                local at = 700.0 + i * 20 + j * 5
+                local _, mv_moved = start_swap(at, early)
+                order = new_order
+                sort()
+                poll(at + 1.5)
+                eq("N5: an order for something else ends the swap", mv_moved.Abandon, true)
+                check("N5: and the box in hand is let go", mv_moved.DropIfFails ~= false)
+                eq("N5: nothing is added to that order", #new_order.SubObjectives, 0)
+                round_end_hook()
+            end
+        end
+        local _, mv_chain = start_swap(760.0)
+        order = operate(chain_comp)
+        sort()
+        gunner_tick(chain_comp, order)
+        eq("N5: the same at the other gun", mv_chain.Abandon, true)
+        check("N5: logged as interrupted", has_line(printed, "swap abandoned (interrupted): Coilgun"),
+            table.concat(printed, "|"))
+        eq("N5: another gunner can swap the first gun right away", crew_patch.callback(coil_comp, {
+            character = gunner.clone(9011), objective = operate(coil_comp), PreventExecution = false,
+        }), false)
+        local mv_other = constructed_moves[#constructed_moves]
+        gunner_tick(coil_comp, operate(coil_comp))
+        eq("N5: another bot at the gun does not end a running swap", mv_other.Abandon, false)
+        round_end_hook()
+
+        -- Two standing orders, and the bot turns to the other gun.
+        local op_first, mv_both = start_swap(761.0)
+        order = operate(chain_comp)
+        mgr.IsOrder = function(o) return o == order or o == op_first end
+        sort()
+        gunner_tick(chain_comp, order)
+        eq("N5: the second order's gun ends the swap", mv_both.Abandon, true)
+        check("N5: logged as another gun", has_line(printed, "swap abandoned (new order, another gun): Coilgun"),
+            table.concat(printed, "|"))
+        mgr.IsOrder = function(o) return o == order end
+        round_end_hook()
+
+        -- Choosing another type in the moment after a new order, before the bot has changed over: abandoning the move
+        -- there would make the old objective dismiss the new order.
+        local _, mv_set = start_swap(762.0)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        check("N5: the swap is off when the type changes", has_line(printed, "swap abandoned (set)"),
+            table.concat(printed, "|"))
+        eq("N5: the move of a replaced order that still runs is not abandoned", mv_set.Abandon, false)
+        poll(762.2)
+        eq("N5: not before the bot has changed over", mv_set.Abandon, false)
+        sort()
+        poll(762.3)
+        eq("N5: but right after", mv_set.Abandon, true)
+        check("N5: so the box is let go", mv_set.DropIfFails ~= false)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+        local _, mv_set_dead = start_swap(762.5)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        gunner.IsDead = true
+        poll(762.6)
+        gunner.IsDead = false
+        eq("N5: a dead bot's move does not wait", mv_set_dead.Abandon, true)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+
+        -- The same box is claimed again before the old move is gone.
+        local _, mv_claimed = start_swap(763.0)
+        order = operate(coil_comp)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        sort()
+        eq("N5: the swap starts again", gunner_tick(coil_comp, order), false)
+        eq("N5: for the same box", constructed_moves[#constructed_moves].box, mv_claimed.box)
+        poll(763.2)
+        eq("N5: the old move goes", mv_claimed.Abandon, true)
+        eq("N5: and leaves the box to the new one", mv_claimed.DropIfFails, false)
+        eq("N5: which goes on", constructed_moves[#constructed_moves].Abandon, false)
+        round_end_hook()
+        local _, mv_set_live = start_swap(765.0)
+        quietly(run_cmd, { "set", "1", "coilgunammobox" })
+        eq("N5: under a standing order it is", mv_set_live.Abandon, true)
+        quietly(run_cmd, { "set", "1", "physicoriumammobox" })
+        round_end_hook()
+
+        -- A bot that died does not take the swap along, and the old box is stored only when it is usable.
+        local _, mv_dead = start_swap(767.0)
+        order = operate(coil_comp)
+        sort()
+        gunner.IsDead = true
+        poll(768.5)
+        gunner.IsDead = false
+        check("N5: a dead bot's swap is not carried over", mv_dead.Abandon == true
+            and constructed_moves[#constructed_moves] == mv_dead)
+        round_end_hook()
+        local contained_saved = coil_loader.ContainedItems
+        for _, condition in ipairs({ 0, 60 }) do
+            local _, mv_store = start_swap(768.0 + condition / 100)
+            local old_box = make_ammo_box(398, "coilgunammobox", condition, main_sub, 10, 0)
+            old_box.Container = coil_loader
+            coil_loader.ContainedItems = { old_box }
+            order = operate(coil_comp)
+            sort()
+            gunner_tick(coil_comp, order)
+            check("N5: moved over", constructed_moves[#constructed_moves] ~= mv_store)
+            eq("N5: old box stored at condition " .. condition,
+                constructed_moves[#constructed_moves].StoreRemovedItems, condition > 0)
+            coil_loader.ContainedItems = contained_saved
+            round_end_hook()
+        end
+
+        -- An emergency (find safety) takes over for a while: the order still stands, so the swap waits.
+        local _, mv_safety = start_swap(770.0)
+        rawset(mgr, "CurrentObjective", make_operate_objective(gunner))
+        poll(771.5)
+        eq("N5: an emergency does not end the swap", mv_safety.Abandon, false)
+        round_end_hook()
+
+        -- A swap that lost its place in the objective the bot still runs is not carried over.
+        local op_lost, mv_lost = start_swap(780.0)
+        op_lost.SubObjectives = {}
+        poll(781.5)
+        check("N5: a move the game dropped is released", mv_lost.Abandon == true
+            and has_line(printed, "swap abandoned (interrupted)"), table.concat(printed, "|"))
+        round_end_hook()
+
+        -- Send puts its swap beside the gunner's order, so the bot may work the gun once more before it goes.
+        clock = 790.0
+        run_cmd({ "send", "Bob", "Security", "1" })
+        local bob_added = helper_bot.AIController.ObjectiveManager.added
+        local mv_sent = bob_added[#bob_added]
+        crew_patch.callback(coil_comp, {
+            character = helper_bot, objective = make_operate_objective(helper_bot), PreventExecution = false,
+        })
+        eq("N5: a sent bot still at the gun keeps its swap", mv_sent.Abandon, false)
+        round_end_hook()
+
+        -- A swap that finished just before the new order counts as finished.
+        local _, mv_done = start_swap(800.0)
+        local contained_before = coil_loader.ContainedItems
+        coil_loader.ContainedItems = { phys_box_near }
+        mv_done.IsCompleted = true
+        order = operate(coil_comp)
+        sort()
+        gunner_tick(coil_comp, order)
+        check("N5: a finished swap is logged as completed", has_line(printed, "swap completed: Coilgun")
+            and not has_line(printed, "abandoned") and not has_line(printed, "goes on"), table.concat(printed, "|"))
+        coil_loader.ContainedItems = contained_before
+        rawset(mgr, "CurrentObjective", nil)
+        end)()
         mgr.IsOrder, mgr.Objectives = saved_is_order, saved_objectives
         round_end_hook()
     end
@@ -2240,7 +2574,7 @@ do
     local mv_shuttle = constructed_moves[#constructed_moves]
     eq("removed-turret candidate starts swap before removal",
         crew_patch.callback(removed_comp, {
-            character = gunner, objective = make_operate_objective(gunner), PreventExecution = false,
+            character = gunner.clone(9021), objective = make_operate_objective(gunner), PreventExecution = false,
         }), false)
     local mv_removed = constructed_moves[#constructed_moves]
     print = real_print
@@ -2365,6 +2699,7 @@ do
     lines = run_cmd({ "send", "Bob", "1" })
     check("J1: a silently dropped objective is reported",
         has_line(lines, "the bot did not get the objective"), table.concat(lines, "|"))
+    eq("J1: a dropped objective is abandoned", constructed_moves[#constructed_moves].Abandon, true)
     helper_bot.AIController.ObjectiveManager = saved_j1_mgr
     -- J1: a list type another mod already registered stays registered.
     registered_types[OBJECTIVE_LIST_TYPE] = true
@@ -2392,6 +2727,102 @@ do
     lines = run_cmd({ "status" })
     check("failed add leaves no pending entry",
         has_line(lines, "pending swaps: none"), table.concat(lines, "\n"))
+
+    -- L8a: list that never gets Add -> exact message, no swap start, type unregistered.
+    helper_bot.AIController.ObjectiveManager = { Objectives = {} }
+    registered_types[OBJECTIVE_LIST_TYPE] = nil
+    local ok_no_add, msg_no_add = TurretAmmoOrders.send("Bob", 1)
+    eq("L8a: send with list without Add refused", ok_no_add, false)
+    eq("L8a: exact message when list cannot be changed",
+        msg_no_add, "could not add objective to Bob Security: the bot's objective list cannot be changed")
+    eq("L8a: list type unregistered after no-Add failure", registered_types[OBJECTIVE_LIST_TYPE], nil)
+    lines = run_cmd({ "status" })
+    check("L8a: no-Add failure starts no swap",
+        has_line(lines, "pending swaps: none"), table.concat(lines, "\n"))
+
+    -- L3: Objectives unreadable after Add -> fail closed ("could not confirm the bot got the objective");
+    -- is_pending_attached keeps its fail-open behaviour.
+    local l3_added = false
+    helper_bot.AIController.ObjectiveManager = setmetatable({}, {
+        __index = function(_, key)
+            if key == "Objectives" then
+                if l3_added then
+                    -- Non-iterable throwing function -> to_list_checked returns ok = false.
+                    return function() error("post-add iter boom") end
+                end
+                return setmetatable({}, {
+                    __index = {
+                        Add = function() l3_added = true end,
+                    },
+                })
+            end
+            return nil
+        end,
+    })
+    local ok_l3_iter, msg_l3_iter = TurretAmmoOrders.send("Bob", 1)
+    eq("L3: non-iterable Objectives after Add refused", ok_l3_iter, false)
+    eq("L3: exact message on non-iterable Objectives after Add",
+        msg_l3_iter, "could not add objective to Bob Security: could not confirm the bot got the objective")
+    eq("L3: the objective added before the failed check is abandoned",
+        constructed_moves[#constructed_moves].Abandon, true)
+    lines = run_cmd({ "status" })
+    check("L3: unreadable post-add starts no swap",
+        has_line(lines, "pending swaps: none"), table.concat(lines, "\n"))
+
+    -- L3: Objectives property throwing on confirmation read after Add -> same fail-closed message.
+    local l3_throw_added = false
+    helper_bot.AIController.ObjectiveManager = setmetatable({}, {
+        __index = function(_, key)
+            if key == "Objectives" then
+                if l3_throw_added then
+                    error("post-add read boom")
+                end
+                return setmetatable({}, {
+                    __index = {
+                        Add = function() l3_throw_added = true end,
+                    },
+                })
+            end
+            return nil
+        end,
+    })
+    local ok_l3_read, msg_l3_read = TurretAmmoOrders.send("Bob", 1)
+    eq("L3: throwing Objectives read after Add refused", ok_l3_read, false)
+    eq("L3: exact message on throwing Objectives read after Add",
+        msg_l3_read, "could not add objective to Bob Security: could not confirm the bot got the objective")
+    eq("L3: the objective added before the throwing read is abandoned",
+        constructed_moves[#constructed_moves].Abandon, true)
+
+    -- L3: is_pending_attached keeps its fail-open behaviour when Objectives becomes unreadable during poll.
+    local l3_live_list = {}
+    local l3_break_poll = false
+    helper_bot.AIController.ObjectiveManager = setmetatable({}, {
+        __index = function(_, key)
+            if key == "Objectives" then
+                if l3_break_poll then
+                    return function() error("poll iter boom") end
+                end
+                return setmetatable(l3_live_list, {
+                    __index = { Add = function(obj) l3_live_list[#l3_live_list + 1] = obj end },
+                })
+            end
+            return nil
+        end,
+    })
+    print = function() end
+    local ok_l3_start = TurretAmmoOrders.send("Bob", 1)
+    print = real_print
+    eq("L3 setup: send started cleanly before breaking poll read", ok_l3_start, true)
+    l3_break_poll = true
+    clock = clock + 2.0
+    lines = run_cmd({ "status" })
+    check("L3: is_pending_attached stays fail-open on unreadable Objectives during poll",
+        not has_line(lines, "pending swaps: none"), table.concat(lines, "\n"))
+    print = function() end
+    round_end_hook()
+    print = real_print
+    helper_bot.AIController.ObjectiveManager = saved_j1_mgr
+    saved_j1_mgr.Objectives = {}
 
     -- Disabled for round refuses send.
     clock = 590.0
@@ -2939,14 +3370,38 @@ do
     check("reload starts with empty events", has_line(printed, "events: none"), table.concat(printed, "\n"))
 end
 
--- Registration failure: logs one line and stops further registrations.
+-- Registration failure: swaps stay off, but the command and the API work and say what failed.
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub, fail_patch = true })
 load_autorun()
-eq("patch registration failure: prints one line", #printed, 1)
-check("patch registration failure: names crew_ai_operate and says mod is off",
-    has_line(printed, "could not register crew_ai_operate") and has_line(printed, "mod is off"),
+eq("patch registration failure: prints the failure and the load line", #printed, 2)
+check("patch registration failure: names crew_ai_operate and says swaps are off",
+    has_line(printed, "could not register crew_ai_operate") and has_line(printed, "; bot swaps are off")
+    and has_line(printed, "), bot swaps are off"),
     table.concat(printed, "|"))
 eq("patch registration failure: think hook never registered", hook_adds["think/turretammo.think"], nil)
+check("patch registration failure: clean-up hooks still registered",
+    hook_adds["stop/turretammo.stop"] ~= nil and hook_adds["roundEnd/turretammo.roundend"] ~= nil)
+;(function()
+    local function status_text()
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        commands["turretammo"].fn({ "status" })
+        print = real_print
+        return table.concat(printed, "|")
+    end
+    local text = status_text()
+    check("patch registration failure: status shows what failed", string.find(text, "(disabled)", 1, true) ~= nil
+        and string.find(text, "crew_ai_operate=FAILED: ", 1, true) ~= nil, text)
+    eq("patch registration failure: the API is there for the panel", type(TurretAmmoOrders), "table")
+    local ok_send, msg_send = TurretAmmoOrders.send("Artie", 1)
+    eq("patch registration failure: Send is refused", tostring(ok_send) .. " " .. tostring(msg_send),
+        "false mod behaviour is disabled for this round")
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
+    print = real_print
+    check("patch registration failure: swaps stay off after a round end",
+        string.find(status_text(), "(disabled)", 1, true) ~= nil)
+end)()
 
 -- require failure: logs one line and registers nothing.
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
@@ -3106,87 +3561,92 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     }
 
     local rows = panel_model.build_rows(sample_list_data)
-    eq("U2: build_rows preserves turret count and order", #rows, 6)
-    eq("U2: row 1 header", rows[1].header_text, "[1] Coilgun | manned: Bob | swapping: Bob")
-    eq("U2: row 1 loader state shows real display name and pct",
-        rows[1].loader_state, "loaded: Coilgun Ammunition Box 80%")
-    eq("U2: row 1 choice text shows real display name",
-        rows[1].choice_text, "Physicorium Coilgun Ammunition Box")
-    eq("U2: row 1 manned shows bot name", rows[1].manned_text, "Bob")
-    eq("U2: row 1 swap state shows pending bot", rows[1].swap_state, "swapping: Bob")
-    check("U2: row 1 detail combines loader and choice",
-        rows[1].detail_text == "loaded: Coilgun Ammunition Box 80% | choice: Physicorium Coilgun Ammunition Box",
-        rows[1].detail_text)
+    -- M1: Turret Hardpoint (no loader) is filtered out; 5 rows remain, preserving original console indexes.
+    eq("M1: build_rows filters out no-loader hardpoint (5 of 6 shown)", #rows, 5)
+    eq("M1/M2: row 1 display_name", rows[1].display_name, "Coilgun")
+    eq("M2: row 1 name_tooltip carries console index", rows[1].name_tooltip, "console index 1")
+    eq("M3: row 1 crew_text shows bot name", rows[1].crew_text, "Bob")
+    eq("M8: row 1 status_text shows swap running",
+        rows[1].status_text, "Bob is swapping to Physicorium Coilgun Ammunition Box")
+    eq("M8: row 1 status_color is orange", rows[1].status_color, "orange")
 
-    -- U3: Coilgun has 3 buttons; chosen button marked with "* " and is_chosen=true.
-    eq("U3: coilgun show_buttons", rows[1].show_buttons, true)
-    eq("Q11: unused is_single_slot removed", rows[1].is_single_slot, nil)
-    eq("Q11: unused is_multi_slot removed", rows[1].is_multi_slot, nil)
-    eq("Q11: unused show_clear removed", rows[1].show_clear, nil)
-    eq("U3: coilgun ammo button count", #rows[1].ammo_buttons, 3)
-    eq("U3: coilgun btn 1 label", rows[1].ammo_buttons[1].label, "Coilgun Ammunition Box x3")
-    eq("U3: coilgun btn 1 not chosen", rows[1].ammo_buttons[1].is_chosen, false)
-    eq("U3: coilgun btn 2 label", rows[1].ammo_buttons[2].label, "Explosive Coilgun Ammunition Box x1")
-    eq("U3: coilgun btn 3 chosen label", rows[1].ammo_buttons[3].label, "* Physicorium Coilgun Ammunition Box x2")
-    eq("U3: coilgun btn 3 is_chosen", rows[1].ammo_buttons[3].is_chosen, true)
-    eq("U3: coilgun clear enabled", rows[1].clear_enabled, true)
+    -- M4/M6/M7: Coilgun has 3 tiles; chosen tile marked is_chosen with Clear tooltip, loaded tile has 80% bar.
+    eq("M4: coilgun show_tiles", rows[1].show_tiles, true)
+    eq("M4: coilgun tile count", #rows[1].tiles, 3)
+    eq("M4: coilgun tile 1 count_text", rows[1].tiles[1].count_text, "x3")
+    eq("M4: coilgun tile 1 tooltip", rows[1].tiles[1].tooltip, "Coilgun Ammunition Box")
+    eq("M4: coilgun tile 1 not chosen", rows[1].tiles[1].is_chosen, false)
+    eq("M7: coilgun tile 1 is_loaded", rows[1].tiles[1].is_loaded, true)
+    eq("M7: coilgun tile 1 loaded_pct", rows[1].tiles[1].loaded_pct, 80)
+    eq("M4: coilgun tile 1 not dimmed", rows[1].tiles[1].is_dimmed, false)
+    eq("M4: coilgun tile 2 count_text", rows[1].tiles[2].count_text, "x1")
+    eq("M6: coilgun tile 3 is_chosen", rows[1].tiles[3].is_chosen, true)
+    eq("M6: coilgun tile 3 chosen tooltip adds Click again to clear",
+        rows[1].tiles[3].tooltip, "Physicorium Coilgun Ammunition Box\nClick again to clear")
     -- U4: bot-manned turret never offers Send.
     eq("U4: bot-manned coilgun does NOT offer Send", rows[1].show_send, false)
 
-    -- [2] Chaingun: chosen type at x0 still shown marked; back-off formatted; unmanned offers Send.
-    eq("U2: chaingun swap text shows paused seconds", rows[2].swap_state, "paused 25 s")
-    eq("U2: chaingun manned text unmanned", rows[2].manned_text, "unmanned")
-    eq("U3: chaingun includes chosen x0 button plus 2 aboard", #rows[2].ammo_buttons, 3)
+    -- [2] Chaingun: chosen type at x0 still shown and dimmed; back-off formatted; M8: x0 aboard hides Send.
+    eq("M8: chaingun status shows Retrying in 25 s", rows[2].status_text, "Retrying in 25 s")
+    eq("M8: chaingun status color orange", rows[2].status_color, "orange")
+    eq("M3: chaingun crew_text Unmanned", rows[2].crew_text, "Unmanned")
+    eq("M4: chaingun includes chosen x0 tile plus 2 aboard", #rows[2].tiles, 3)
     local found_x0 = false
-    for _, b in ipairs(rows[2].ammo_buttons) do
+    for _, b in ipairs(rows[2].tiles) do
         if b.identifier == "chaingunammoboxphysicorium" then
             found_x0 = true
-            eq("U3: chosen x0 button label", b.label, "* Physicorium Chaingun Ammunition Box x0")
-            eq("U3: chosen x0 button is_chosen", b.is_chosen, true)
-            eq("U3: chosen x0 button count", b.count, 0)
+            eq("M4: chosen x0 tile count_text", b.count_text, "x0")
+            eq("M6: chosen x0 tile is_chosen", b.is_chosen, true)
+            eq("M4: chosen x0 tile count", b.count, 0)
+            eq("M4: chosen x0 non-loaded tile is dimmed", b.is_dimmed, true)
         end
     end
-    check("U3: chosen x0 button present", found_x0)
-    eq("U4: unmanned mismatched chaingun offers Send", rows[2].show_send, true)
+    check("M4: chosen x0 tile present", found_x0)
+    eq("M8: unmanned chaingun with 0 spare aboard does NOT offer Send", rows[2].show_send, false)
+
+    -- [3] Flak Cannon: player-manned mismatched with spare aboard offers Send; loaded type included even at x0 spare!
+    eq("M3: flak crew_text You / a player", rows[3].crew_text, "You / a player")
+    eq("M8: flak status Send a bot", rows[3].status_text, "Send a bot: Explosive Flak Shells Box")
+    eq("M8: flak status color orange", rows[3].status_color, "orange")
+    eq("M4: flak includes loaded type even at x0 spare (3 tiles)", #rows[3].tiles, 3)
+    local found_loaded_x0 = false
+    for _, b in ipairs(rows[3].tiles) do
+        if b.identifier == "flakcannonammobox" then
+            found_loaded_x0 = true
+            eq("M4: loaded x0 tile count_text", b.count_text, "x0")
+            eq("M7: loaded x0 tile is_loaded", b.is_loaded, true)
+            eq("M7: loaded x0 tile loaded_pct", b.loaded_pct, 90)
+            eq("M4: loaded x0 tile is NOT dimmed", b.is_dimmed, false)
+        end
+    end
+    check("M4: loaded x0 tile present on Flak Cannon", found_loaded_x0)
+    eq("U4/M8: player-manned mismatched flak with spare aboard offers Send", rows[3].show_send, true)
     local bot_labels = {}
-    for i, b in ipairs(rows[2].send_bots) do
+    for i, b in ipairs(rows[3].send_bots) do
         bot_labels[i] = b.label
     end
     eq("U4/Q8: send bots trimmed and sorted case-insensitively", table.concat(bot_labels, ","), "alice,Bob,Zara")
     eq("Q8: send bot ids preserved",
-        tostring(rows[2].send_bots[1].id) .. "," .. tostring(rows[2].send_bots[2].id)
-        .. "," .. tostring(rows[2].send_bots[3].id),
+        tostring(rows[3].send_bots[1].id) .. "," .. tostring(rows[3].send_bots[2].id)
+        .. "," .. tostring(rows[3].send_bots[3].id),
         "10,20,30")
-    eq("Q7: send disabled while row is backed off (paused 25 s)", rows[2].send_enabled, false)
+    eq("Q7: send enabled when bots exist and idle", rows[3].send_enabled, true)
 
-    -- [3] Flak Cannon: player-manned mismatched turret offers Send (enabled when swap_state blank).
-    eq("U2: flak manned text player", rows[3].manned_text, "player")
-    eq("U2: flak loader text", rows[3].loader_state, "loaded: Spreader Flak Shells Box 90%")
-    eq("U2: flak swap text empty when idle", rows[3].swap_state, "")
-    eq("U4: player-manned mismatched flak offers Send", rows[3].show_send, true)
-    eq("Q7: send enabled when bots exist and swap_state is blank", rows[3].send_enabled, true)
-
-    -- [4] Pulse Laser: empty loader, no wanted -> Clear disabled, Send NOT offered.
-    eq("U2: pulse laser empty loader text", rows[4].loader_state, "empty")
-    eq("U2: pulse laser choice text none", rows[4].choice_text, "none")
-    eq("U3: pulse laser show_buttons true", rows[4].show_buttons, true)
-    eq("U3: pulse laser clear disabled when no want", rows[4].clear_enabled, false)
+    -- [4] Pulse Laser: empty loader, no wanted -> "No choice: bots reload as usual", Send NOT offered.
+    eq("M8: pulse laser no choice status", rows[4].status_text, "No choice: bots reload as usual")
+    eq("M8: pulse laser no choice color grey", rows[4].status_color, "grey")
+    eq("M4: pulse laser show_tiles true", rows[4].show_tiles, true)
     eq("U4: unmanned pulse laser with no want does NOT offer Send", rows[4].show_send, false)
 
-    -- [5] Railgun: multi-slot shows "multi-slot: not yet" with NO buttons, NO Clear, NO Send.
-    eq("U2: railgun multi-slot loader text", rows[5].loader_state, "multi-slot: not yet")
-    eq("U3: railgun show_buttons false", rows[5].show_buttons, false)
-    eq("U3: railgun zero ammo buttons", #rows[5].ammo_buttons, 0)
-    eq("U3: railgun clear disabled", rows[5].clear_enabled, false)
+    -- [5] Railgun: multi-slot keeps row with M1 message and NO tiles, NO Send.
+    eq("M1: railgun index preserved as 5", rows[5].index, 5)
+    eq("M1: railgun is_multi_slot true", rows[5].is_multi_slot, true)
+    eq("M1: railgun multi-slot status text", rows[5].status_text, "Multi-slot loader: not supported yet")
+    eq("M1: railgun show_tiles false", rows[5].show_tiles, false)
+    eq("M1: railgun zero tiles", #rows[5].tiles, 0)
     eq("U4: railgun show_send false", rows[5].show_send, false)
 
-    -- [6] Turret Hardpoint: no loader -> "no loader", NO buttons, NO Clear, NO Send.
-    eq("U2: hardpoint no loader text", rows[6].loader_state, "no loader")
-    eq("U3: hardpoint show_buttons false", rows[6].show_buttons, false)
-    eq("U3: hardpoint zero ammo buttons", #rows[6].ammo_buttons, 0)
-    eq("U4: hardpoint show_send false", rows[6].show_send, false)
-
-    -- U4 extra cases: already loaded (cond > 0) does NOT offer Send; loaded with cond == 0 DOES offer Send.
+    -- U4/M8 extra cases: already loaded (cond > 0) does NOT offer Send; loaded with cond == 0 DOES offer Send.
     local already_loaded_entry = {
         index = 3, turret_id = 103, turret_name = "Flak Cannon", loader_name = "Flak Cannon Loader",
         capacity = 1,
@@ -3197,14 +3657,17 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
         aboard = {}, manned_by = { kind = "player" },
     }
     local bob_list = { { id = 20, name = "Bob", label = "Bob" } }
-    eq("U4: player-manned already-loaded turret does NOT offer Send",
-        panel_model.build_row(already_loaded_entry, bob_list).show_send, false)
+    local already_row = panel_model.build_row(already_loaded_entry, bob_list)
+    eq("U4: player-manned already-loaded turret does NOT offer Send", already_row.show_send, false)
+    eq("M8: already-loaded status text Ready", already_row.status_text, "Ready: Explosive Flak Shells Box")
+    eq("M8: already-loaded status color green", already_row.status_color, "green")
 
     local depleted_loaded_entry = {
         index = 4, turret_id = 104, turret_name = "Pulse Laser", loader_name = "Pulse Laser Loader",
         capacity = 1,
         contained = { { identifier = "pulselaserammobox", condition = 0 } },
         loaded_id = "pulselaserammobox", loaded_name = "Pulse Laser Fuel Box",
+        loaded_condition = 0,
         loaded_condition_pct = 0,
         wanted = "pulselaserammobox", wanted_name = "Pulse Laser Fuel Box",
         aboard = { { identifier = "pulselaserammobox", name = "Pulse Laser Fuel Box", count = 1 } },
@@ -3215,7 +3678,7 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("U4: unmanned turret with zero bots still shows Send row disabled",
         panel_model.build_row(depleted_loaded_entry, {}).send_enabled, false)
 
-    -- Q7: unmanned mismatched row with an active pending swap disables Send.
+    -- Q7: unmanned mismatched row with spare aboard and an active pending swap disables Send.
     local swapping_unmanned = {
         index = 4, turret_id = 104, turret_name = "Pulse Laser", loader_name = "Pulse Laser Loader",
         capacity = 1,
@@ -3259,30 +3722,32 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("Q8: pick_selected_bot empty list returns nil", sel_i, nil)
     eq("Q8: pick_selected_bot empty list bot nil", sel_b, nil)
 
-    -- U5 & Q6 footer: last result line + disabled suffix + last 5 events.
-    local empty_footer = panel_model.build_footer("", {})
-    eq("U5: empty result text", empty_footer.result_text, "Result: -")
-    eq("U5: empty events text", empty_footer.events_text, "No recent events.")
-    local disabled_empty = panel_model.build_footer("", {}, nil, true)
-    eq("Q6: disabled footer on empty result",
-        disabled_empty.result_text, "Result: - | swap logic disabled this round")
-    local disabled_msg = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", {}, nil, true)
-    eq("Q6: disabled footer appends suffix",
-        disabled_msg.result_text, "Result: set [1] Coilgun -> physicoriumammobox | swap logic disabled this round")
+    -- M9 & Q6 one-line footer: last result or newest event when newer + disabled suffix.
+    local empty_footer = panel_model.build_footer("", {}, false, -1, 0)
+    eq("M9: empty footer text", empty_footer.text, "")
+    local disabled_empty = panel_model.build_footer("", {}, true, -1, 0)
+    eq("Q6/M9: disabled footer on empty result", disabled_empty.text, "swap logic disabled this round")
+    local disabled_msg = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", {}, true, 0, 0)
+    eq("Q6/M9: disabled footer appends suffix",
+        disabled_msg.text, "set [1] Coilgun -> physicoriumammobox | swap logic disabled this round")
 
-    local seven_events = {}
-    for i = 1, 7 do
-        seven_events[i] = { at = i * 1.0, kind = "start", message = "event " .. tostring(i) }
-    end
-    local full_footer = panel_model.build_footer("set [1] Coilgun -> physicoriumammobox", seven_events)
-    eq("U5: result text shows last action", full_footer.result_text, "Result: set [1] Coilgun -> physicoriumammobox")
-    eq("U5: footer caps to last 5 events", #full_footer.events, 5)
-    check("U5: footer drops oldest 2 events",
-        string.find(full_footer.events_text, "event 1", 1, true) == nil
-        and string.find(full_footer.events_text, "event 2", 1, true) == nil
-        and string.find(full_footer.events_text, "event 3", 1, true) ~= nil
-        and string.find(full_footer.events_text, "event 7", 1, true) ~= nil,
-        full_footer.events_text)
+    local two_events = {
+        { at = 1.0, kind = "start", message = "swap start: Coilgun" },
+        { at = 5.0, kind = "completed", message = "swap completed: Coilgun loaded physicoriumammobox" },
+    }
+    local result_newer = panel_model.build_footer(
+        "set [1] Coilgun -> physicoriumammobox", two_events, false, 2, 2
+    )
+    eq("M9: footer shows result when no newer event",
+        result_newer.text, "set [1] Coilgun -> physicoriumammobox")
+    local event_newer = panel_model.build_footer(
+        "set [1] Coilgun -> physicoriumammobox", two_events, false, 1, 2
+    )
+    eq("M9: footer shows newest event when strictly newer than result",
+        event_newer.text, "swap completed: Coilgun loaded physicoriumammobox")
+    local event_only = panel_model.build_footer("", two_events, false, -1, 2)
+    eq("M9: footer shows newest event when result is empty",
+        event_only.text, "swap completed: Coilgun loaded physicoriumammobox")
 end)()
 
 -- Part 4: shared TurretAmmoOrders API parity with console commands (U6) -----------------------
@@ -3367,7 +3832,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.2.2")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.1")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -3640,6 +4105,223 @@ end)()
         can_calls_a["coilgunammobox"], nil)
 end)()
 
+-- Strict GUI stub builder (verifies every member against baro-src; refuses unknown reads/writes).
+local STRICT_GUI_MEMBERS = {
+    Common = {
+        _kind = true, _style = true, _color = true, _font = true, _align = true, _wrap = true,
+        _horizontal = true, _child_anchor = true, _elem_count = true, _items = true, _scale_to_fit = true,
+        _last_add_args = true, _last_child_seq = true, _recalc_count = true, _recalc_seq = true,
+        RectTransform = true, Parent = true, Children = true,
+        CanBeFocused = true, Visible = true, Enabled = true, Selected = true,
+        Color = true, HoverColor = true, SelectedColor = true, PressedColor = true, DisabledColor = true,
+        OutlineColor = true, OutlineThickness = true, ToolTip = true, Font = true,
+        ClearChildren = true, RemoveChild = true, AddToGUIUpdateList = true,
+    },
+    Frame = {},
+    ListBoxContent = {},
+    LayoutGroup = {
+        IsHorizontal = true, Stretch = true, RelativeSpacing = true, AbsoluteSpacing = true,
+        ChildAnchor = true, NeedsToRecalculate = true, Recalculate = true,
+    },
+    TextBlock = {
+        Text = true, TextColor = true, HoverTextColor = true, PressedTextColor = true,
+        SelectedTextColor = true, HoverSelectedTextColor = true, DisabledTextColor = true,
+        Wrap = true, OverflowClip = true, Shadow = true, TextScale = true, Padding = true,
+        OverrideTextColor = true, SetTextPos = true, _laid_wrap = true, _laid_clip = true,
+    },
+    Button = {
+        Text = true, TextBlock = true, Frame = true,
+        TextColor = true, HoverTextColor = true, SelectedTextColor = true, DisabledTextColor = true,
+        OnClicked = true, CanBeSelected = true, PlaySoundOnSelect = true,
+    },
+    Image = {
+        Sprite = true, Scale = true, Rotation = true, SourceRect = true,
+        LoadAsynchronously = true, OverrideState = true,
+    },
+    ListBox = {
+        Content = true, ContentBackground = true, BarScroll = true, Spacing = true, Padding = true,
+        RecalculateChildren = true, UpdateScrollBarSize = true,
+    },
+    DropDown = {
+        Text = true, Button = true, ButtonEnabled = true, Dropped = true,
+        SelectedData = true, SelectedIndex = true, OnSelected = true,
+        AddItem = true, Select = true, SelectItem = true,
+    },
+}
+
+local STRICT_RT_MEMBERS = {
+    _owner = true, _rt = true, _size = true, _anchor = true,
+    Parent = true, RelativeSize = true, RelativeOffset = true, NonScaledSize = true,
+    MinSize = true, MaxSize = true, AbsoluteOffset = true, IsFixedSize = true,
+    Resize = true, RecalculateChildren = true,
+}
+
+local function make_strict_color(r, g, b, a)
+    local backing = { R = r, G = g, B = b, A = a ~= nil and a or 255 }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if backing[key] == nil then
+                error("unknown Color member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key)
+            error("Color member is read-only or unknown: " .. tostring(key), 2)
+        end,
+    })
+end
+
+local function make_strict_vector2(x, y)
+    local backing = { X = x, Y = y }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if key ~= "X" and key ~= "Y" then
+                error("unknown Vector2 member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if key ~= "X" and key ~= "Y" then
+                error("unknown Vector2 member: " .. tostring(key), 2)
+            end
+            backing[key] = val
+        end,
+    })
+end
+
+local function make_strict_rt(size, parent_rt, anchor, on_write)
+    local backing = {
+        _size = size,
+        _owner = parent_rt and parent_rt._owner or nil,
+        _anchor = anchor,
+        RelativeSize = size,
+        RelativeOffset = make_strict_vector2(0, 0),
+    }
+    return setmetatable({}, {
+        __index = function(_, key)
+            if not STRICT_RT_MEMBERS[key] then
+                error("unknown RectTransform member: " .. tostring(key), 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if not STRICT_RT_MEMBERS[key] then
+                error("unknown RectTransform member: " .. tostring(key), 2)
+            end
+            if on_write ~= nil then
+                on_write(key, val)
+            end
+            backing[key] = val
+        end,
+    })
+end
+
+local function make_strict_widget(kind, rt, initial, hooks)
+    local allowed_kind = STRICT_GUI_MEMBERS[kind]
+    if allowed_kind == nil then
+        error("unknown strict widget kind: " .. tostring(kind), 2)
+    end
+    local backing = initial or {}
+    backing._kind = kind
+    backing.Children = {}
+    backing.Parent = rt and rt._owner or nil
+    if backing.CanBeFocused == nil then
+        backing.CanBeFocused = true
+    end
+    if backing.Visible == nil then
+        backing.Visible = true
+    end
+    if backing.Enabled == nil then
+        backing.Enabled = true
+    end
+    local on_write = hooks and hooks.on_write or nil
+    local w
+    w = setmetatable({}, {
+        __index = function(_, key)
+            if not STRICT_GUI_MEMBERS.Common[key] and not allowed_kind[key] then
+                error("unknown member '" .. tostring(key) .. "' on GUI" .. kind, 2)
+            end
+            return backing[key]
+        end,
+        __newindex = function(_, key, val)
+            if not STRICT_GUI_MEMBERS.Common[key] and not allowed_kind[key] then
+                error("unknown member '" .. tostring(key) .. "' on GUI" .. kind, 2)
+            end
+            if on_write ~= nil then
+                on_write(kind, key, val)
+            end
+            backing[key] = val
+        end,
+    })
+    local rt_obj = make_strict_rt(rt and rt._size or nil, rt, rt and rt._anchor or nil, function(rk, rv)
+        if on_write ~= nil then
+            on_write("RectTransform", rk, rv)
+        end
+    end)
+    rt_obj._owner = w
+    rt_obj._rt = rt
+    backing.RectTransform = rt_obj
+    if backing.Parent ~= nil and backing.Parent.Children ~= nil then
+        local p = backing.Parent
+        p.Children[#p.Children + 1] = w
+        if hooks and hooks.on_child_added then
+            hooks.on_child_added(p, w)
+        end
+    end
+    backing.ClearChildren = function()
+        if hooks and hooks.on_clear_children then
+            hooks.on_clear_children(w)
+        end
+        backing.Children = {}
+    end
+    backing.RemoveChild = function(child)
+        local kept = {}
+        for _, c in ipairs(backing.Children) do
+            if c ~= child then
+                kept[#kept + 1] = c
+            end
+        end
+        backing.Children = kept
+    end
+    if kind == "TextBlock" then
+        backing.SetTextPos = function()
+            backing._laid_wrap = backing.Wrap == true
+            backing._laid_clip = backing.OverflowClip == true
+        end
+    end
+    if kind == "LayoutGroup" then
+        backing.Recalculate = function()
+            if hooks and hooks.on_recalculate then
+                hooks.on_recalculate(backing)
+            end
+        end
+    end
+    backing.AddToGUIUpdateList = function(ignore_children, order)
+        if hooks and hooks.on_add_to_update_list then
+            hooks.on_add_to_update_list(w, ignore_children, order)
+        end
+    end
+    if hooks and hooks.on_created then
+        hooks.on_created(w, backing)
+    end
+    return w, backing
+end
+
+local function make_strict_enum(name, values)
+    local map = {}
+    for _, v in ipairs(values) do
+        map[v] = v
+    end
+    return setmetatable({}, {
+        __index = function(_, key)
+            if map[key] == nil then
+                error("unknown " .. name .. " enum value: " .. tostring(key), 2)
+            end
+            return map[key]
+        end,
+    })
+end
+
 -- Part 5: picker panel GUI glue (Lua/Autorun/turretammo_panel.lua, U1/U5/U7/U8) ---------------
 
 ;(function()
@@ -3668,32 +4350,15 @@ end)()
     local gui_update_calls = 0
 
     local function make_widget(kind, rt, extra)
-        local w = extra or {}
-        w._kind = kind
-        w.RectTransform = { _owner = w, _rt = rt }
-        w.Children = {}
-        w.Parent = rt and rt._owner or nil
-        if w.Parent ~= nil and w.Parent.Children ~= nil then
-            w.Parent.Children[#w.Parent.Children + 1] = w
-        end
-        function w.ClearChildren()
-            w.Children = {}
-        end
-        function w.RemoveChild(child)
-            local kept = {}
-            for _, c in ipairs(w.Children) do
-                if c ~= child then
-                    kept[#kept + 1] = c
-                end
-            end
-            w.Children = kept
-        end
-        function w.Recalculate() end
-        function w.AddToGUIUpdateList(ignore_children, order)
-            gui_update_calls = gui_update_calls + 1
-            w._last_add_args = { ignore_children, order }
-        end
-        gui_widgets[#gui_widgets + 1] = w
+        local w = make_strict_widget(kind, rt, extra, {
+            on_add_to_update_list = function(widget, ignore_children, order)
+                gui_update_calls = gui_update_calls + 1
+                widget._last_add_args = { ignore_children, order }
+            end,
+            on_created = function(widget)
+                gui_widgets[#gui_widgets + 1] = widget
+            end,
+        })
         return w
     end
 
@@ -3759,7 +4424,8 @@ end)()
             return base_hook_add(event_name, identifier, callback)
         end
 
-        Vector2 = function(x, y) return { X = x, Y = y } end
+        Vector2 = make_strict_vector2
+        Color = make_strict_color
         Keys = { F6 = "F6", Escape = "Escape" }
         PlayerInput = {
             KeyHit = function(key)
@@ -3780,8 +4446,16 @@ end)()
         screen_frame.RectTransform = { _owner = screen_frame }
 
         GUI = {
-            Anchor = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
-            Alignment = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+            Anchor = make_strict_enum("Anchor", {
+                "TopLeft", "TopCenter", "TopRight",
+                "CenterLeft", "Center", "CenterRight",
+                "BottomLeft", "BottomCenter", "BottomRight",
+            }),
+            Alignment = make_strict_enum("Alignment", {
+                "TopLeft", "TopCenter", "TopRight",
+                "CenterLeft", "Center", "CenterRight",
+                "BottomLeft", "BottomCenter", "BottomRight",
+            }),
             Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
             KeyboardDispatcher = { Subscriber = nil },
             InputBlockingMenuOpen = false,
@@ -3789,29 +4463,57 @@ end)()
             SettingsMenuOpen = false,
             Screen = { Selected = { Frame = screen_frame } },
             RectTransform = function(size, parent_rt, anchor)
-                return { _size = size, _owner = parent_rt and parent_rt._owner or nil, _anchor = anchor }
+                return make_strict_rt(size, parent_rt, anchor)
             end,
-            Frame = function(rt, style)
-                return make_widget("Frame", rt, { _style = style })
+            Frame = function(rt, style, color)
+                return make_widget("Frame", rt, { _style = style, Color = color })
             end,
             LayoutGroup = function(rt, is_horizontal, child_anchor)
                 return make_widget("LayoutGroup", rt, {
                     _horizontal = is_horizontal, _child_anchor = child_anchor,
                 })
             end,
-            TextBlock = function(rt, text, color, font, align, wrap)
-                return make_widget("TextBlock", rt, {
-                    Text = text, _color = color, _font = font, _align = align, _wrap = wrap,
+            TextBlock = function(rt, text, color, font, align, wrap, style)
+                local tb
+                tb = make_widget("TextBlock", rt, {
+                    Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                    DisabledTextColor = color, _color = color, _font = font, _align = align,
+                    _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+                })
+                tb.OverrideTextColor = function(c)
+                    tb.TextColor = c
+                    tb.HoverTextColor = c
+                    tb.SelectedTextColor = c
+                    tb.DisabledTextColor = c
+                end
+                return tb
+            end,
+            Image = function(rt, sprite, scale_to_fit)
+                return make_widget("Image", rt, {
+                    Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
                 })
             end,
-            Button = function(rt, text, align, style)
+            Button = function(rt, text, align, style, color)
                 if fail_gui_button then
                     local msg = type(fail_gui_button) == "string" and fail_gui_button or "simulated GUI.Button boom"
                     error(msg, 0)
                 end
+                local btn_frame = make_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+                local btn_tb
+                btn_tb = make_widget("TextBlock", nil, {
+                    Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+                })
+                btn_tb.OverrideTextColor = function(c)
+                    btn_tb.TextColor = c
+                    btn_tb.HoverTextColor = c
+                    btn_tb.SelectedTextColor = c
+                    btn_tb.DisabledTextColor = c
+                end
                 return make_widget("Button", rt, {
                     Text = text,
-                    TextBlock = { OverflowClip = false },
+                    TextBlock = btn_tb,
+                    Frame = btn_frame,
+                    Color = color,
                     _align = align,
                     _style = style,
                     Selected = false,
@@ -3823,6 +4525,7 @@ end)()
                 local lb = make_widget("ListBox", rt, {
                     Content = content,
                     BarScroll = 0,
+                    Spacing = 0,
                     RecalculateChildren = function() end,
                     UpdateScrollBarSize = function() end,
                 })
@@ -3837,10 +4540,10 @@ end)()
                     Dropped = false,
                     ButtonEnabled = true,
                 })
-                function dd.AddItem(label, data)
+                dd.AddItem = function(label, data)
                     dd._items[#dd._items + 1] = { label = label, data = data }
                 end
-                function dd.Select(zero_idx)
+                dd.Select = function(zero_idx)
                     local item = dd._items[zero_idx + 1]
                     if item ~= nil then
                         dd.SelectedData = item.data
@@ -3890,8 +4593,8 @@ end)()
                         return true, key_obj
                     end
                     if SettingBase ~= nil and setting_type == SettingBase.Boolean and name == "PauseOnOpen"
-                        and opts.pause_setting then
-                        return true, opts.pause_setting
+                        and opts.pause_setting ~= false then
+                        return true, opts.pause_setting or { Value = false }
                     end
                     return false, nil
                 end,
@@ -3913,7 +4616,7 @@ end)()
         if pred(node) then
             out[#out + 1] = node
         end
-        if node.Content ~= nil then
+        if node._kind == "ListBox" and node.Content ~= nil then
             find_in_tree(node.Content, pred, out)
         end
         for _, child in ipairs(node.Children or {}) do
@@ -3926,6 +4629,17 @@ end)()
         for _, root in ipairs(screen_frame_children) do
             find_in_tree(root, function(w)
                 return w._kind == "Button" and w.Text == label_exact
+            end, out)
+        end
+        return out
+    end
+
+    local function find_tiles(tooltip_prefix)
+        local out = {}
+        for _, root in ipairs(screen_frame_children) do
+            find_in_tree(root, function(w)
+                return w._kind == "Button" and type(w.ToolTip) == "string"
+                    and string.sub(w.ToolTip, 1, #tooltip_prefix) == tooltip_prefix
             end, out)
         end
         return out
@@ -3951,14 +4665,7 @@ end)()
         return out
     end
 
-    local function find_result_text()
-        local tbs = find_textblocks(function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 8) == "Result: "
-        end)
-        return tbs[1] and tbs[1].Text or nil
-    end
-
-    local function find_events_text()
+    local function find_footer_text()
         local tbs = find_textblocks()
         return tbs[#tbs] and tbs[#tbs].Text or nil
     end
@@ -4095,21 +4802,22 @@ end)()
     p_think()
     eq("U5/F4: new pass runs at +1.0s", get_items_calls, 2)
 
-    -- Click ammo button -> calls api.set, updates tag, refreshes row in same tick with zero item scan (F5).
-    local phys_btns = find_buttons("Physicorium Coilgun Ammunition Box x1")
-    eq("U3: coilgun ammo button rendered with real display name", #phys_btns, 1)
+    -- Click ammo tile -> calls api.set, updates tag, refreshes row in same tick with zero item scan (F5/M6).
+    local phys_btns = find_tiles("Physicorium Coilgun Ammunition Box")
+    eq("M4: coilgun ammo tile rendered with real display name tooltip", #phys_btns, 1)
     gui_widgets = {}
     local items_before_click = get_items_calls
     local rows_refreshed_before = refresh_row_calls
     phys_btns[1].OnClicked()
-    check("U3/U6: clicking ammo button sets ammowant tag", p_coil_turret.HasTag("ammowant:physicoriumammobox"))
-    eq("F5: clicking ammo button runs zero item scans", get_items_calls, items_before_click)
-    eq("U5/F5: clicking ammo button refreshes row immediately", refresh_row_calls, rows_refreshed_before + 1)
-    eq("Q12: footer result after ammo click",
-        find_result_text(), "Result: set [1] Coilgun -> physicoriumammobox")
-    local chosen_btns = find_buttons("* Physicorium Coilgun Ammunition Box x1")
-    eq("U3: chosen button marked with * after click", #chosen_btns, 1)
-    eq("U3: chosen button Selected=true", chosen_btns[1].Selected, true)
+    check("U3/U6: clicking ammo tile sets ammowant tag", p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    eq("F5: clicking ammo tile runs zero item scans", get_items_calls, items_before_click)
+    eq("U5/F5: clicking ammo tile refreshes row immediately", refresh_row_calls, rows_refreshed_before + 1)
+    eq("Q12/M9: footer shows set result after ammo click",
+        find_footer_text(), "set [1] Coilgun -> physicoriumammobox")
+    local chosen_btns = find_tiles("Physicorium Coilgun Ammunition Box")
+    eq("M6: chosen tile Selected=true", chosen_btns[1].Selected, true)
+    check("M6: chosen tile tooltip adds Click again to clear",
+        string.find(chosen_btns[1].ToolTip, "Click again to clear", 1, true) ~= nil, tostring(chosen_btns[1].ToolTip))
 
     -- Open dropdown survives periodic refresh without rebuild (F1/F2).
     local dds = find_dropdowns()
@@ -4131,25 +4839,23 @@ end)()
     print = real_print
     check("U4/U6: clicking Send starts swap via shared API", has_line(printed, "swap start:"))
     eq("U4/U6: Send constructed MoveItem for Bob", constructed_moves[#constructed_moves].character, p_bot_b)
-    eq("Q12: footer result after Send click",
-        find_result_text(), "Result: sent Bob to [1] Coilgun (physicoriumammobox)")
-    check("Q12: footer events shows swap start after Send click",
-        string.find(find_events_text() or "", "swap start:", 1, true) ~= nil, tostring(find_events_text()))
-    -- Q7: while swap is pending, Send is disabled in the rebuilt UI.
+    eq("Q12/M9: footer shows sent result after Send click",
+        find_footer_text(), "sent Bob to [1] Coilgun (physicoriumammobox)")
+    -- Q7: while swap is pending, Send is disabled in the UI.
     local send_btns_pending = find_buttons("Send")
     eq("Q7: Send button disabled in panel while swap pending", send_btns_pending[1].Enabled, false)
 
-    -- Click Clear -> calls api.clear(1) and removes tag.
-    local clear_btns = find_buttons("Clear")
-    eq("U3: Clear button rendered", #clear_btns, 1)
+    -- M6: no Clear button; clicking the chosen tile again clears the choice (api.clear(1)) and abandons pending swap.
+    eq("M6: no Clear button rendered", #find_buttons("Clear"), 0)
+    local chosen_to_clear = find_tiles("Physicorium Coilgun Ammunition Box")
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
-    clear_btns[1].OnClicked()
+    chosen_to_clear[1].OnClicked()
     print = real_print
-    check("U3/U6: clicking Clear removes ammowant tag", not p_coil_turret.HasTag("ammowant:physicoriumammobox"))
-    check("U3/U6: clicking Clear abandons pending swap", has_line(printed, "swap abandoned (clear)"))
-    eq("Q12: footer result after Clear click",
-        find_result_text(), "Result: cleared [1] Coilgun (was physicoriumammobox)")
+    check("M6/U6: clicking chosen tile removes ammowant tag", not p_coil_turret.HasTag("ammowant:physicoriumammobox"))
+    check("M6/U6: clicking chosen tile abandons pending swap", has_line(printed, "swap abandoned (clear)"))
+    eq("Q12/M9: footer shows cleared result after second click",
+        find_footer_text(), "cleared [1] Coilgun (was physicoriumammobox)")
 
     -- Q3 & Q12: a throwing API click logs one line, shows "<action> error: <first line>" in footer,
     -- keeps the panel open, and refreshes.
@@ -4157,7 +4863,7 @@ end)()
     TurretAmmoOrders.set = function()
         error("api boom\nstack detail line 2", 0)
     end
-    local phys_btns_err = find_buttons("Physicorium Coilgun Ammunition Box x1")
+    local phys_btns_err = find_tiles("Physicorium Coilgun Ammunition Box")
     local calls_before_err = refresh_row_calls
     clock = 14.0
     printed = {}
@@ -4169,8 +4875,8 @@ end)()
     eq("Q3: throwing API click logs one error line", #printed, 1)
     check("Q3: throwing API click logs panel error (set)",
         has_line(printed, "panel error (set): api boom"), table.concat(printed, "|"))
-    eq("Q3: throwing API click footer shows first line only",
-        find_result_text(), "Result: set error: api boom")
+    eq("Q3/M9: throwing API click footer shows first line only",
+        find_footer_text(), "set error: api boom")
     eq("Q3: throwing API click still refreshes panel", refresh_row_calls, calls_before_err + 1)
 
     -- Q12: refused click (e.g. api.set returns false, reason) keeps panel open and shows refusal in footer.
@@ -4178,12 +4884,12 @@ end)()
     TurretAmmoOrders.set = function()
         return false, "loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)"
     end
-    local phys_btns_ref = find_buttons("Physicorium Coilgun Ammunition Box x1")
+    local phys_btns_ref = find_tiles("Physicorium Coilgun Ammunition Box")
     phys_btns_ref[1].OnClicked()
     TurretAmmoOrders.set = orig_api_set_2
     eq("Q12: refused click keeps panel open", #screen_frame_children, 1)
-    eq("Q12: refused click footer shows refusal message",
-        find_result_text(), "Result: loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)")
+    eq("Q12/M9: refused click footer shows refusal message",
+        find_footer_text(), "loader Coilgun Loader is shared with [2] Other (wants coilgunammobox)")
 
     -- Escape closes panel and prevents pause menu from opening.
     key_hits[Keys.Escape] = true
@@ -4239,14 +4945,15 @@ end)()
     key_hits[Keys.Escape] = false
     eq("Q10: subsequent unrouted Escape closes panel", #screen_frame_children, 0)
 
-    -- Re-open and close via Close button.
+    -- Re-open and close via Close ("X") button.
     setting_hit = true
     gui_widgets = {}
     p_think()
     setting_hit = false
     eq("U1: panel re-opened", #screen_frame_children, 1)
-    local close_btns = find_buttons("Close")
-    eq("U1: Close button rendered", #close_btns, 1)
+    local close_btns = find_buttons("X")
+    eq("U1: Close (X) button rendered", #close_btns, 1)
+    eq("U1: Close (X) button has Close tooltip", close_btns[1].ToolTip, "Close")
     close_btns[1].OnClicked()
     eq("U1: Close button closes panel", #screen_frame_children, 0)
 
@@ -4298,8 +5005,8 @@ end)()
     p_think()
     setting_hit = false
     eq("Q2: panel opens after error clears", #screen_frame_children, 1)
-    eq("Q2: footer shows first line of last panel error on next open",
-        find_result_text(), "Result: panel error (open_panel): simulated GUI.Button boom")
+    eq("Q2/M9: footer shows first line of last panel error on next open",
+        find_footer_text(), "panel error (open_panel): simulated GUI.Button boom")
     p_roundend()
 
     -- Console command and gunner CrewAIOperate still work normally after panel failure!
@@ -4372,7 +5079,7 @@ end)()
         Game.Paused = false
 
         press_key()
-        find_buttons("Close")[1].OnClicked()
+        find_buttons("X")[1].OnClicked()
         eq("K3: Close unpauses", console.Paused, false)
 
         press_key()
@@ -4463,7 +5170,54 @@ end)()
             table.concat(printed, "|"))
         press_key()
         eq("K1: a missing setting does not pause", console.Paused, false)
+        eq("L5: missing pause setting shows note in title",
+            find_title_text(), "Turret Ammo Orders (no pause)")
         press_key()
+
+        -- L4: pause_game does nothing when Character.Controlled is nil (not an error, no log line, no L5 note).
+        console.Paused = false
+        pause_obj.Value = true
+        start_pause_panel({ controlled_character = false })
+        printed = {}
+        press_key()
+        eq("L4: Character.Controlled nil does not pause", console.Paused, false)
+        check("L4: Character.Controlled nil logs no error",
+            not has_line(printed, "panel error"), table.concat(printed, "|"))
+        eq("L4/L5: Character.Controlled nil shows plain title", find_title_text(), "Turret Ammo Orders")
+        press_key()
+        Character.Controlled = { ID = 42, Name = "Captain" }
+        press_key()
+        eq("L4: restoring Character.Controlled pauses on open", console.Paused, true)
+        press_key()
+        eq("L4: closing unpauses after controlled pause", console.Paused, false)
+
+        -- L5: failed pause and unreadable setting show title note; loaded+off and successful pause show nothing.
+        pause_obj.Value = false
+        start_pause_panel()
+        press_key()
+        eq("L5: PauseOnOpen loaded and off shows plain title", find_title_text(), "Turret Ammo Orders")
+        press_key()
+
+        pause_obj.Value = true
+        start_pause_panel()
+        press_key()
+        eq("L5: PauseOnOpen loaded and on (pause succeeds) shows plain title",
+            find_title_text(), "Turret Ammo Orders")
+        press_key()
+
+        start_pause_panel({ debug_console = false })
+        press_key()
+        eq("L5: failed DebugConsole pause shows note in title",
+            find_title_text(), "Turret Ammo Orders (pause failed)")
+        press_key()
+
+        local l5_throwing = setmetatable({}, { __index = function() error("l5 value boom") end })
+        start_pause_panel({ pause_setting = l5_throwing })
+        press_key()
+        eq("L5: throwing PauseOnOpen.Value shows note in title",
+            find_title_text(), "Turret Ammo Orders (pause failed)")
+        press_key()
+
         print = quiet_print
     end
 
@@ -4483,8 +5237,8 @@ end)()
     drawn(hook_adds["think/turretammo.panel.think"])()
     key_hits[Keys.F6] = false
     eq("U1: fallback F6 key opens panel", #screen_frame_children, 1)
-    eq("Q4: fallback title shown when ConfigService unavailable",
-        find_title_text(), "Turret Ammo Orders (key setting unavailable: using F6)")
+    eq("Q4/L5: fallback title shown when ConfigService unavailable",
+        find_title_text(), "Turret Ammo Orders (using F6; no pause)")
 
     -- Q4: Runtime PanelKey.IsHit throw logs once, falls back to F6, and shows fallback title.
     setup_panel_stubs({
@@ -4509,9 +5263,9 @@ end)()
         table.concat(printed, "|"))
     eq("Q4: throwing IsHit falls back to F6 and opens panel", #screen_frame_children, 1)
     eq("Q4: title shows key fallback after IsHit throws",
-        find_title_text(), "Turret Ammo Orders (key setting unavailable: using F6)")
-    eq("Q2/Q4: footer shows PanelKey.IsHit error on open",
-        find_result_text(), "Result: panel error (PanelKey.IsHit): simulated IsHit boom")
+        find_title_text(), "Turret Ammo Orders (using F6)")
+    eq("Q2/Q4/M9: footer shows PanelKey.IsHit error on open",
+        find_footer_text(), "panel error (PanelKey.IsHit): simulated IsHit boom")
 
     -- Q6: status_data runs before list_data so a settling swap agrees between rows and footer;
     -- disabled round appends " | swap logic disabled this round" to footer result.
@@ -4565,24 +5319,22 @@ end)()
     setting_hit = false
     eq("Q6: refresh calls status_data before building turret entries",
         table.concat(call_order, ","), "status,read_entry")
-    local q6_headers = find_textblocks(function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "[1] Coilgun", 1, true) ~= nil
+    local q6_status = find_textblocks(function(w)
+        return type(w.Text) == "string" and string.find(w.Text, "Ready: Physicorium", 1, true) ~= nil
     end)
-    check("Q6: settled swap row no longer shows swapping",
-        q6_headers[1] ~= nil and string.find(q6_headers[1].Text, "swapping:", 1, true) == nil,
-        tostring(q6_headers[1] and q6_headers[1].Text))
-    check("Q6: footer shows swap completed in same refresh",
-        string.find(find_events_text() or "", "swap completed:", 1, true) ~= nil,
-        tostring(find_events_text()))
+    check("Q6/M8: settled swap row shows Ready instead of swapping", #q6_status == 1)
+    check("Q6/M9: footer shows swap completed in same refresh",
+        string.find(find_footer_text() or "", "swap completed:", 1, true) ~= nil,
+        tostring(find_footer_text()))
     -- Disabled round suffix in footer.
     TurretAmmoOrders.status_data = function()
-        return true, { version = "0.2.2", mode = "disabled", disabled = true,
-            patches = {}, pending = {}, backoffs = {}, events = {} }
+        return true, { version = "0.4.1", mode = "disabled", disabled = true,
+            patches = {}, pending = {}, backoffs = {}, events = {}, event_seq = 0 }
     end
     clock = 8.0
     drawn(hook_adds["think/turretammo.panel.think"])()
-    eq("Q6: disabled swap logic appends footer suffix",
-        find_result_text(), "Result: - | swap logic disabled this round")
+    eq("Q6/M9: disabled swap logic shows footer suffix",
+        find_footer_text(), "swap logic disabled this round")
 
     -- Q8 & Q12: duplicate bot names, selected bot surviving a 1 s rebuild, and dead selected bot fallback.
     local q8p_al = make_bot("Al", true, true)
@@ -4636,10 +5388,10 @@ end)()
     print = real_print
     eq("Q8: Send after 1 s rebuild dispatches second Bob",
         constructed_moves[#constructed_moves].character, q8p_bob2)
-    -- Clear swap, pick "Al", kill "Al", verify stale click refuses (never prefix-matches "Alice")
-    -- and rebuild falls back to first living bot ("Alice").
+    -- Clear swap by clicking chosen tile again (M6), pick "Al", kill "Al", verify stale click refuses
+    -- (never prefix-matches "Alice") and rebuild falls back to first living bot ("Alice").
     print = function() end
-    find_buttons("Clear")[1].OnClicked()
+    find_tiles("Physicorium Coilgun Ammunition Box")[1].OnClicked()
     print = real_print
     TurretAmmoOrders.set(1, "physicoriumammobox")
     clock = 13.0
@@ -4651,8 +5403,8 @@ end)()
     find_buttons("Send")[1].OnClicked()
     eq("Q8/Q12: clicking Send with dead Al ID creates zero moves (never prefix-matches Alice)",
         #constructed_moves, 0)
-    check("Q8/Q12: dead Al ID refusal shown in footer",
-        string.find(find_result_text() or "", "not_found", 1, true) ~= nil, tostring(find_result_text()))
+    check("Q8/Q12/M9: dead Al ID refusal shown in footer",
+        string.find(find_footer_text() or "", "not_found", 1, true) ~= nil, tostring(find_footer_text()))
     local dds_dead = find_dropdowns()
     eq("Q8/Q12: dead selected bot falls back to first living bot (Alice)",
         dds_dead[1].SelectedData, q8p_alice.ID)
@@ -4683,7 +5435,9 @@ end)()
     setting_hit = false
     local no_ammo_tbs = find_textblocks(function(w) return w.Text == "No ammo aboard" end)
     eq("Q12: renders No ammo aboard when no free ammo exists", #no_ammo_tbs, 1)
-    -- Give the empty turret a wanted ammo (still 0 bots) so the Send row renders with "No bots".
+    -- Give the empty turret a wanted ammo AND 1 spare box aboard (still 0 bots) so M8 offers Send with "No bots".
+    local empty_pulse_box = make_ammo_box(963, "pulselaserammobox", 100, main_sub, 12, 0)
+    main_sub_items = { empty_turret, empty_loader, empty_pulse_box }
     TurretAmmoOrders.set(1, "pulselaserammobox")
     clock = 3.0
     empty_think()
@@ -4747,6 +5501,58 @@ end)()
     drawn(hook_adds["think/turretammo.panel.think"])()
     key_hits[Keys.Escape] = false
     eq("Q12: think Escape fallback closes panel without Escape patch", #screen_frame_children, 0)
+    check("Q12: the log says what Escape does without the patch",
+        has_line(printed, "Escape closes the panel but also opens the pause menu"), table.concat(printed, "|"))
+    local q12_think = hook_adds["think/turretammo.panel.think"]
+    local function q12_press_escape()
+        key_hits[Keys.Escape] = true
+        drawn(q12_think)()
+        key_hits[Keys.Escape] = false
+    end
+    setting_hit = true
+    drawn(q12_think)()
+    setting_hit = false
+    GUI.PauseMenuOpen = true
+    q12_press_escape()
+    eq("Q12: without the patch Escape closes the panel under the pause menu it opened", #screen_frame_children, 0)
+    GUI.PauseMenuOpen = false
+    setting_hit = true
+    drawn(q12_think)()
+    setting_hit = false
+    GUI.PauseMenuOpen = true
+    drawn(q12_think)()
+    q12_press_escape()
+    eq("Q12: Escape on a pause menu that was already open leaves the panel", #screen_frame_children, 1)
+    GUI.PauseMenuOpen = false
+
+    -- A build error right after the frame is on screen, or a failing clean-up, leaves nothing behind.
+    setup_panel_stubs({ client = true, is_multiplayer = false, main_sub = main_sub, characters = { q8p_alice } })
+    load_autorun()
+    load_panel()
+    local q12_frame_ctor = GUI.Frame
+    local q12_first
+    GUI.Frame = function(...)
+        if q12_first ~= nil then error("border boom") end
+        q12_first = q12_frame_ctor(...)
+        return q12_first
+    end
+    setting_hit = true
+    q12_think = hook_adds["think/turretammo.panel.think"]
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    q12_think()
+    print = real_print
+    setting_hit = false
+    GUI.Frame = q12_frame_ctor
+    check("Q12: the border error is logged", has_line(printed, "border boom"), table.concat(printed, "|"))
+    eq("Q12: an early build error leaves no box on screen", #screen_frame_children, 0)
+    setting_hit = true
+    drawn(q12_think)()
+    eq("Q12: the panel opens again after it", #screen_frame_children, 1)
+    local q12_open = screen_frame_children[1]
+    q12_open.ClearChildren = function() error("clear boom") end
+    drawn(q12_think)()
+    setting_hit = false
+    eq("Q12: a failing clean-up still takes the panel off the screen", #screen_frame_children, 0)
 
     -- Branch 4: think/roundEnd hook registration fails -> calls on_stop and removes both panel patches.
     setup_panel_stubs({
@@ -4833,45 +5639,77 @@ end)()
     eq("F3: wrap_snapshot 1-based flag", snap1.zero_based, false)
     eq("F3: snapshot_get 1-based first", scan.snapshot_get(snap1, 1), "x")
 
-    -- Pure panel_model structure comparison (F1).
+    -- Pure panel_model structure comparison (F1/M10).
     local base_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        header_text = "[1] Coilgun | manned: unmanned",
-        detail_text = "loaded: Coilgun Ammunition Box 80% | choice: none",
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x2", is_chosen = false },
-            { identifier = "physicoriumammobox", label = "Physicorium Coilgun Ammunition Box x1", is_chosen = false },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        display_name = "Coilgun",
+        crew_text = "Unmanned",
+        status_text = "No choice: bots reload as usual",
+        status_color = "grey",
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x2", is_chosen = false },
+            { identifier = "physicoriumammobox", count_text = "x1", is_chosen = false },
         },
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob" } },
     }
     local same_struct_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        header_text = "[1] Coilgun | manned: unmanned | swapping: Alice",
-        detail_text = "loaded: Coilgun Ammunition Box 45% | choice: Physicorium Coilgun Ammunition Box",
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x5", is_chosen = false },
-            { identifier = "physicoriumammobox", label = "* Physicorium Coilgun Ammunition Box x3", is_chosen = true },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        display_name = "Coilgun",
+        crew_text = "Alice",
+        status_text = "Alice is swapping to Physicorium Coilgun Ammunition Box",
+        status_color = "orange",
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x5", is_chosen = false },
+            { identifier = "physicoriumammobox", count_text = "x3", is_chosen = true },
         },
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob" } },
     }
-    eq("F1: same structure ignores count/condition/choice/swap text",
+    eq("F1/M10: same structure ignores count/condition/choice/crew/status",
         panel_model.is_same_row_structure(base_row, same_struct_row), true)
     local diff_ammo_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        ammo_buttons = {
-            { identifier = "coilgunammobox", label = "Coilgun Ammunition Box x2", is_chosen = false },
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        tiles = {
+            { identifier = "coilgunammobox", count_text = "x2", is_chosen = false },
         },
         send_bots = base_row.send_bots,
     }
-    eq("F1: different ammo identifiers changes structure",
+    eq("F1/M10: different tile identifiers changes structure",
         panel_model.is_same_row_structure(base_row, diff_ammo_row), false)
     local diff_bot_label_row = {
-        index = 1, turret_id = 101, show_buttons = true, show_send = true,
-        ammo_buttons = base_row.ammo_buttons,
+        index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = true,
+        tiles = base_row.tiles,
         send_bots = { { id = 10, label = "Alice" }, { id = 20, label = "Bob (2)" } },
     }
-    eq("F1: different send-bot label changes structure",
+    eq("F1/M10: different send-bot label changes structure",
         panel_model.is_same_row_structure(base_row, diff_bot_label_row), false)
+
+    -- N2: is_same_turret_list checks count, turret IDs, and order only (ignoring tiles, Send, bots, multi-slot).
+    do
+        local row_a1 = {
+            index = 1, turret_id = 101, show_tiles = true, is_multi_slot = false, show_send = false, tiles = {},
+        }
+        local row_a2 = {
+            index = 2, turret_id = 102, show_tiles = true, is_multi_slot = false, show_send = true, tiles = {},
+        }
+        local row_a1_changed = {
+            index = 3, turret_id = 101, show_tiles = false, is_multi_slot = true, show_send = true,
+            tiles = { { identifier = "coilgunammobox" } },
+        }
+        eq("N2: is_same_turret_list true when ids and order match despite structural diffs",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a1_changed, row_a2 }), true)
+        eq("N2: is_same_turret_list false when order changes",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a2, row_a1 }), false)
+        eq("N2: is_same_turret_list false when count changes",
+            panel_model.is_same_turret_list({ row_a1, row_a2 }, { row_a1 }), false)
+        eq("N2: is_same_turret_list false when turret_id differs",
+            panel_model.is_same_turret_list({ row_a1 }, { { index = 1, turret_id = 999 } }), false)
+        eq("N2: is_same_turret_list nil turret_id compares index",
+            panel_model.is_same_turret_list({ { index = 1 } }, { { index = 1 } }), true)
+        eq("N2: is_same_turret_list nil turret_id rejects changed index",
+            panel_model.is_same_turret_list({ { index = 1 } }, { { index = 2 } }), false)
+        eq("N2: is_same_turret_list false on non-table",
+            panel_model.is_same_turret_list(nil, { row_a1 }), false)
+    end
 
     -- Real 3,000-item / 15-turret submarine fixture (Data Precondition):
     -- 15 turrets: two sharing one loader, one multi-slot (railgun cap 6), one without a loader (hardpoint),
@@ -5194,6 +6032,8 @@ end)()
     local event_seq = 0
     local widgets_created = 0
     local clear_children_calls = 0
+    local content_clear_calls = 0
+    local cleared_widgets = {}
     local prop_writes = {}
     local created_layout_groups = {}
     local screen_children_f = {}
@@ -5205,63 +6045,55 @@ end)()
         return event_seq
     end
 
+    local TRACKED_WRITE_KEYS = {
+        Text = true, Selected = true, Enabled = true, ButtonEnabled = true, BarScroll = true,
+        ToolTip = true, Visible = true, RelativeSize = true, Color = true, HoverColor = true,
+        SelectedColor = true, PressedColor = true, DisabledColor = true, TextColor = true,
+    }
+
     local function make_tracked_widget(kind, rt, initial)
         widgets_created = widgets_created + 1
-        local backing = initial or {}
-        backing._kind = kind
-        backing.Children = {}
-        backing.Parent = rt and rt._owner or nil
-        local w
-        w = setmetatable({}, {
-            __index = function(_, key)
-                return backing[key]
-            end,
-            __newindex = function(_, key, val)
-                if key == "Text" or key == "Selected" or key == "Enabled"
-                    or key == "ButtonEnabled" or key == "BarScroll" then
+        local w = make_strict_widget(kind, rt, initial, {
+            on_write = function(_, key)
+                if TRACKED_WRITE_KEYS[key] then
                     prop_writes[key] = (prop_writes[key] or 0) + 1
                 end
-                backing[key] = val
+            end,
+            on_child_added = function(p)
+                if p._kind == "LayoutGroup" then
+                    p._last_child_seq = next_seq()
+                end
+            end,
+            on_clear_children = function(w)
+                clear_children_calls = clear_children_calls + 1
+                if w ~= nil and w._kind == "ListBoxContent" then
+                    content_clear_calls = content_clear_calls + 1
+                end
+                if w ~= nil then
+                    cleared_widgets[w] = (cleared_widgets[w] or 0) + 1
+                end
+            end,
+            on_recalculate = function(backing)
+                backing._recalc_count = (backing._recalc_count or 0) + 1
+                backing._recalc_seq = next_seq()
+            end,
+            on_created = function(_, backing)
+                if kind == "LayoutGroup" then
+                    backing._last_child_seq = 0
+                    backing._recalc_count = 0
+                    backing._recalc_seq = 0
+                    created_layout_groups[#created_layout_groups + 1] = backing
+                end
             end,
         })
-        backing.RectTransform = { _owner = w, _rt = rt }
-        if backing.Parent ~= nil and backing.Parent.Children ~= nil then
-            local p = backing.Parent
-            p.Children[#p.Children + 1] = w
-            if p._kind == "LayoutGroup" then
-                p._last_child_seq = next_seq()
-            end
-        end
-        backing.ClearChildren = function()
-            clear_children_calls = clear_children_calls + 1
-            backing.Children = {}
-        end
-        backing.RemoveChild = function(child)
-            local kept = {}
-            for _, c in ipairs(backing.Children) do
-                if c ~= child then
-                    kept[#kept + 1] = c
-                end
-            end
-            backing.Children = kept
-        end
-        backing.Recalculate = function()
-            backing._recalc_count = (backing._recalc_count or 0) + 1
-            backing._recalc_seq = next_seq()
-        end
-        backing.AddToGUIUpdateList = function() end
-        if kind == "LayoutGroup" then
-            backing._last_child_seq = 0
-            backing._recalc_count = 0
-            backing._recalc_seq = 0
-            created_layout_groups[#created_layout_groups + 1] = backing
-        end
         return w
     end
 
     local function reset_gui_metrics()
         widgets_created = 0
         clear_children_calls = 0
+        content_clear_calls = 0
+        cleared_widgets = {}
         prop_writes = {}
         created_layout_groups = {}
     end
@@ -5295,7 +6127,8 @@ end)()
     Hook.RemovePatch = function(identifier)
         patches[identifier] = nil
     end
-    Vector2 = function(x, y) return { X = x, Y = y } end
+    Vector2 = make_strict_vector2
+    Color = make_strict_color
     Keys = { F6 = "F6", Escape = "Escape" }
     PlayerInput = { KeyHit = function(key) return key_hits_f[key] == true end }
     local screen_frame_f = {
@@ -5311,8 +6144,16 @@ end)()
     screen_frame_f.RectTransform = { _owner = screen_frame_f }
     local active_list_box = nil
     GUI = {
-        Anchor = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
-        Alignment = { Center = "Center", CenterLeft = "CenterLeft", TopLeft = "TopLeft" },
+        Anchor = make_strict_enum("Anchor", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Alignment = make_strict_enum("Alignment", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
         Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
         KeyboardDispatcher = { Subscriber = nil },
         InputBlockingMenuOpen = false,
@@ -5320,24 +6161,50 @@ end)()
         SettingsMenuOpen = false,
         Screen = { Selected = { Frame = screen_frame_f } },
         RectTransform = function(size, parent_rt, anchor)
-            return { _size = size, _owner = parent_rt and parent_rt._owner or nil, _anchor = anchor }
+            return make_strict_rt(size, parent_rt, anchor)
         end,
-        Frame = function(rt, style)
-            return make_tracked_widget("Frame", rt, { _style = style })
+        Frame = function(rt, style, color)
+            return make_tracked_widget("Frame", rt, { _style = style, Color = color })
         end,
         LayoutGroup = function(rt, is_horizontal, child_anchor)
             return make_tracked_widget("LayoutGroup", rt, {
                 _horizontal = is_horizontal, _child_anchor = child_anchor,
             })
         end,
-        TextBlock = function(rt, text, color, font, align, wrap)
-            return make_tracked_widget("TextBlock", rt, {
-                Text = text, _color = color, _font = font, _align = align, _wrap = wrap,
+        TextBlock = function(rt, text, color, font, align, wrap, style)
+            local tb
+            tb = make_tracked_widget("TextBlock", rt, {
+                Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                DisabledTextColor = color, _color = color, _font = font, _align = align,
+                _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+            })
+            tb.OverrideTextColor = function(c)
+                tb.TextColor = c
+                tb.HoverTextColor = c
+                tb.SelectedTextColor = c
+                tb.DisabledTextColor = c
+            end
+            return tb
+        end,
+        Image = function(rt, sprite, scale_to_fit)
+            return make_tracked_widget("Image", rt, {
+                Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
             })
         end,
-        Button = function(rt, text, align, style)
+        Button = function(rt, text, align, style, color)
+            local btn_frame = make_tracked_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+            local btn_tb
+            btn_tb = make_tracked_widget("TextBlock", nil, {
+                Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+            })
+            btn_tb.OverrideTextColor = function(c)
+                btn_tb.TextColor = c
+                btn_tb.HoverTextColor = c
+                btn_tb.SelectedTextColor = c
+                btn_tb.DisabledTextColor = c
+            end
             return make_tracked_widget("Button", rt, {
-                Text = text, TextBlock = { OverflowClip = false },
+                Text = text, TextBlock = btn_tb, Frame = btn_frame, Color = color,
                 _align = align, _style = style, Selected = false, Enabled = true,
             })
         end,
@@ -5346,6 +6213,7 @@ end)()
             local lb = make_tracked_widget("ListBox", rt, {
                 Content = content,
                 BarScroll = 0,
+                Spacing = 0,
                 RecalculateChildren = function() end,
                 UpdateScrollBarSize = function() end,
             })
@@ -5391,7 +6259,7 @@ end)()
     local function find_in_f(node, pred, out)
         if node == nil then return end
         if pred(node) then out[#out + 1] = node end
-        if node.Content ~= nil then find_in_f(node.Content, pred, out) end
+        if node._kind == "ListBox" and node.Content ~= nil then find_in_f(node.Content, pred, out) end
         for _, child in ipairs(node.Children or {}) do
             find_in_f(child, pred, out)
         end
@@ -5457,26 +6325,39 @@ end)()
     check("F3: first open think stays within 6 ms budget",
         open_elapsed <= 0.0061, string.format("%.3f ms", open_elapsed * 1000))
 
-    -- F2: root, header, footer all had Recalculate() called after their last child was added, top-down.
-    eq("F2: open created 3 chrome layout groups (root, header, footer)", #created_layout_groups, 3)
-    local root_lg, header_lg, footer_lg = created_layout_groups[1], created_layout_groups[2], created_layout_groups[3]
+    -- F2: root, header, and legend layout groups all had Recalculate() called after their last child, top-down.
+    eq("F2: open created 5 chrome layout groups (root, header, legend + 2 legend items)", #created_layout_groups, 5)
+    local root_lg, header_lg, legend_lg = created_layout_groups[1], created_layout_groups[2], created_layout_groups[3]
     check("F2: root Recalculate called after its last child",
         root_lg._recalc_count >= 1 and root_lg._recalc_seq > root_lg._last_child_seq)
     check("F2: header Recalculate called after its last child and after root",
         header_lg._recalc_count >= 1 and header_lg._recalc_seq > header_lg._last_child_seq
         and header_lg._recalc_seq > root_lg._recalc_seq)
-    check("F2: footer Recalculate called after its last child and after root",
-        footer_lg._recalc_count >= 1 and footer_lg._recalc_seq > footer_lg._last_child_seq
-        and footer_lg._recalc_seq > root_lg._recalc_seq)
+    check("F2: legend Recalculate called after its last child and after header",
+        legend_lg._recalc_count >= 1 and legend_lg._recalc_seq > legend_lg._last_child_seq
+        and legend_lg._recalc_seq > header_lg._recalc_seq)
 
-    -- Step until first scan completes; record worst think time and total thinks.
+    local function find_f_row_names()
+        return find_f_widgets("TextBlock", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "console index "
+        end)
+    end
+    local function find_f_tiles(tooltip_prefix)
+        return find_f_widgets("Button", function(w)
+            return type(w.ToolTip) == "string"
+                and string.sub(w.ToolTip, 1, #tooltip_prefix) == tooltip_prefix
+        end)
+    end
+    local function find_f_footer_text()
+        local tbs = find_f_widgets("TextBlock")
+        return tbs[#tbs] and tbs[#tbs].Text or nil
+    end
+
+    -- Step until first scan completes; record worst scan think time and total thinks.
     local first_scan_steps = 1
     local first_scan_worst = open_elapsed
     for _ = 1, 200 do
-        local rows_now = find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 4) == "[1] "
-        end)
-        if #rows_now > 0 then
+        if last_step_completed then
             break
         end
         clock = clock + (1 / 60)
@@ -5494,19 +6375,38 @@ end)()
         first_scan_worst <= 0.0061, string.format("%.3f ms", first_scan_worst * 1000))
     eq("F3: first scan took GetItems snapshot exactly once", sub_3k_get_items_calls, 1)
 
-    -- Verify all 15 turrets rendered (shared loader, multi-slot railgun, no-loader hardpoint).
-    local rendered_headers = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-    end)
-    eq("Data precondition: all 15 turrets rendered", #rendered_headers, 15)
+    -- N1: first draw builds 14 rows at most 2 per think (7 draw thinks: 2, 4, 6, 8, 10, 12, 14).
+    do
+        local first_draw_thinks = 0
+        local first_draw_max_delta = 0
+        for _ = 1, 20 do
+            local prev_n = #find_f_row_names()
+            if prev_n >= 14 then
+                break
+            end
+            clock = clock + (1 / 60)
+            f_think()
+            local delta = #find_f_row_names() - prev_n
+            first_draw_thinks = first_draw_thinks + 1
+            if delta > first_draw_max_delta then
+                first_draw_max_delta = delta
+            end
+        end
+        eq("N1: first draw of 14 rows took 7 thinks at 2 rows/think", first_draw_thinks, 7)
+        check("N1: no first-draw think built more than 2 rows",
+            first_draw_max_delta <= 2, tostring(first_draw_max_delta))
+    end
+
+    -- Verify 14 loader-backed turrets rendered (Turret 15 Hardpoint has no loader -> filtered out by M1!).
+    eq("M1/Data precondition: 14 loader-backed turrets rendered (hardpoint filtered out)", #find_f_row_names(), 14)
     local rail_details = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "multi-slot: not yet", 1, true) ~= nil
+        return w.Text == "Multi-slot loader: not supported yet"
     end)
-    eq("Data precondition: multi-slot railgun row shown", #rail_details, 1)
-    local hp_details = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "no loader", 1, true) ~= nil
+    eq("M1/Data precondition: multi-slot railgun row shown", #rail_details, 1)
+    local hp_names = find_f_widgets("TextBlock", function(w)
+        return w.Text == "Hardpoint"
     end)
-    eq("Data precondition: no-loader hardpoint row shown", #hp_details, 1)
+    eq("M1/Data precondition: no-loader hardpoint filtered out", #hp_names, 0)
 
     -- F4: verify shared loader (turrets 1 & 2) was checked exactly once per distinct identifier (32 total, not 64).
     local shared_can_first_pass = loader_can_calls[shared_loader.ID] or 0
@@ -5514,7 +6414,7 @@ end)()
         shared_can_first_pass, 32)
 
     -- Helper: run one complete steady-state pass (advancing wall clock >= 1.0 s) and return step count & worst elapsed.
-    local function run_one_steady_pass()
+    local function run_one_steady_pass(draw_thinks)
         clock = clock + 1.2
         local get_before = sub_3k_get_items_calls
         local steps = 0
@@ -5533,8 +6433,10 @@ end)()
             end
             clock = clock + (1 / 60)
         end
-        -- F3: the finished pass is drawn in its own thinks: one to build the models, then up to 4 of the 15 rows each.
-        for _ = 1, 5 do
+        -- F3: the finished pass is drawn in its own thinks: 5 for pure in-place updates (1 model + 4 row thinks),
+        -- or more when rows rebuild/spread-build (N1/N2).
+        local n_draw = draw_thinks or 5
+        for _ = 1, n_draw do
             clock = clock + (1 / 60)
             local scans = panel_step_calls
             f_think()
@@ -5611,117 +6513,115 @@ end)()
     eq("F1: open dropdown stays Dropped=true", kept_dd.Dropped, true)
     eq("F1: refresh with open dropdown creates 0 widgets", widgets_created, 0)
 
-    -- F1: changed condition, count, choice, and swap state update IN PLACE (0 widgets created, 0 ClearChildren).
+    -- F1/M10: changed condition, count, choice, and swap state update IN PLACE (0 widgets created, 0 ClearChildren).
     t3_state.loaded.Condition = 45
     t3_state.loaded.ConditionPercentage = 45
     -- Replace one non-ammo item with an extra free physicoriumammobox (count 2 -> 3, keeps 3,000 items).
     sub_3k_raw_items[#sub_3k_raw_items - 1] = make_ammo_box(next_id(), "physicoriumammobox", 100, sub_3k, 28, 0)
-    -- Change choice on bot-manned Turret 1 (show_send stays false, ammo buttons stay same two ids).
+    -- Change choice on bot-manned Turret 1 (show_send stays false, tiles stay same three ids).
     t1_shared_a.AddTag("ammowant:coilgunammoboxpiercing")
-    -- Start a pending swap on Turret 3 so swap_state changes "" -> "swapping: Bob" and Send disables.
+    -- Start a pending swap on Turret 3 so status changes to "Bob is swapping to ..." and Send disables.
     print = function() end
     TurretAmmoOrders.send(bot_bob.ID, 3, { turret_id = t3_state.turret.ID })
     print = real_print
 
     reset_gui_metrics()
     run_one_steady_pass()
-    eq("F1: condition/count/choice/swap change creates 0 widgets", widgets_created, 0)
-    eq("F1: condition/count/choice/swap change clears 0 children", clear_children_calls, 0)
-    check("F1: changed condition (45%) updated in place",
+    eq("F1/M10: condition/count/choice/swap change creates 0 widgets", widgets_created, 0)
+    eq("F1/M10: condition/count/choice/swap change clears 0 children", clear_children_calls, 0)
+    check("F1/M10: changed condition (45%) updated loaded bar width in place",
+        (prop_writes.RelativeSize or 0) >= 1, tostring(prop_writes.RelativeSize))
+    check("F1/M10: changed count (x3) updated in place",
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x3" end) >= 1)
+    local t1_chosen_piercing = find_f_tiles("Piercing Coilgun Ammunition Box")
+    eq("F1/M10: changed choice Selected=true updated in place", t1_chosen_piercing[1].Selected, true)
+    check("F1/M10: changed choice tooltip updated in place",
+        string.find(t1_chosen_piercing[1].ToolTip, "Click again to clear", 1, true) ~= nil,
+        tostring(t1_chosen_piercing[1].ToolTip))
+    check("F1/M10: changed swap state updated in place",
         #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.find(w.Text, "45%", 1, true) ~= nil
-        end) >= 1)
-    check("F1: changed count (x3) updated in place",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) >= 1)
-    local t1_chosen_piercing = find_f_widgets("Button", function(w)
-        return w.Text == "* Piercing Coilgun Ammunition Box x1"
-    end)
-    eq("F1: changed choice label updated in place", #t1_chosen_piercing, 1)
-    eq("F1: changed choice Selected=true updated in place", t1_chosen_piercing[1].Selected, true)
-    check("F1: changed swap state (swapping: Bob) updated in place",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.find(w.Text, "swapping: Bob", 1, true) ~= nil
+            return w.Text == "Bob is swapping to Physicorium Coilgun Ammunition Box"
         end) == 1)
     eq("F1: Send dropdown disabled in place while swapping", kept_dd.ButtonEnabled, false)
+    local off_send = find_f_widgets("Button", function(w) return w.Text == "Send" end)[1]
+    eq("F1: disabled Send button loses its bright border", off_send.Children[#off_send.Children].Color.R, 54)
     eq("F1: Send button disabled in place while swapping",
         find_f_widgets("Button", function(w) return w.Text == "Send" end)[1].Enabled, false)
 
-    -- F2: structure change waits while dropdown is open; rebuilds once when dropdown closes,
-    -- with every LayoutGroup having Recalculate called after its last child and top-down before tick ends.
-    -- Add a brand-new ammo type (coilgunharpoonbox) so coilgun rows gain a 3rd ammo button -> structure change!
-    sub_3k_raw_items[#sub_3k_raw_items - 2] = make_ammo_box(next_id(), "coilgunharpoonbox", 100, sub_3k, 29, 0)
-    reset_gui_metrics()
-    run_one_steady_pass()
-    eq("F2: structure change waits while dropdown is open (0 ClearChildren)", clear_children_calls, 0)
-    eq("F2: structure change waits while dropdown is open (0 widgets created)", widgets_created, 0)
-    eq("F2: dropdown still intact while waiting", find_f_widgets("DropDown")[1], kept_dd)
+    -- F2 & N2-N3: structure change on row 3 waits while row 3's dropdown is open (other changed rows rebuild
+    -- inside their own row_frames without waiting, 0 ListBox.Content clears); when row 3's dropdown closes,
+    -- row 3 rebuilds inside its existing row_frame with every created LayoutGroup recalculated top-down.
+    -- Add a brand-new ammo type (coilgunharpoonbox) so coilgun rows 1..6 gain a tile -> per-row structure change!
+    do
+        local row3_frame_f2 = active_list_box.Content.Children[3]
+        sub_3k_raw_items[#sub_3k_raw_items - 2] = make_ammo_box(next_id(), "coilgunharpoonbox", 100, sub_3k, 29, 0)
+        reset_gui_metrics()
+        run_one_steady_pass(6)
+        eq("F2/N2: same turret list causes 0 full-list ClearChildren", content_clear_calls, 0)
+        eq("F2/N3: row 3 waits while its own dropdown is open (0 clears on row 3)",
+            cleared_widgets[row3_frame_f2] or 0, 0)
+        eq("F2/N3: other 5 changed coilgun rows rebuilt without waiting for row 3's dropdown", clear_children_calls, 5)
+        eq("F2: dropdown still intact while waiting", find_f_widgets("DropDown")[1], kept_dd)
 
-    -- Close dropdown -> next think rebuilds ONCE and calls Recalculate on every created LayoutGroup top-down.
-    kept_dd.Dropped = false
-    reset_gui_metrics()
-    clock = clock + (1 / 60)
-    f_think()
-    eq("F2: structure change rebuilds once after dropdown closes", clear_children_calls, 1)
-    check("F2: structure change created row layout groups", #created_layout_groups > 15,
-        tostring(#created_layout_groups))
-    local all_recalc_after_children = true
-    local all_top_down = true
-    for _, lg in ipairs(created_layout_groups) do
-        if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
-            all_recalc_after_children = false
-        end
-        if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
-            if lg._recalc_seq <= lg.Parent._recalc_seq then
-                all_top_down = false
+        -- Close dropdown -> next think rebuilds ONLY row 3 and calls Recalculate on its LayoutGroups top-down.
+        kept_dd.Dropped = false
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("F2/N2: row 3 rebuilds inside its existing row_frame after dropdown closes", clear_children_calls, 1)
+        eq("F2/N2: closing dropdown clears row 3 frame only (0 ListBox.Content clears)", content_clear_calls, 0)
+        eq("F2/N2: row 3 frame was the cleared widget", cleared_widgets[row3_frame_f2] or 0, 1)
+        check("F2: row 3 rebuild created its 5 row layout groups", #created_layout_groups == 5,
+            tostring(#created_layout_groups))
+        local all_recalc_after_children = true
+        local all_top_down = true
+        for _, lg in ipairs(created_layout_groups) do
+            if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
+                all_recalc_after_children = false
+            end
+            if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
+                if lg._recalc_seq <= lg.Parent._recalc_seq then
+                    all_top_down = false
+                end
             end
         end
+        eq("F2: every LayoutGroup had Recalculate called after its last child before tick ended",
+            all_recalc_after_children, true)
+        eq("F2: nested LayoutGroups recalculated top-down (parent before child)", all_top_down, true)
     end
-    eq("F2: every LayoutGroup had Recalculate called after its last child before tick ended",
-        all_recalc_after_children, true)
-    eq("F2: nested LayoutGroups recalculated top-down (parent before child)", all_top_down, true)
 
-    -- F5: clicks (set, shared-loader refusal, send, clear) perform ZERO item scans and update the row in the same tick!
-    -- First clear Turret 3's swap via Clear button click.
-    local clear_btns_f = find_f_widgets("Button", function(w) return w.Text == "Clear" end)
-    local t3_clear_btn = clear_btns_f[3]
+    -- F5/M6: clicks (set, shared-loader refusal, send, click-again-to-clear) perform ZERO item scans
+    -- and update the row in the same tick!
+    -- First clear Turret 3's swap by clicking its chosen Physicorium tile again (M6: no Clear button).
+    local t3_phys_tile = find_f_tiles("Physicorium Coilgun Ammunition Box")[3]
     local scans_before_click = sub_3k_get_items_calls
     print = function() end
-    t3_clear_btn.OnClicked()
+    t3_phys_tile.OnClicked()
     print = real_print
-    eq("F5: Clear click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
-    eq("F5: Clear click removes tag in same tick", t3_state.turret.HasTag("ammowant:physicoriumammobox"), false)
-    eq("F5: Clear click updates row in same tick (Send row removed)", #find_f_widgets("DropDown"), 0)
+    eq("F5/M6: click-chosen-to-clear performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
+    eq("F5/M6: click-chosen-to-clear removes tag in same tick",
+        t3_state.turret.HasTag("ammowant:physicoriumammobox"), false)
+    eq("F5/M6: click-chosen-to-clear updates row in same tick (Send row removed)", #find_f_widgets("DropDown"), 0)
 
-    -- Click ammo button on Turret 4 (unmanned coilgun) -> 0 scans, same-tick row update with * mark and Send row!
-    local t4_phys_btns = find_f_widgets("Button", function(w)
-        return w.Text == "Physicorium Coilgun Ammunition Box x3"
-    end)
+    -- Click ammo tile on Turret 4 (unmanned coilgun) -> 0 scans, same-tick row update with chosen mark and Send row!
+    local t4_phys_btns = find_f_tiles("Physicorium Coilgun Ammunition Box")
     scans_before_click = sub_3k_get_items_calls
     t4_phys_btns[4].OnClicked()
     eq("F5: Set click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
     eq("F5: Set click writes ammowant tag", t4_turret.HasTag("ammowant:physicoriumammobox"), true)
     eq("F5: Set click updates row in same tick (Send dropdown appeared)", #find_f_widgets("DropDown"), 1)
-    check("F5: Set click updates chosen button label in same tick",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) == 1)
+    eq("F5/M6: Set click marks chosen tile Selected=true in same tick",
+        find_f_tiles("Physicorium Coilgun Ammunition Box")[4].Selected, true)
 
     -- Shared-loader refusal on Turret 2 (shares loader with Turret 1, which wants coilgunammoboxpiercing): 0 scans!
     scans_before_click = sub_3k_get_items_calls
-    local t2_phys_btns = find_f_widgets("Button", function(w)
-        return w.Text == "Physicorium Coilgun Ammunition Box x3"
-    end)
+    local t2_phys_btns = find_f_tiles("Physicorium Coilgun Ammunition Box")
     t2_phys_btns[2].OnClicked()
     eq("F5: shared-loader refusal click performs 0 item scans", sub_3k_get_items_calls, scans_before_click)
     eq("F5: shared-loader refusal wrote no tag on Turret 2", t2_shared_b.HasTag("ammowant:physicoriumammobox"), false)
-    local res_tbs = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.sub(w.Text, 1, 8) == "Result: "
-    end)
-    check("F5: shared-loader refusal names [1] Coilgun Shared A in footer",
-        res_tbs[1] ~= nil and string.find(res_tbs[1].Text, "shared with [1] Coilgun Shared A", 1, true) ~= nil,
-        tostring(res_tbs[1] and res_tbs[1].Text))
+    check("F5/M9: shared-loader refusal names [1] Coilgun Shared A in footer",
+        string.find(find_f_footer_text() or "", "shared with [1] Coilgun Shared A", 1, true) ~= nil,
+        tostring(find_f_footer_text()))
 
     -- Click Send on Turret 4 -> 0 item scans, builds MoveItem, updates row in same tick!
     scans_before_click = sub_3k_get_items_calls
@@ -5735,14 +6635,14 @@ end)()
     eq("F5: Send click disables Send button in same tick",
         find_f_widgets("Button", function(w) return w.Text == "Send" end)[1].Enabled, false)
 
-    -- F5: console `turretammo list` still runs its own full scan and prints all 15 turrets.
+    -- F5/M1: console `turretammo list` still runs its own full scan and prints all 15 turrets (including Hardpoint).
     local scans_before_console = sub_3k_get_items_calls
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     commands["turretammo"].fn({ "list" })
     print = real_print
     eq("F5: console list keeps its own full scan", sub_3k_get_items_calls, scans_before_console + 1)
-    eq("F5: console list outputs all 15 turrets", #printed, 15)
+    eq("F5/M1: console list still outputs all 15 turrets", #printed, 15)
 
     -- F4: counts are NOT published mid-pass (mutate count mid-pass; old count stays until pass completes).
     sub_3k_raw_items[#sub_3k_raw_items - 3] = make_ammo_box(next_id(), "physicoriumammobox", 100, sub_3k, 31, 0)
@@ -5750,23 +6650,18 @@ end)()
     f_think() -- start pass (only first ~40 items read; not finished yet!)
     f_think()
     check("F4: mid-pass count is not published yet (still x3, not x4)",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x3"
-        end) == 1)
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x3" end) >= 1
+        and #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) == 0)
     -- Finish the pass: now x4 is published.
     for _ = 1, 200 do
         clock = clock + (1 / 60)
         f_think()
-        if #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x4"
-        end) == 1 then
+        if #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) >= 1 then
             break
         end
     end
-    eq("F4: completed pass publishes updated x4 count",
-        #find_f_widgets("Button", function(w)
-            return w.Text == "* Physicorium Coilgun Ammunition Box x4"
-        end), 1)
+    check("F4: completed pass publishes updated x4 count",
+        #find_f_widgets("TextBlock", function(w) return w.Text == "x4" end) >= 1)
 
     -- F4: turret cache re-finds at >= 30 s, and immediately when a cached turret is Removed.
     turret_get_comp_calls = 0
@@ -5791,7 +6686,7 @@ end)()
     print = real_print
 
     -- F7: closing the panel prints the evidence line with worst step ms, steps, items, and rebuild count.
-    local close_btn_f = find_f_widgets("Button", function(w) return w.Text == "Close" end)[1]
+    local close_btn_f = find_f_widgets("Button", function(w) return w.Text == "X" end)[1]
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     close_btn_f.OnClicked()
@@ -5808,7 +6703,8 @@ end)()
     check("F7: steps are counted", (tonumber(f7_steps) or 0) > 100, tostring(f7_steps))
     check("F7: rebuilds are counted", (tonumber(f7_rebuilds) or 0) >= 2, tostring(f7_rebuilds))
 
-    -- F6: closed does zero work, and reopening in the same round shows all 15 rows AT ONCE with 0 item scans!
+    -- F6: closed does zero work, and reopening in the same round shows rows at once (first 2, rest spread)
+    -- with 0 scans.
     non_ammo_reads = {}
     local scans_while_closed_start = sub_3k_get_items_calls
     for _ = 1, 20 do
@@ -5824,18 +6720,21 @@ end)()
     eq("F6: reopen shows panel immediately", #screen_children_f, 1)
     eq("F6: reopen shows zero Reading turrets... placeholder",
         #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 0)
-    local reopened_headers = find_f_widgets("TextBlock", function(w)
-        return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-    end)
-    eq("F6: reopen shows all 15 rows at once on open tick", #reopened_headers, 15)
+    eq("F6/N1: reopen builds first 2 loader-backed rows on open tick", #find_f_row_names(), 2)
     eq("F6: reopen performed zero item scans on open tick", sub_3k_get_items_calls, scans_while_closed_start)
+    for _ = 1, 6 do
+        clock = clock + (1 / 60)
+        f_think()
+    end
+    eq("F6/N1: reopen finishes all 14 loader-backed rows across 7 thinks with 0 scans", #find_f_row_names(), 14)
+    eq("F6/N1: reopen spread build performed zero item scans", sub_3k_get_items_calls, scans_while_closed_start)
 
     -- F6: close mid-pass stops unfinished pass; zero work while closed.
     clock = clock + 2.0
     f_think() -- starts a pass
     local scans_mid_pass = sub_3k_get_items_calls
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     non_ammo_reads = {}
     for _ = 1, 10 do
@@ -5849,6 +6748,11 @@ end)()
     setting_hit_f = true
     f_think()
     setting_hit_f = false
+    -- Finish N1 spread build (6 more thinks for rows 3..14) before starting the next scan pass.
+    for _ = 1, 6 do
+        clock = clock + (1 / 60)
+        f_think()
+    end
     clock = clock + 2.0
     f_think() -- starts pass on sub_3k
     Submarine.MainSub = sub_other
@@ -5880,19 +6784,17 @@ end)()
     local f_core_think = hook_adds["think/turretammo.think"]
     local f_crew_patch = patches["turretammo.crewaioperate.before"]
 
-    -- Wait for panel to finish its fresh open scan so all 15 rows are rendered.
+    -- Wait for panel to finish its fresh open scan and N1 spread build so all 14 loader-backed rows are rendered.
     for _ = 1, 200 do
         clock = clock + (1 / 60)
         f_think()
-        if #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 4) == "[1] "
-        end) > 0 then
+        if #find_f_row_names() >= 14 then
             break
         end
     end
 
-    -- H9: at most 4 rows updated per draw think (change all single-slot loaded boxes so 13 rows change text).
-    -- First advance past any active back-off countdown so only detail_tb.Text changes on the 13 single-slot rows.
+    -- H9: at most 4 rows updated per draw think (change all single-slot loaded boxes so 13 rows update bar width).
+    -- First advance past any active back-off countdown so only bar_frame.RectTransform.RelativeSize changes.
     clock = clock + 40.0
     run_one_steady_pass()
     for _, box_item in ipairs(single_slot_loaded_boxes) do
@@ -5909,18 +6811,18 @@ end)()
         clock = clock + (1 / 60)
     end
     eq("H9 draw-cap setup: scan completed", last_step_completed, true)
-    -- Draw think 1 builds row models only (0 row detail_tb Text writes).
+    -- Draw think 1 builds row models only (0 bar RelativeSize writes).
     reset_gui_metrics()
     clock = clock + (1 / 60)
     f_think()
-    eq("H9: draw think 1 builds models with 0 row Text writes", prop_writes.Text or 0, 0)
+    eq("H9: draw think 1 builds models with 0 row bar writes", prop_writes.RelativeSize or 0, 0)
     -- Draw thinks 2..5 update at most 4 rows each (total 13 single-slot rows changed -> 4, 4, 4, 1).
     local draw_think_writes = {}
     for d = 1, 4 do
         reset_gui_metrics()
         clock = clock + (1 / 60)
         f_think()
-        draw_think_writes[d] = prop_writes.Text or 0
+        draw_think_writes[d] = prop_writes.RelativeSize or 0
         check("H9: draw think " .. tostring(d + 1) .. " updates at most 4 rows",
             draw_think_writes[d] <= 4, tostring(draw_think_writes[d]))
     end
@@ -5928,21 +6830,17 @@ end)()
         draw_think_writes[1] + draw_think_writes[2] + draw_think_writes[3] + draw_think_writes[4], 13)
 
     -- H9: a click rebuilds immediately even with a dropdown open (F2 exception).
-    -- Put a wanted tag on unmanned Turret 4 via its ammo button so a dropdown exists, open it, then click Clear.
+    -- Put a wanted tag on unmanned Turret 4 via its ammo tile so a dropdown exists, open it, then click tile to clear.
     local h9_dd_before = find_f_widgets("DropDown")
     if #h9_dd_before == 0 then
-        local phys_btns_h9 = find_f_widgets("Button", function(w)
-            return type(w.Text) == "string"
-                and string.find(w.Text, "Physicorium Coilgun Ammunition Box", 1, true) ~= nil
-        end)
-        phys_btns_h9[4].OnClicked()
+        find_f_tiles("Physicorium Coilgun Ammunition Box")[4].OnClicked()
         h9_dd_before = find_f_widgets("DropDown")
     end
     check("H9 click-with-dropdown setup: dropdown present", #h9_dd_before >= 1)
     h9_dd_before[1].Dropped = true
     reset_gui_metrics()
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Clear" end)[4].OnClicked()
+    find_f_tiles("Physicorium Coilgun Ammunition Box")[4].OnClicked()
     print = real_print
     eq("H9: click rebuilds immediately with dropdown open (ClearChildren=1)", clear_children_calls, 1)
     eq("H9: click with dropdown open applied structure change immediately", #find_f_widgets("DropDown"), 0)
@@ -5973,15 +6871,10 @@ end)()
     eq("H1 setup: pass reached build_entries and built Turret 1 with old tag", h1_build_started, true)
     eq("H1 setup: pass has not completed yet", last_step_completed, false)
     -- Click Piercing on Turret 1 mid-pass!
-    local t1_pierce_btn = find_f_widgets("Button", function(w)
-        return type(w.Text) == "string" and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-    end)[1]
+    local t1_pierce_btn = find_f_tiles("Piercing Coilgun Ammunition Box")[1]
     t1_pierce_btn.OnClicked()
-    check("H1: click immediately marked Piercing on Turret 1",
-        #find_f_widgets("Button", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 2) == "* "
-                and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-        end) == 1)
+    eq("H1: click immediately marked Piercing on Turret 1",
+        find_f_tiles("Piercing Coilgun Ammunition Box")[1].Selected, true)
     -- Finish the running pass without starting a new one!
     for _ = 1, 200 do
         clock = clock + (1 / 60)
@@ -5996,13 +6889,10 @@ end)()
     end
     eq("H1: click mid-pass did not drop or restart the running pass (only 1 GetItems)",
         sub_3k_get_items_calls, scans_before_h1 + 1)
-    eq("H1: completed older pass did NOT undo the click (Piercing still marked *)",
-        #find_f_widgets("Button", function(w)
-            return type(w.Text) == "string" and string.sub(w.Text, 1, 2) == "* "
-                and string.find(w.Text, "Piercing Coilgun Ammunition Box", 1, true) ~= nil
-        end), 1)
-    -- Clear Turret 1 tag so shared loader stays clean.
-    find_f_widgets("Button", function(w) return w.Text == "Clear" end)[1].OnClicked()
+    eq("H1: completed older pass did NOT undo the click (Piercing still chosen)",
+        find_f_tiles("Piercing Coilgun Ammunition Box")[1].Selected, true)
+    -- Clear Turret 1 tag by clicking Piercing again (M6) so shared loader stays clean.
+    find_f_tiles("Piercing Coilgun Ammunition Box")[1].OnClicked()
 
     -- H2: panel Send finding no usable box in its cached pool requests a pass and returns exact refusal text;
     -- console send keeps the unchanged refusal text.
@@ -6013,7 +6903,7 @@ end)()
         end
     end
     t4_turret.AddTag("ammowant:physicoriumammobox")
-    run_one_steady_pass()
+    run_one_steady_pass(6)
     -- Now deplete all physicorium boxes AFTER the pass completed so cached pool has only Condition=0 boxes.
     for _, b in ipairs(phys_boxes_in_3k) do
         b.Condition = 0
@@ -6046,7 +6936,7 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 6 do
         clock = clock + (1 / 60)
         f_think()
     end
@@ -6144,75 +7034,94 @@ end)()
         f_think()
     end
 
-    -- H4: newest data wins — when a newer pass is queued, an older pending_apply is dropped (not applied over it),
-    -- while the queued pass still obeys F2 when a dropdown is open.
-    t3_state.turret.AddTag("ammowant:physicoriumammobox")
-    run_one_steady_pass()
-    local h4_dd = find_f_widgets("DropDown")[1]
-    check("H4 setup: dropdown exists on Turret 3", h4_dd ~= nil)
-    h4_dd.Dropped = true
-    -- Pass 1: introduce a structure change (remove harpoon box so coilgun rows lose harpoon button -> pending_apply!).
-    local saved_harpoon_slot = nil
-    local saved_harpoon_item = nil
-    for idx_i = #sub_3k_raw_items, 1, -1 do
-        local it = sub_3k_raw_items[idx_i]
-        if it.Prefab ~= nil and it.Prefab.Identifier ~= nil and it.Prefab.Identifier.Value == "coilgunharpoonbox" then
-            saved_harpoon_slot = idx_i
-            saved_harpoon_item = it
-            sub_3k_raw_items[idx_i] = make_item({
-                id = next_id(), name = "wire", prefab_id = "wire",
-                prefab = non_ammo_prefabs["wire"], tags = { "smallitem" }, submarine = sub_3k,
-            })
-            break
+    -- H4: newest data wins — when a newer pass is queued while row 3's dropdown is open,
+    -- row 3's deferred Pass 1 rebuild is superseded by Pass 2 (row 3 rebuilds ONCE on close, never for Pass 1),
+    -- while Pass 2 still obeys F2/N3 for row 3 as long as its dropdown stays open.
+    do
+        t3_state.turret.AddTag("ammowant:physicoriumammobox")
+        run_one_steady_pass(6)
+        local h4_dd = find_f_widgets("DropDown")[1]
+        local h4_row3_frame = active_list_box.Content.Children[3]
+        check("H4 setup: dropdown exists on Turret 3", h4_dd ~= nil)
+        h4_dd.Dropped = true
+        -- Pass 1: introduce a structure change (remove harpoon box so coilgun rows lose it -> row 3 deferred!).
+        local saved_harpoon_slot = nil
+        local saved_harpoon_item = nil
+        for idx_i = #sub_3k_raw_items, 1, -1 do
+            local it = sub_3k_raw_items[idx_i]
+            if it.Prefab ~= nil and it.Prefab.Identifier ~= nil
+                and it.Prefab.Identifier.Value == "coilgunharpoonbox" then
+                saved_harpoon_slot = idx_i
+                saved_harpoon_item = it
+                sub_3k_raw_items[idx_i] = make_item({
+                    id = next_id(), name = "wire", prefab_id = "wire",
+                    prefab = non_ammo_prefabs["wire"], tags = { "smallitem" }, submarine = sub_3k,
+                })
+                break
+            end
         end
-    end
-    check("H4 setup: found harpoon box to toggle structure", saved_harpoon_slot ~= nil)
-    reset_gui_metrics()
-    run_one_steady_pass()
-    eq("H4 setup: Pass 1 structure change deferred into pending_apply (0 rebuilds)", clear_children_calls, 0)
-    -- Pass 2: while dropdown is STILL open, add coilgunammobox (usable Cond 100) so Pass 2 has a DIFFERENT structure!
-    local saved_extra_slot = #sub_3k_raw_items - 5
-    local saved_extra_item = sub_3k_raw_items[saved_extra_slot]
-    sub_3k_raw_items[saved_extra_slot] = make_ammo_box(next_id(), "coilgunammobox", 100, sub_3k, 32, 0)
-    clock = clock + 1.5
-    last_step_completed = false
-    for _ = 1, 200 do
-        f_think()
-        if last_step_completed then
-            break
+        check("H4 setup: found harpoon box to toggle structure", saved_harpoon_slot ~= nil)
+        reset_gui_metrics()
+        run_one_steady_pass(6)
+        eq("H4/N3 setup: Pass 1 structure change deferred on row 3 (0 row-3 clears)",
+            cleared_widgets[h4_row3_frame] or 0, 0)
+        -- Pass 2: while dropdown is STILL open, add coilgunammobox (Cond 100) for a DIFFERENT structure!
+        local saved_extra_slot = #sub_3k_raw_items - 5
+        local saved_extra_item = sub_3k_raw_items[saved_extra_slot]
+        sub_3k_raw_items[saved_extra_slot] = make_ammo_box(next_id(), "coilgunammobox", 100, sub_3k, 32, 0)
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then
+                break
+            end
+            clock = clock + (1 / 60)
         end
+        eq("H4 setup: Pass 2 completed and queued while dropdown open", last_step_completed, true)
+        -- Close dropdown RIGHT NOW (before next think): row 3 must rebuild ONCE directly to Pass 2 (Pass 1 dropped)!
+        h4_dd.Dropped = false
+        reset_gui_metrics()
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("H4/N2: closing dropdown after Pass 2 queued rebuilds row 3 ONCE (Pass 1 dropped)",
+            cleared_widgets[h4_row3_frame] or 0, 1)
+        check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box count x1 present)",
+            #find_f_tiles("Coilgun Ammunition Box") >= 1
+            and #find_f_widgets("TextBlock", function(w) return w.Text == "x1" end) >= 1)
+        -- Subcase 4b: keep dropdown open across Pass 2 queueing -> row 3 still obeys F2/N3 (0 clears until closed)!
+        local h4_dd2 = find_f_widgets("DropDown")[1]
+        h4_dd2.Dropped = true
+        sub_3k_raw_items[saved_extra_slot] = saved_extra_item
+        sub_3k_raw_items[saved_harpoon_slot] = saved_harpoon_item
+        reset_gui_metrics()
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then
+                break
+            end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("H4/N3: queued pass still obeys F2 on row 3 while dropdown open (0 row-3 clears)",
+            cleared_widgets[h4_row3_frame] or 0, 0)
+        h4_dd2.Dropped = false
+        reset_gui_metrics()
         clock = clock + (1 / 60)
-    end
-    eq("H4 setup: Pass 2 completed and queued while dropdown open", last_step_completed, true)
-    -- Close dropdown RIGHT NOW (before next think): if old pending_apply wasn't dropped, Pass 1 would rebuild first!
-    h4_dd.Dropped = false
-    reset_gui_metrics()
-    clock = clock + (1 / 60)
-    f_think()
-    eq("H4: closing dropdown after Pass 2 queued does ONLY 1 rebuild (Pass 1 dropped)", clear_children_calls, 1)
-    check("H4: rendered widgets reflect Pass 2 (Coilgun Ammunition Box x1 present)",
-        #find_f_widgets("Button", function(w) return w.Text == "Coilgun Ammunition Box x1" end) >= 1)
-    -- Subcase 4b: keep dropdown open across Pass 2 queueing -> still obeys F2 (0 rebuilds until closed)!
-    local h4_dd2 = find_f_widgets("DropDown")[1]
-    h4_dd2.Dropped = true
-    sub_3k_raw_items[saved_extra_slot] = saved_extra_item
-    sub_3k_raw_items[saved_harpoon_slot] = saved_harpoon_item
-    reset_gui_metrics()
-    clock = clock + 1.5
-    last_step_completed = false
-    for _ = 1, 200 do
         f_think()
-        if last_step_completed then
-            break
+        eq("H4/N3: deferred Pass 2 applies to row 3 once dropdown closes", cleared_widgets[h4_row3_frame] or 0, 1)
+        for _ = 1, 4 do
+            clock = clock + (1 / 60)
+            f_think()
         end
-        clock = clock + (1 / 60)
     end
-    f_think() -- processes queued_data while dropdown is open -> obeys F2!
-    eq("H4: queued pass still obeys F2 while dropdown open (0 rebuilds)", clear_children_calls, 0)
-    h4_dd2.Dropped = false
-    clock = clock + (1 / 60)
-    f_think()
-    eq("H4: deferred Pass 2 applies once dropdown closes", clear_children_calls, 1)
 
     -- H9: turret removed mid-pass (during build_entries) drops pass & rediscovers without error.
     clock = clock + 1.5
@@ -6221,7 +7130,7 @@ end)()
     t1_shared_a.GetTags = function()
         if not mid_rem_triggered then
             mid_rem_triggered = true
-            t15_hardpoint.Removed = true
+            t4_turret.Removed = true
         end
         return orig_t1_get_tags_rem()
     end
@@ -6236,17 +7145,14 @@ end)()
     t1_shared_a.GetTags = orig_t1_get_tags_rem
     eq("H9: turret removed mid-pass triggered during build_entries", mid_rem_triggered, true)
     eq("H9: pass recovered and completed after turret removed mid-pass", last_step_completed, true)
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
-    eq("H9: 14 turrets rendered after hardpoint removed mid-pass",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-        end), 14)
-    t15_hardpoint.Removed = false
+    eq("H9: 13 loader-backed turrets rendered after t4_turret removed mid-pass", #find_f_row_names(), 13)
+    t4_turret.Removed = false
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: loader removed mid-pass (during build_entries) drops pass & rediscovers without error.
     clock = clock + 1.5
@@ -6270,14 +7176,14 @@ end)()
     t1_shared_a.GetTags = orig_t1_get_tags_ldr
     eq("H9: loader removed mid-pass triggered during build_entries", mid_ldr_triggered, true)
     eq("H9: pass recovered and completed after loader removed mid-pass", last_step_completed, true)
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
     t4_loader.Removed = false
     eq("H9: t4_loader restored after mid-pass removal", t4_loader.Removed, false)
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: snapshot shorter than cached turret count (< 15 items) marks turret cache stale and re-finds turrets.
     local saved_sub3k_raw = sub_3k_raw_items
@@ -6297,13 +7203,10 @@ end)()
         f_think()
     end
     check("H9: snapshot shorter than cached turret count re-ran find_turrets", turret_get_comp_calls > 0)
-    eq("H9: shorter snapshot rendered 1 turret",
-        #find_f_widgets("TextBlock", function(w)
-            return type(w.Text) == "string" and string.match(w.Text, "^%[%d+%] ") ~= nil
-        end), 1)
+    eq("H9: shorter snapshot rendered 1 turret", #find_f_row_names(), 1)
     sub_3k_raw_items = saved_sub3k_raw
     clock = clock + 31.0
-    run_one_steady_pass()
+    run_one_steady_pass(7)
 
     -- H9: no main sub -> panel shows error placeholder cleanly without closing.
     Submarine.MainSub = nil
@@ -6321,7 +7224,7 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
@@ -6338,7 +7241,7 @@ end)()
     eq("H9: GetItems throwing does not close panel", #screen_children_f, 1)
     check("H9: GetItems throwing renders empty sub message cleanly",
         #find_f_widgets("TextBlock", function(w) return w.Text == "No turrets found on main submarine." end) == 1)
-    -- Restore 15 rows and close panel for H7 Data Precondition tests!
+    -- Restore 14 rows and close panel for H7 Data Precondition tests!
     clock = clock + 31.0
     last_step_completed = false
     for _ = 1, 200 do
@@ -6348,12 +7251,12 @@ end)()
             break
         end
     end
-    for _ = 1, 5 do
+    for _ = 1, 7 do
         clock = clock + (1 / 60)
         f_think()
     end
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     eq("H7 setup: panel is closed", #screen_children_f, 0)
 
@@ -6505,7 +7408,7 @@ end)()
     -- Now CLOSE the panel mid-pass! Gunner request must NOT be lost!
     local prev_comp_h7_close = select(2, TurretAmmoOrders.panel_snapshot()).completed_at
     print = function() end
-    find_f_widgets("Button", function(w) return w.Text == "Close" end)[1].OnClicked()
+    find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
     print = real_print
     local core_finished_after_close = false
     for _ = 1, 200 do
@@ -6543,6 +7446,8 @@ end)()
         has_line(printed, "error in core_scan:") and not has_line(printed, "disabled for this round"),
         table.concat(printed, "|"))
     -- Second error within ERROR_INTERVAL (10 s) logs 0 lines (rate-limited).
+    -- Step wall clock backwards slightly to end L1's 30 s fallback while mod_clock stays within ERROR_INTERVAL.
+    clock = clock - 1.0
     f_crew_patch.callback(t1_comp, h7_pt)
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
@@ -6625,6 +7530,937 @@ end)()
         f_think()
         setting_hit_f = false
     end
+
+    -- L8d (Data precondition: 3,000-item, 15-turret fixture, panel CLOSED, wanted box aboard):
+    -- gunner freshness at completed_at + 1.9 s (pool used, no request), + 2.1 s (request), and clock backwards.
+    ;(function()
+        local l_quiet = print
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = l_quiet
+        eq("L8d setup: panel closed", #screen_children_f, 0)
+        TurretAmmoOrders.clock = fake_clock
+        t1_shared_a.RemoveTag("ammowant:coilgunammoboxexplosive")
+        t1_shared_a.AddTag("ammowant:physicoriumammobox")
+        clock = 800.0
+        fake_now = 800.0
+        -- Complete a fresh core scan via gunner request.
+        local pt_seed = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        eq("L8d setup: initial CrewAIOperate requests scan",
+            select("#", f_crew_patch.callback(t1_comp, pt_seed)), 0)
+        for _ = 1, 200 do
+            f_core_think()
+            clock = clock + (1 / 60)
+            local _, snap_d = TurretAmmoOrders.panel_snapshot()
+            if snap_d ~= nil then
+                break
+            end
+        end
+        local _, pub_d = TurretAmmoOrders.panel_snapshot()
+        check("L8d setup: published snapshot exists", pub_d ~= nil and type(pub_d.completed_at) == "number")
+        local comp_at = pub_d.completed_at
+
+        -- At completed_at + 1.9 s: pool is fresh -> swap starts with 0 GetItems and 0 scan requests.
+        local l8d_steps = 0
+        local orig_step_l8d = scan.step
+        scan.step = function(scan_st, ops_t)
+            l8d_steps = l8d_steps + 1
+            return orig_step_l8d(scan_st, ops_t)
+        end
+        clock = comp_at + 1.9
+        sub_3k_get_items_calls = 0
+        local moves_before_19 = #constructed_moves
+        local pt_19 = { character = bot_alice, objective = make_operate_objective(bot_alice), PreventExecution = false }
+        print = function() end
+        local ret_19 = f_crew_patch.callback(t1_comp, pt_19)
+        print = l_quiet
+        eq("L8d (+1.9 s): pool used, swap starts", ret_19, false)
+        eq("L8d (+1.9 s): MoveItem built", #constructed_moves, moves_before_19 + 1)
+        eq("L8d (+1.9 s): 0 GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L8d (+1.9 s): no scan requested (0 scan.step)", l8d_steps, 0)
+
+        -- Release t1 pending swap without clearing published (clear then set invalidates decision cache too).
+        print = function() end
+        TurretAmmoOrders.clear(1)
+        TurretAmmoOrders.set(1, "physicoriumammobox")
+        print = l_quiet
+
+        -- At completed_at + 2.1 s: stale -> CrewAIOperate requests scan and core think steps it.
+        clock = comp_at + 2.1
+        sub_3k_get_items_calls = 0
+        l8d_steps = 0
+        local pt_21 = { character = bot_alice, objective = make_operate_objective(bot_alice), PreventExecution = false }
+        eq("L8d (+2.1 s): stale pool returns 0 values (searching)",
+            select("#", f_crew_patch.callback(t1_comp, pt_21)), 0)
+        eq("L8d (+2.1 s): 0 GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L8d (+2.1 s): scan requested and stepped once", l8d_steps, 1)
+        -- Finish that pass so completed_at updates.
+        for _ = 1, 200 do
+            clock = clock + (1 / 60)
+            f_core_think()
+            local _, snap_d2 = TurretAmmoOrders.panel_snapshot()
+            if snap_d2 ~= nil and snap_d2.completed_at ~= comp_at then
+                pub_d = snap_d2
+                break
+            end
+        end
+        check("L8d setup: second pass completed", pub_d.completed_at ~= comp_at)
+
+        -- Clock backwards (< completed_at): requests scan and core think steps it.
+        clock = pub_d.completed_at - 0.5
+        sub_3k_get_items_calls = 0
+        l8d_steps = 0
+        local pt_back = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        eq("L8d (clock backwards): returns 0 values (searching)",
+            select("#", f_crew_patch.callback(t1_comp, pt_back)), 0)
+        eq("L8d (clock backwards): 0 GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L8d (clock backwards): scan requested and stepped once", l8d_steps, 1)
+        scan.step = orig_step_l8d
+    end)()
+
+    -- L1 (Data precondition: 3,000-item, 15-turret fixture, panel CLOSED, wanted box aboard):
+    -- after a forced core scan error the gunner still starts the swap via direct search, the failing scan
+    -- is not stepped again within 30 s, decision caches as usual, shared scan is retried after 30 s,
+    -- a backwards clock ends the window, and reset_runtime_state clears it.
+    ;(function()
+        local l_quiet = print
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = l_quiet
+        TurretAmmoOrders.clock = function() return 0 end
+        t1_shared_a.AddTag("ammowant:physicoriumammobox")
+        t4_turret.AddTag("ammowant:coilgunammoboxexplosive") -- none aboard on sub_3k
+        local t4_comp_l1 = t4_turret.GetComponentString("Turret")
+        clock = 900.0
+        sub_3k_get_items_calls = 0
+
+        local l1_step_calls = 0
+        local l1_force_error = true
+        local orig_step_l1 = scan.step
+        scan.step = function(scan_st, ops_t)
+            l1_step_calls = l1_step_calls + 1
+            if l1_force_error then
+                error("forced L1 core scan error", 0)
+            end
+            return orig_step_l1(scan_st, ops_t)
+        end
+
+        -- Gunner triggers a scan request, then core think catches the forced error.
+        local pt_l1_seed = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        eq("L1 setup: initial CrewAIOperate requests scan",
+            select("#", f_crew_patch.callback(t1_comp, pt_l1_seed)), 0)
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        f_core_think()
+        print = l_quiet
+        eq("L1 setup: failing core scan stepped once", l1_step_calls, 1)
+        check("L1 setup: error logged without disabling mod",
+            has_line(printed, "error in core_scan:") and not has_line(printed, "disabled for this round"),
+            table.concat(printed, "|"))
+
+        -- Within 30 s (+1 s): gunner STILL starts swap via direct search and sets NO scan request.
+        l1_step_calls = 0
+        sub_3k_get_items_calls = 0
+        clock = 901.0
+        local moves_l1 = #constructed_moves
+        local pt_l1_swap = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        print = function() end
+        local ret_l1 = f_crew_patch.callback(t1_comp, pt_l1_swap)
+        print = l_quiet
+        eq("L1 (+1 s): gunner still starts swap after core scan error", ret_l1, false)
+        eq("L1 (+1 s): MoveItem constructed via direct search", #constructed_moves, moves_l1 + 1)
+        eq("L1 (+1 s): direct search read main sub items once", sub_3k_get_items_calls, 1)
+
+        -- Failing scan is NOT stepped again anywhere within 30 s (+5 s, +15 s, +29.9 s).
+        -- Also verify decision caching works during the fallback window (no_candidate cached for 5 s on t4).
+        clock = 905.0
+        f_core_think()
+        local pt_l1_t4 = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        sub_3k_get_items_calls = 0
+        eq("L1 (+5 s, no candidate): direct search returns 0 values",
+            select("#", f_crew_patch.callback(t4_comp_l1, pt_l1_t4)), 0)
+        eq("L1 (+5 s, no candidate): direct search ran once", sub_3k_get_items_calls, 1)
+        clock = 907.0
+        f_crew_patch.callback(t4_comp_l1, pt_l1_t4)
+        eq("L1 (+7 s, cached): decision cached as usual (0 extra GetItems)", sub_3k_get_items_calls, 1)
+        clock = 929.9
+        f_core_think()
+        eq("L1 (within 30 s): failing scan was NOT stepped again", l1_step_calls, 0)
+
+        -- After 30 s (+30.0 s): shared scan is tried again!
+        clock = 930.0
+        sub_3k_get_items_calls = 0
+        l1_force_error = false
+        eq("L1 (+30.0 s): shared scan tried again (returns 0 values)",
+            select("#", f_crew_patch.callback(t4_comp_l1, pt_l1_t4)), 0)
+        eq("L1 (+30.0 s): 0 direct GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L1 (+30.0 s): core think steps shared scan again", l1_step_calls, 1)
+
+        -- Backwards clock ends the 30 s fallback window immediately.
+        l1_force_error = true
+        clock = 960.0
+        print = function() end
+        f_roundend_core()
+        print = l_quiet
+        f_crew_patch.callback(t4_comp_l1, pt_l1_t4)
+        print = function() end
+        f_core_think() -- sets core_scan_failed_at = 960.0
+        print = l_quiet
+        l1_step_calls = 0
+        l1_force_error = false
+        clock = 959.0 -- clock went backwards!
+        sub_3k_get_items_calls = 0
+        eq("L1 (clock backwards): fallback window ended (returns 0 values)",
+            select("#", f_crew_patch.callback(t4_comp_l1, pt_l1_t4)), 0)
+        eq("L1 (clock backwards): 0 direct GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L1 (clock backwards): shared scan stepped immediately", l1_step_calls, 1)
+
+        -- reset_runtime_state (roundEnd) clears the 30 s fallback window.
+        l1_force_error = true
+        clock = 1000.0
+        print = function() end
+        f_roundend_core()
+        print = l_quiet
+        f_crew_patch.callback(t4_comp_l1, pt_l1_t4)
+        print = function() end
+        f_core_think() -- sets core_scan_failed_at = 1000.0
+        f_roundend_core() -- reset_runtime_state clears core_scan_failed_at
+        print = l_quiet
+        l1_step_calls = 0
+        l1_force_error = false
+        clock = 1001.0 -- only +1 s after error, but reset cleared the window!
+        sub_3k_get_items_calls = 0
+        eq("L1 (after reset_runtime_state): returns 0 values (no fallback)",
+            select("#", f_crew_patch.callback(t4_comp_l1, pt_l1_t4)), 0)
+        eq("L1 (after reset_runtime_state): 0 direct GetItems inside CrewAIOperate", sub_3k_get_items_calls, 0)
+        f_core_think()
+        eq("L1 (after reset_runtime_state): shared scan stepped immediately", l1_step_calls, 1)
+
+        t4_turret.RemoveTag("ammowant:coilgunammoboxexplosive")
+        scan.step = orig_step_l1
+    end)()
+
+    -- L2: same-frame core error returns { state = "error", error = <text> } to api_panel_step,
+    -- and the panel keeps its existing "error" handling (shows error placeholder, stays open, no second scan.step).
+    ;(function()
+        local l_quiet = print
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = l_quiet
+        TurretAmmoOrders.clock = function() return 0 end
+        t1_shared_a.AddTag("ammowant:physicoriumammobox")
+        clock = 1100.0
+
+        local l2_steps = 0
+        local orig_step_l2 = scan.step
+        scan.step = function()
+            l2_steps = l2_steps + 1
+            error("forced L2 same-frame boom", 0)
+        end
+        local pt_l2 = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        f_crew_patch.callback(t1_comp, pt_l2)
+        print = function() end
+        f_core_think() -- catches error at clock 1100.0
+        print = l_quiet
+        eq("L2 setup: core stepped once", l2_steps, 1)
+
+        -- Subcase 1: direct api_panel_step in same frame gets state="error" and error text, no second scan.step.
+        local l2_res = TurretAmmoOrders.panel_step()
+        eq("L2: same-frame panel_step state is error", l2_res.state, "error")
+        check("L2: same-frame panel_step carries error text",
+            type(l2_res.error) == "string" and string.find(l2_res.error, "forced L2 same-frame boom", 1, true) ~= nil,
+            tostring(l2_res.error))
+        eq("L2: no second scan.step in same frame", l2_steps, 1)
+        TurretAmmoOrders.panel_pause()
+
+        -- Subcase 2: panel opens in the same frame a core error happened -> stays open and displays error text!
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = l_quiet
+        clock = 1120.0
+        l2_steps = 0
+        f_crew_patch.callback(t1_comp, pt_l2)
+        print = function() end
+        f_core_think()
+        setting_hit_f = true
+        f_think() -- opens panel in same frame -> step_refresh() calls panel_step() -> sees state="error"!
+        setting_hit_f = false
+        print = l_quiet
+        eq("L2 panel: panel stays open on same-frame core error", #screen_children_f, 1)
+        eq("L2 panel: no second scan.step in same frame", l2_steps, 1)
+        check("L2 panel: existing error placeholder shows core error text",
+            #find_f_widgets("TextBlock", function(w)
+                return w.Text == "forced L2 same-frame boom"
+            end) == 1)
+        print = function() end
+        find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
+        print = l_quiet
+        scan.step = orig_step_l2
+    end)()
+
+    -- L8c: core completes a pass, panel steps in the same frame -> panel gets the rows, no second scan.step.
+    ;(function()
+        local l_quiet = print
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = l_quiet
+        TurretAmmoOrders.clock = function() return 0 end -- still clock so scan completes quickly
+        t1_shared_a.AddTag("ammowant:physicoriumammobox")
+        clock = 1200.0
+        local pt_l8c = {
+            character = bot_alice,
+            objective = make_operate_objective(bot_alice),
+            PreventExecution = false,
+        }
+        -- Open panel first so it has an active list_box (showing "Reading turrets..."), then pause panel_stepping
+        -- so core can finish the pass in one frame and panel steps in that exact same frame.
+        local l8c_steps = 0
+        local orig_step_l8c = scan.step
+        scan.step = function(scan_st, ops_t)
+            l8c_steps = l8c_steps + 1
+            return orig_step_l8c(scan_st, ops_t)
+        end
+        -- First open panel (steps once; 3,000 items capped at 300 -> still working, showing "Reading turrets...").
+        setting_hit_f = true
+        f_think()
+        setting_hit_f = false
+        eq("L8c setup: panel open and showing Reading turrets...",
+            #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 1)
+        -- Trigger gunner request and pause panel stepping so core takes over stepping this pass.
+        f_crew_patch.callback(t1_comp, pt_l8c)
+        TurretAmmoOrders.panel_pause()
+        -- Step core until the exact frame where core completes the pass (WITHOUT advancing clock after completion).
+        local completed_in_core = false
+        for _ = 1, 200 do
+            clock = clock + (1 / 60)
+            l8c_steps = 0
+            f_core_think()
+            local _, snap_c = TurretAmmoOrders.panel_snapshot()
+            if snap_c ~= nil then
+                completed_in_core = true
+                break
+            end
+        end
+        eq("L8c setup: core completed the pass", completed_in_core, true)
+        eq("L8c setup: core used 1 scan.step on completion frame", l8c_steps, 1)
+        -- In the EXACT SAME FRAME (same clock!), panel thinks -> api_panel_step returns ready with 0 extra scan.step!
+        f_think()
+        eq("L8c: panel stepping in same frame did NO second scan.step", l8c_steps, 1)
+        -- Draw thinks spread-build the 14 loader-backed rows received from core's same-frame completion (N1: 2/think)!
+        clock = clock + (1 / 60)
+        f_think()
+        eq("L8c/N1: first draw think renders first 2 rows from core's completed pass",
+            #find_f_row_names(), 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("L8c: panel rendered all 14 loader-backed rows from core's completed pass",
+            #find_f_row_names(), 14)
+        print = function() end
+        find_f_widgets("Button", function(w) return w.Text == "X" end)[1].OnClicked()
+        print = l_quiet
+        scan.step = orig_step_l8c
+    end)()
+
+    -- N1, N2, N3 tests on the 3,000-item / 15-turret (14 shown rows) fixture (Data Precondition).
+    ;(function()
+        local n_quiet = print
+        local function check_all_lgs_top_down(label)
+            local ok_after = true
+            local ok_td = true
+            for _, lg in ipairs(created_layout_groups) do
+                if lg._recalc_count < 1 or lg._recalc_seq <= lg._last_child_seq then
+                    ok_after = false
+                end
+                if lg.Parent ~= nil and lg.Parent._kind == "LayoutGroup" then
+                    if lg._recalc_seq <= lg.Parent._recalc_seq then
+                        ok_td = false
+                    end
+                end
+            end
+            eq(label .. ": every LayoutGroup recalculated after last child", ok_after, true)
+            eq(label .. ": LayoutGroups recalculated top-down", ok_td, true)
+        end
+        local function find_row_btn(row_idx, pred)
+            local rf = active_list_box.Content.Children[row_idx]
+            local out = {}
+            find_in_f(rf, function(w) return w._kind == "Button" and pred(w) end, out)
+            return out[1]
+        end
+        local function find_row_dd(row_idx)
+            local rf = active_list_box.Content.Children[row_idx]
+            local out = {}
+            find_in_f(rf, function(w) return w._kind == "DropDown" end, out)
+            return out[1]
+        end
+        local function collect_row_names()
+            local names = {}
+            for _, tb in ipairs(find_f_row_names()) do
+                names[#names + 1] = tb.Text
+            end
+            return names
+        end
+        local function close_panel_quiet()
+            local xs = find_f_widgets("Button", function(w) return w.Text == "X" end)
+            if #xs > 0 then
+                print = function() end
+                xs[1].OnClicked()
+                print = n_quiet
+            end
+        end
+        local function open_with_toggle()
+            setting_hit_f = true
+            f_think()
+            setting_hit_f = false
+        end
+        local function find_turret_by_name(name)
+            for _, it in ipairs(sub_3k_raw_items) do
+                if it.Name == name then
+                    return it
+                end
+            end
+            return nil
+        end
+        local t5_turret = find_turret_by_name("Coilgun 5")
+        local t6_turret = find_turret_by_name("Coilgun 6")
+        local t10_turret = find_turret_by_name("Flak Cannon 10")
+        check("N1-N3 setup: found Coilgun 5, Coilgun 6, Flak Cannon 10",
+            t5_turret ~= nil and t6_turret ~= nil and t10_turret ~= nil)
+
+        -- Reset round cleanly and run initial scan so published snapshot has all 14 rows with clean tags.
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = n_quiet
+        local clean_turrets = {
+            t1_shared_a, t2_shared_b, t3_state.turret, t4_turret, t5_turret, t6_turret, t10_turret,
+        }
+        for _, tur in ipairs(clean_turrets) do
+            tur.RemoveTag("ammowant:physicoriumammobox")
+            tur.RemoveTag("ammowant:coilgunammoboxpiercing")
+            tur.RemoveTag("ammowant:coilgunharpoonbox")
+            tur.RemoveTag("ammowant:flakcannonammoboxexplosive")
+        end
+        TurretAmmoOrders.clock = function() return 0 end
+        clock = 1300.0
+        open_with_toggle()
+        last_step_completed = false
+        for _ = 1, 200 do
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1 setup: initial scan completed", last_step_completed, true)
+
+        -- N1a: first draw builds 2 rows per think in order, each laid out in its build think, built rows work at once.
+        local expected_counts = { 2, 4, 6, 8, 10, 12, 14 }
+        for step_i = 1, 7 do
+            reset_gui_metrics()
+            clock = clock + (1 / 60)
+            f_think()
+            eq("N1a: first-draw think " .. tostring(step_i) .. " row count",
+                #active_list_box.Content.Children, expected_counts[step_i])
+            check_all_lgs_top_down("N1a first-draw think " .. tostring(step_i))
+            if step_i == 1 then
+                -- Row 1 works at once before rows 3..14 exist!
+                local r1_phys = find_row_btn(1, function(w)
+                    return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+                end)
+                check("N1a: row 1 tile exists and works on think 1", r1_phys ~= nil)
+                r1_phys.OnClicked()
+                eq("N1a: clicking row 1 on think 1 sets tag immediately",
+                    t1_shared_a.HasTag("ammowant:physicoriumammobox"), true)
+                -- Clear row 1 back so state stays clean.
+                find_row_btn(1, function(w)
+                    return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+                end).OnClicked()
+                eq("N1a: row 1 cleared cleanly on think 1",
+                    t1_shared_a.HasTag("ammowant:physicoriumammobox"), false)
+                eq("N1a: clicking row 1 on think 1 kept row count at 2 (no duplicates)",
+                    #active_list_box.Content.Children, 2)
+            end
+        end
+        local baseline_names = collect_row_names()
+        eq("N1a: all 14 rows present in order", #baseline_names, 14)
+
+        -- N1 budget: when one row already uses the think's build time, each think builds one row and all still arrive.
+        close_panel_quiet()
+        do
+            local slow_t = 0
+            TurretAmmoOrders.clock = function()
+                slow_t = slow_t + 0.010
+                return slow_t
+            end
+            open_with_toggle()
+            local max_step, prev = #active_list_box.Content.Children, #active_list_box.Content.Children
+            eq("N1 budget: slow opening think builds 1 row", prev, 1)
+            for _ = 1, 20 do
+                if #active_list_box.Content.Children >= 14 then break end
+                clock = clock + (1 / 60)
+                f_think()
+                local n = #active_list_box.Content.Children
+                max_step = math.max(max_step, n - prev)
+                prev = n
+            end
+            eq("N1 budget: never more than 1 slow row per think", max_step, 1)
+            eq("N1 budget: all 14 rows still arrive", prev, 14)
+            TurretAmmoOrders.clock = function() return 0 end
+        end
+
+        -- N1a (reopen with data): builds first 2 rows in opening think, then 2 per think until 14, laid out each think.
+        close_panel_quiet()
+        reset_gui_metrics()
+        open_with_toggle()
+        eq("N1a reopen: opening think builds exactly 2 rows", #active_list_box.Content.Children, 2)
+        check_all_lgs_top_down("N1a reopen think 1")
+        for step_i = 2, 7 do
+            reset_gui_metrics()
+            clock = clock + (1 / 60)
+            f_think()
+            eq("N1a reopen: think " .. tostring(step_i) .. " row count",
+                #active_list_box.Content.Children, expected_counts[step_i])
+            check_all_lgs_top_down("N1a reopen think " .. tostring(step_i))
+        end
+        eq("N1a reopen: exact same 14 rows in order",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N1b: click interruption in the middle of spread building (4 of 14 rows built -> click row 3 to show Send).
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1b setup: 4 rows built mid-build", #active_list_box.Content.Children, 4)
+        local r3_frame_mid = active_list_box.Content.Children[3]
+        local r4_child_mid = active_list_box.Content.Children[4].Children[1]
+        reset_gui_metrics()
+        local r3_phys = find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end)
+        r3_phys.OnClicked()
+        eq("N1b: click mid-build did not reset list (still 4 rows, 0 content clears)",
+            #active_list_box.Content.Children, 4)
+        eq("N1b: click mid-build had 0 full-list clears", content_clear_calls, 0)
+        eq("N1b: click mid-build rebuilt row 3 inside existing row_frame",
+            active_list_box.Content.Children[3], r3_frame_mid)
+        eq("N1b: click mid-build showed Send on row 3 immediately", find_row_dd(3) ~= nil, true)
+        eq("N1b: click mid-build left row 4 untouched",
+            active_list_box.Content.Children[4].Children[1], r4_child_mid)
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1b: finished building all 14 rows with no duplicates or missing rows",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N1b: row 3 kept its mid-build click state (Send present)", find_row_dd(3) ~= nil, true)
+        -- Clear row 3 tag.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+
+        -- N1c: newer data interruption in the middle of spread building (unbuilt row 10 updated in published data,
+        -- then delivered mid-build -> remaining rows build from newest data, no stale/duplicate/missing row).
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1c setup: 4 rows built mid-build", #active_list_box.Content.Children, 4)
+        -- Mutate unbuilt row 10 (Flak 10) in published data before it is built, then trigger click refresh on row 1.
+        TurretAmmoOrders.set(10, "flakcannonammoboxexplosive", { turret_id = t10_turret.ID })
+        TurretAmmoOrders.panel_refresh_row(t10_turret.ID)
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1c: exact 14 rows after mid-build newer data",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N1c: unbuilt row 10 was built from newest data (Send dropdown shown)", find_row_dd(10) ~= nil, true)
+        -- Clean up row 1 & row 10 tags.
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        find_row_btn(10, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "Explosive Flak"
+        end).OnClicked()
+
+        -- N1c subcase 2: newer data with a shorter turret list arrives mid-build -> cleanly rebuilds newest 13 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        local real_refresh_n1c = TurretAmmoOrders.panel_refresh_row
+        TurretAmmoOrders.panel_refresh_row = function(tid)
+            local ok_r, data_r = real_refresh_n1c(tid)
+            if ok_r and type(data_r) == "table" and type(data_r.turrets) == "table" then
+                local trimmed = {}
+                for _, entry in ipairs(data_r.turrets) do
+                    if entry.turret_id ~= t10_turret.ID then
+                        trimmed[#trimmed + 1] = entry
+                    end
+                end
+                return true, { turrets = trimmed, bots = data_r.bots, completed_at = data_r.completed_at }
+            end
+            return ok_r, data_r
+        end
+        find_row_btn(1, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        TurretAmmoOrders.panel_refresh_row = real_refresh_n1c
+        eq("N1c-2: mid-build turret-list change restarted spread build at 2 rows", #active_list_box.Content.Children, 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1c-2: finished exact 13 rows from newest shorter list (no duplicates/stale)",
+            #active_list_box.Content.Children, 13)
+        -- Clean up row 1 tag and restore full 14 rows via reopen with real snapshot.
+        t1_shared_a.RemoveTag("ammowant:physicoriumammobox")
+        TurretAmmoOrders.panel_refresh_row(t1_shared_a.ID)
+
+        -- N1d: close interruption in the middle of spread building -> closes cleanly, reopen builds exact 14 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1d setup: 4 rows built before close", #active_list_box.Content.Children, 4)
+        close_panel_quiet()
+        eq("N1d: panel closed cleanly mid-build", #screen_children_f, 0)
+        for _ = 1, 5 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1d: closed panel stays closed with 0 widgets built", #screen_children_f, 0)
+        open_with_toggle()
+        eq("N1d: reopen after mid-build close starts fresh at 2 rows", #active_list_box.Content.Children, 2)
+        for _ = 1, 6 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1d: reopen finishes exact 14 rows (no duplicates/missing)",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N1e: roundEnd interruption in the middle of spread building -> clears cleanly, next round builds 14 rows.
+        close_panel_quiet()
+        open_with_toggle() -- rows 1..2
+        clock = clock + (1 / 60)
+        f_think() -- rows 3..4
+        eq("N1e setup: 4 rows built before roundEnd", #active_list_box.Content.Children, 4)
+        print = function() end
+        f_roundend_core()
+        f_roundend_panel()
+        print = n_quiet
+        eq("N1e: roundEnd mid-build closed panel cleanly", #screen_children_f, 0)
+        clock = 1400.0
+        open_with_toggle()
+        eq("N1e: next round open shows Reading turrets...",
+            #find_f_widgets("TextBlock", function(w) return w.Text == "Reading turrets..." end), 1)
+        last_step_completed = false
+        for _ = 1, 200 do
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        for _ = 1, 7 do
+            clock = clock + (1 / 60)
+            f_think()
+        end
+        eq("N1e: next round builds exact 14 rows with no stale/duplicate rows",
+            table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+
+        -- N2a (Data Precondition): click making Send appear on row 3 rebuilds row 3 ONLY, inside its existing
+        -- row_frame, preserving all 13 other rows' widgets and BarScroll.
+        active_list_box.BarScroll = 0.65
+        local saved_frames_n2 = {}
+        local saved_first_child_n2 = {}
+        for i = 1, 14 do
+            saved_frames_n2[i] = active_list_box.Content.Children[i]
+            saved_first_child_n2[i] = saved_frames_n2[i].Children[1]
+        end
+        reset_gui_metrics()
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N2a: click showing Send on row 3 does 0 full-list clears", content_clear_calls, 0)
+        eq("N2a: click showing Send on row 3 clears exactly 1 row frame", clear_children_calls, 1)
+        eq("N2a: cleared widget is row 3's existing row_frame", cleared_widgets[saved_frames_n2[3]] or 0, 1)
+        eq("N2a: row 3 reused its existing row_frame", active_list_box.Content.Children[3], saved_frames_n2[3])
+        check("N2a: row 3 children were rebuilt and Send appeared",
+            saved_frames_n2[3].Children[1] ~= saved_first_child_n2[3] and find_row_dd(3) ~= nil)
+        check_all_lgs_top_down("N2a row 3 rebuild")
+        local others_intact_n2a = true
+        for i = 1, 14 do
+            if i ~= 3 then
+                if active_list_box.Content.Children[i] ~= saved_frames_n2[i]
+                    or saved_frames_n2[i].Children[1] ~= saved_first_child_n2[i] then
+                    others_intact_n2a = false
+                end
+            end
+        end
+        eq("N2a: all 13 other rows kept their exact row_frame and child widgets", others_intact_n2a, true)
+        eq("N2a: BarScroll preserved across one-row rebuild", active_list_box.BarScroll, 0.65)
+        -- Clear row 3 and drain any pending updates.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2b: multi-row structural change rebuilds ONLY the changed rows at most ROWS_PER_BUILD=2 per think,
+        -- keeping unchanged rows and BarScroll intact.
+        t4_turret.AddTag("ammowant:physicoriumammobox")
+        t5_turret.AddTag("ammowant:physicoriumammobox")
+        t6_turret.AddTag("ammowant:physicoriumammobox")
+        active_list_box.BarScroll = 0.37
+        local saved_n2b_frames = {}
+        local saved_n2b_children = {}
+        for i = 1, 14 do
+            saved_n2b_frames[i] = active_list_box.Content.Children[i]
+            saved_n2b_children[i] = saved_n2b_frames[i].Children[1]
+        end
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        -- Draw think 1: models only (0 clears).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 1 builds models only (0 clears)", clear_children_calls, 0)
+        -- Draw think 2: rebuilds rows 4 and 5 (at most ROWS_PER_BUILD = 2).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 2 rebuilds 2 rows (rows 4 & 5)", clear_children_calls, 2)
+        eq("N2b: draw think 2 has 0 full-list clears", content_clear_calls, 0)
+        eq("N2b: draw think 2 rebuilt row 4", cleared_widgets[saved_n2b_frames[4]] or 0, 1)
+        eq("N2b: draw think 2 rebuilt row 5", cleared_widgets[saved_n2b_frames[5]] or 0, 1)
+        check_all_lgs_top_down("N2b draw think 2")
+        -- Draw think 3: rebuilds row 6 (1 row).
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2b: draw think 3 rebuilds remaining row 6 (1 clear)", clear_children_calls, 1)
+        eq("N2b: draw think 3 rebuilt row 6", cleared_widgets[saved_n2b_frames[6]] or 0, 1)
+        local unchanged_intact_n2b = true
+        for i = 1, 14 do
+            if i < 4 or i > 6 then
+                if active_list_box.Content.Children[i] ~= saved_n2b_frames[i]
+                    or saved_n2b_frames[i].Children[1] ~= saved_n2b_children[i] then
+                    unchanged_intact_n2b = false
+                end
+            end
+        end
+        eq("N2b: all 11 unchanged rows kept their exact widgets", unchanged_intact_n2b, true)
+        eq("N2b: BarScroll preserved across multi-row partial rebuild", active_list_box.BarScroll, 0.37)
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2c: clicked row rebuilds FIRST and in the click's own think even when earlier rows are also dirty.
+        t4_turret.RemoveTag("ammowant:physicoriumammobox")
+        t5_turret.RemoveTag("ammowant:physicoriumammobox")
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        -- Unpack models (draw think 1 -> dirty_rebuild[4]=true, dirty_rebuild[5]=true; not rebuilt yet!).
+        clock = clock + (1 / 60)
+        f_think()
+        -- Now click row 6 to clear Physicorium BEFORE draw think 2 runs -> row 6 must rebuild FIRST in click's think!
+        local f4_n2c = active_list_box.Content.Children[4]
+        local f5_n2c = active_list_box.Content.Children[5]
+        local f6_n2c = active_list_box.Content.Children[6]
+        reset_gui_metrics()
+        find_row_btn(6, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N2c: clicked row 6 rebuilt FIRST in click's own think", cleared_widgets[f6_n2c] or 0, 1)
+        eq("N2c: earlier dirty row 4 waited for next think", cleared_widgets[f4_n2c] or 0, 0)
+        eq("N2c: earlier dirty row 5 waited for next think", cleared_widgets[f5_n2c] or 0, 0)
+        eq("N2c: row 6 Send disappeared immediately in click's own think", find_row_dd(6), nil)
+        -- Next think rebuilds rows 4 and 5!
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2c: next think rebuilt rows 4 and 5 (2 clears)", clear_children_calls, 2)
+        eq("N2c: row 4 rebuilt on next think", cleared_widgets[f4_n2c] or 0, 1)
+        eq("N2c: row 5 rebuilt on next think", cleared_widgets[f5_n2c] or 0, 1)
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+
+        -- N2d: full rebuild happens when turret order changes (same turret IDs, swapped order of rows 3 & 4).
+        local real_step_n2d = TurretAmmoOrders.panel_step
+        local swapped_once = false
+        local function swapping_step(on_before)
+            local res = real_step_n2d(on_before)
+            if not swapped_once and type(res) == "table" and res.completed == true and type(res.data) == "table" then
+                swapped_once = true
+                local tcopy = {}
+                for idx_t = 1, #res.data.turrets do
+                    tcopy[idx_t] = res.data.turrets[idx_t]
+                end
+                tcopy[3], tcopy[4] = tcopy[4], tcopy[3]
+                res = {
+                    state = res.state, did_work = res.did_work, completed = true,
+                    items_in_pass = res.items_in_pass,
+                    data = { turrets = tcopy, bots = res.data.bots, completed_at = res.data.completed_at },
+                }
+            end
+            return res
+        end
+        local function deliver_swapped_pass()
+            swapped_once = false
+            TurretAmmoOrders.panel_step = swapping_step
+            clock = clock + 1.5
+            last_step_completed = false
+            for _ = 1, 200 do
+                f_think()
+                if last_step_completed then break end
+                clock = clock + (1 / 60)
+            end
+            TurretAmmoOrders.panel_step = real_step_n2d
+        end
+        active_list_box.BarScroll = 0.5
+        deliver_swapped_pass()
+        eq("N2d setup: intercepted completed pass with swapped order", swapped_once, true)
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2d: changed turret order triggers 1 full-list ClearChildren", content_clear_calls, 1)
+        eq("N2d: full rebuild spreads at 2 rows on first think", #active_list_box.Content.Children, 2)
+        active_list_box.BarScroll = 0 -- the game resets the bar while the list is short
+        for _ = 1, 6 do clock = clock + (1 / 60); f_think() end
+        local swapped_names = collect_row_names()
+        eq("N2d: swapped order has Coilgun 4 at row 3 and Coilgun 3 at row 4",
+            swapped_names[3] .. "|" .. swapped_names[4], "Coilgun 4|Coilgun 3")
+        eq("N2d: scroll position restored once the last row is built", active_list_box.BarScroll, 0.5)
+        -- Restore original order via next normal pass.
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+
+        -- N2e: a second full rebuild that interrupts the first keeps the scroll position still to be restored.
+        active_list_box.BarScroll = 0.5
+        deliver_swapped_pass()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N2e setup: rebuild with the swapped order is under way", #active_list_box.Content.Children, 2)
+        active_list_box.BarScroll = 0
+        reset_gui_metrics()
+        find_row_btn(1, function(w) return type(w.ToolTip) == "string" and w._kind == "Button" end).OnClicked()
+        eq("N2e setup: the click brings back the published order with a full rebuild", content_clear_calls, 1)
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+        eq("N2e: all rows are back", table.concat(collect_row_names(), "|"), table.concat(baseline_names, "|"))
+        eq("N2e: scroll position survives the interrupted rebuild", active_list_box.BarScroll, 0.5)
+        find_row_btn(1, function(w) return type(w.ToolTip) == "string" and w._kind == "Button" end).OnClicked()
+        for _ = 1, 7 do clock = clock + (1 / 60); f_think() end
+
+        -- N3a: open bot dropdown on row 3 defers ONLY row 3; row 4 rebuilds without waiting for row 3.
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        find_row_btn(4, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        for _ = 1, 5 do clock = clock + (1 / 60); f_think() end
+        local dd3_n3 = find_row_dd(3)
+        local dd4_n3 = find_row_dd(4)
+        local f3_n3 = active_list_box.Content.Children[3]
+        local f4_n3 = active_list_box.Content.Children[4]
+        check("N3a setup: both row 3 and row 4 have dropdowns with 3 bots",
+            dd3_n3 ~= nil and dd4_n3 ~= nil and #dd3_n3._items == 3 and #dd4_n3._items == 3)
+        dd3_n3.Dropped = true
+        -- Kill bot_carl so BOTH row 3 and row 4 change send_bots structure (3 -> 2 bots).
+        bot_carl.IsDead = true
+        reset_gui_metrics()
+        clock = clock + 1.5
+        last_step_completed = false
+        for _ = 1, 200 do
+            f_think()
+            if last_step_completed then break end
+            clock = clock + (1 / 60)
+        end
+        for _ = 1, 6 do clock = clock + (1 / 60); f_think() end
+        eq("N3a: row 4 rebuilt WITHOUT waiting for row 3's open dropdown", cleared_widgets[f4_n3] or 0, 1)
+        eq("N3a: row 4 now has 2 bots", #find_row_dd(4)._items, 2)
+        eq("N3a: row 3 stayed deferred while its dropdown was open (0 clears)", cleared_widgets[f3_n3] or 0, 0)
+        eq("N3a: row 3 kept its exact open dropdown widget", find_row_dd(3), dd3_n3)
+        eq("N3a: row 3 dropdown stayed Dropped=true", dd3_n3.Dropped, true)
+        -- Closing row 3's dropdown immediately rebuilds row 3 on the next think!
+        dd3_n3.Dropped = false
+        reset_gui_metrics()
+        clock = clock + (1 / 60)
+        f_think()
+        eq("N3a: row 3 rebuilt immediately after its dropdown closed", cleared_widgets[f3_n3] or 0, 1)
+        eq("N3a: row 3 now has 2 bots", #find_row_dd(3)._items, 2)
+        bot_carl.IsDead = false
+
+        -- N3b: dropdown list forgets the widgets of a rebuilt row (even if discarded widget stays Dropped=true).
+        -- Clear row 4 so only row 3 has a dropdown, open row 3's dropdown, then click row 3 to clear & rebuild it!
+        find_row_btn(4, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        local dd3_discarded = find_row_dd(3)
+        check("N3b setup: row 3 has dropdown before click", dd3_discarded ~= nil)
+        dd3_discarded.Dropped = true
+        find_row_btn(3, function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 11) == "Physicorium"
+        end).OnClicked()
+        eq("N3b: row 3 Send dropdown removed by rebuild", find_row_dd(3), nil)
+        eq("N3b: discarded dropdown reference still has Dropped=true", dd3_discarded.Dropped, true)
+        -- Escape via think fallback checks `not is_any_dropdown_open()`; if dd3_discarded were still tracked,
+        -- Escape would be blocked and panel would stay open!
+        key_hits_f[Keys.Escape] = true
+        print = function() end
+        f_think()
+        print = n_quiet
+        key_hits_f[Keys.Escape] = false
+        eq("N3b: dropdown list forgot rebuilt row's widget (Escape closes panel)", #screen_children_f, 0)
+    end)()
 end)()
 
 -- Part 7: Pure scan H1/H2, H5 ops reuse, H6 to_list_checked, H7 dedicated server & off-main-sub --
@@ -6728,6 +8564,45 @@ end)()
         eq("H2 pure: follow-up pass starts immediately after running pass finishes", r_follow.state, "working")
         eq("H2 pure: follow-up pass took new snapshot", get_snap_calls, snaps_before_finish + 1)
         eq("H2 pure: follow-up pass cleared pass_requested", scan_st.pass_requested, false)
+
+        -- L8b: dirty turret removed before publish -> pass dropped, published unchanged,
+        -- pass_requested true, next step starts a new pass.
+        local removed_b = {}
+        ops.is_removed = function(e) return removed_b[e] == true end
+        -- Finish the follow-up pass cleanly first so published is fresh and turret_cache is ready.
+        for _ = 1, 20 do
+            res = scan.step(scan_st, ops)
+            if res.completed then break end
+        end
+        eq("L8b setup: baseline pass completed", res.completed, true)
+        local pub_before_b = scan_st.published
+        wall = wall + 2.0
+        -- Step 1: starts pass in count_boxes -> transitions to build_entries, builds turret 10 (turret_cap = 1).
+        local r_b1 = scan.step(scan_st, ops)
+        eq("L8b setup: built turret 10 and paused", r_b1.state, "working")
+        eq("L8b setup: entry_idx == 2", scan_st.pass.entry_idx, 2)
+        -- Mark turret 10 dirty on the running pass.
+        scan.replace_row(scan_st, 10, { index = 1, turret_id = 10, wanted = "dirty_click" })
+        eq("L8b setup: turret 10 marked dirty", scan_st.pass.dirty_turrets[10], true)
+        -- Step 2: builds turret 20 (hits turret_cap = 1 before dirty loop rebuilds turret 10).
+        local r_b2 = scan.step(scan_st, ops)
+        eq("L8b setup: built turret 20 and paused before dirty rebuild", r_b2.state, "working")
+        eq("L8b setup: turret 10 still dirty", scan_st.pass.dirty_turrets[10], true)
+        -- Now turret 10 is removed right before the dirty loop rebuilds it!
+        removed_b[t10] = true
+        local snaps_before_b = get_snap_calls
+        local r_b3 = scan.step(scan_st, ops)
+        eq("L8b: step returns working (not ready)", r_b3.state, "working")
+        eq("L8b: step did not complete", r_b3.completed, false)
+        eq("L8b: pass dropped", scan_st.pass, nil)
+        eq("L8b: published unchanged", scan_st.published, pub_before_b)
+        eq("L8b: pass_requested is true", scan_st.pass_requested, true)
+        -- Next step starts a new pass immediately!
+        removed_b[t10] = false
+        local r_b4 = scan.step(scan_st, ops)
+        eq("L8b: next step starts a new pass", r_b4.state, "working")
+        eq("L8b: new pass took a new snapshot", get_snap_calls, snaps_before_b + 1)
+        check("L8b: new pass is active", scan_st.pass ~= nil)
     end
 
     -- H5 + H6 + H7 (dedicated server without Game.RoundStarted + off-main-sub direct search).
@@ -6848,6 +8723,1652 @@ end)()
 
         scan.step = orig_step_h5
     end
+
+    -- L8e: pub.loader_ids fallback after invalidate_turrets keeps untagged legacy loaders excluded.
+    do
+        local e_sub = { ID = 850 }
+        local e_loaded_1 = make_ammo_box(8501, "coilgunammobox", 80, e_sub, 10, 0)
+        local e_phys = make_ammo_box(8502, "physicoriumammobox", 100, e_sub, 12, 0)
+        local e_loader_1 = make_loader(
+            8503, "Coilgun Loader 1", "coilgunloader",
+            { "coilgunequipment", "coilgunammosource", "turretammosource" },
+            1, "coilgunammo", e_sub, 10, 0, { e_loaded_1 }
+        )
+        local e_turret_1, e_comp_1 = make_turret(
+            8504, "Coilgun 1", "coilgun", { "turret", "smallturret" }, e_sub, { e_loader_1 }
+        )
+        -- Untagged legacy loader (NO turretammosource / depthchargeammosource tag!).
+        local e_legacy_loader = make_loader(
+            8505, "Legacy Loader 2", "coilgunloader", {},
+            1, "coilgunammo", e_sub, 20, 0, {}
+        )
+        local e_turret_2 = make_turret(
+            8506, "Legacy Coilgun 2", "coilgun", { "turret", "smallturret" }, e_sub, { e_legacy_loader }
+        )
+        e_turret_1.AddTag("ammowant:physicoriumammobox")
+        e_sub.GetItems = function()
+            return { e_turret_1, e_loader_1, e_loaded_1, e_turret_2, e_legacy_loader, e_phys }
+        end
+        local e_bot = make_bot("Eva", true, true)
+        setup_stubs({
+            client = true,
+            server = false,
+            is_multiplayer = false,
+            main_sub = e_sub,
+            characters = { e_bot },
+        })
+        load_autorun()
+
+        local e_crew = patches["turretammo.crewaioperate.before"]
+        local e_think = hook_adds["think/turretammo.think"]
+        clock = 10.0
+        -- Run a scan while e_phys is free on the floor so pub.boxes_by_id has e_phys AND pub.loader_ids has legacy ID.
+        for _ = 1, 10 do
+            local r = TurretAmmoOrders.panel_step()
+            if r.completed then break end
+        end
+        TurretAmmoOrders.panel_pause()
+        local _, e_pub = TurretAmmoOrders.panel_snapshot()
+        check("L8e setup: published snapshot holds untagged legacy loader id",
+            e_pub ~= nil and e_pub.loader_ids ~= nil and e_pub.loader_ids[e_legacy_loader.ID] == true)
+
+        -- Move e_phys into the untagged legacy loader, then invalidate turret_cache via click on removed Turret 2.
+        e_phys.Container = e_legacy_loader
+        e_turret_2.Removed = true
+        local ok_inv = TurretAmmoOrders.clear(2, { turret_id = e_turret_2.ID })
+        eq("L8e setup: click on removed turret invalidated turret_cache", ok_inv, false)
+        e_turret_2.Removed = false
+        -- Confirm turret_cache is now nil (click on intact turret 1 gets refreshing message), while published remains!
+        local ok_chk, msg_chk = TurretAmmoOrders.clear(1, { turret_id = e_turret_1.ID })
+        eq("L8e setup: turret_cache is nil after invalidation", ok_chk, false)
+        eq("L8e setup: refreshing message confirms nil turret_cache",
+            msg_chk, "turret list is refreshing; try again in a moment")
+
+        -- Within 2 s of completed_at: gunner evaluates Turret 1 using pub.loader_ids fallback -> rejects e_phys!
+        clock = e_pub.completed_at + 0.5
+        local e_moves_before = #constructed_moves
+        local e_pt = { character = e_bot, objective = make_operate_objective(e_bot), PreventExecution = false }
+        eq("L8e: box inside untagged legacy loader rejected via pub.loader_ids fallback",
+            select("#", e_crew.callback(e_comp_1, e_pt)), 0)
+        eq("L8e: no MoveItem built for box in untagged legacy loader", #constructed_moves, e_moves_before)
+        -- Take e_phys back out of the untagged legacy loader and expire the 5 s no_candidate cache;
+        -- verify with a fresh scan that e_phys IS chosen when free.
+        e_phys.Container = nil
+        clock = clock + 6.0
+        for _ = 1, 10 do
+            local r = TurretAmmoOrders.panel_step()
+            if r.completed then break end
+        end
+        TurretAmmoOrders.panel_pause()
+        print = function() end
+        eq("L8e: box outside untagged legacy loader starts swap normally", e_crew.callback(e_comp_1, e_pt), false)
+        print = real_print
+        eq("L8e: MoveItem built once box is free", #constructed_moves, e_moves_before + 1)
+        -- Silence unused e_think check cleanly by stepping once.
+        e_think()
+    end
+
+    -- L6: real-clock timing for api_send, CrewAIOperate ("gunner"), and core think ("think"):
+    -- >= 15 ms logs "slow <name>: <ms> ms", rate-limited per name by logic.ERROR_INTERVAL; < 15 ms logs nothing.
+    do
+        local t_sub = { ID = 860 }
+        local t_loaded = make_ammo_box(8601, "coilgunammobox", 80, t_sub, 10, 0)
+        local t_phys = make_ammo_box(8602, "physicoriumammobox", 100, t_sub, 12, 0)
+        local t_loader = make_loader(
+            8603, "Coilgun Loader", "coilgunloader",
+            { "coilgunequipment", "coilgunammosource", "turretammosource" },
+            1, "coilgunammo", t_sub, 10, 0, { t_loaded }
+        )
+        local t_turret, t_comp = make_turret(
+            8604, "Timing Coilgun", "coilgun", { "turret", "smallturret" }, t_sub, { t_loader }
+        )
+        local t_bot = make_bot("Tim", true, true)
+        local real_now = 0.0
+        local send_delay = 0.0
+        local gunner_delay = 0.0
+        local think_delay = 0.0
+
+        t_sub.GetItems = function()
+            real_now = real_now + send_delay
+            return { t_turret, t_loader, t_loaded, t_phys }
+        end
+        local orig_t_get_tags = t_turret.GetTags
+        t_turret.GetTags = function()
+            real_now = real_now + gunner_delay
+            return orig_t_get_tags()
+        end
+
+        setup_stubs({
+            client = true,
+            server = false,
+            is_multiplayer = false,
+            main_sub = t_sub,
+            characters = { t_bot },
+        })
+        local orig_timer_get = Timer.GetTime
+        Timer.GetTime = function()
+            real_now = real_now + think_delay
+            return orig_timer_get()
+        end
+        load_autorun()
+        TurretAmmoOrders.clock = function() return real_now end
+
+        local t_crew = patches["turretammo.crewaioperate.before"]
+        local t_think = hook_adds["think/turretammo.think"]
+        clock = 50.0
+
+        -- 1. api_send below limit (14.9 ms): logs nothing.
+        real_now = 0.0
+        send_delay = 0.0149
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        TurretAmmoOrders.send("Tim", 1)
+        print = real_print
+        check("L6 send (< 15 ms): no slow send logged",
+            not has_line(printed, "slow send:"), table.concat(printed, "|"))
+
+        -- 2. api_send at exact limit (15.0 ms): logs "slow send: 15.0 ms".
+        real_now = 0.0
+        send_delay = 0.015
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        TurretAmmoOrders.send("Tim", 1)
+        print = real_print
+        check("L6 send (>= 15 ms): logs slow send: 15.0 ms",
+            has_line(printed, "[TurretAmmoOrders] slow send: 15.0 ms"), table.concat(printed, "|"))
+
+        -- 3. Second slow api_send within ERROR_INTERVAL (10 s): rate-limited.
+        clock = 55.0
+        send_delay = 0.025
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        TurretAmmoOrders.send("Tim", 1)
+        print = real_print
+        check("L6 send (within 10 s): rate-limited",
+            not has_line(printed, "slow send:"), table.concat(printed, "|"))
+
+        -- 4. Independent per-name rate-limit: gunner & think still log at clock = 55.0!
+        send_delay = 0.0
+        local t_pt = { character = t_bot, objective = make_operate_objective(t_bot), PreventExecution = false }
+
+        -- Gunner below limit (14 ms): logs nothing, returns 0 values.
+        gunner_delay = 0.014
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        local g_ret_n = select("#", t_crew.callback(t_comp, t_pt))
+        print = real_print
+        eq("L6 gunner (< 15 ms): returns 0 values when not swapping", g_ret_n, 0)
+        check("L6 gunner (< 15 ms): no slow gunner logged",
+            not has_line(printed, "slow gunner:"), table.concat(printed, "|"))
+
+        -- Gunner at 18 ms (cache expired by advancing clock 2 s): logs "slow gunner: 18.0 ms".
+        clock = 57.0
+        gunner_delay = 0.018
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        local g_slow_ret_n = select("#", t_crew.callback(t_comp, t_pt))
+        print = real_print
+        eq("L6 gunner (>= 15 ms): still returns 0 values when not swapping", g_slow_ret_n, 0)
+        check("L6 gunner (>= 15 ms): logs slow gunner: 18.0 ms",
+            has_line(printed, "[TurretAmmoOrders] slow gunner: 18.0 ms"), table.concat(printed, "|"))
+
+        -- Second slow gunner within 10 s: rate-limited.
+        clock = 60.0
+        gunner_delay = 0.022
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_crew.callback(t_comp, t_pt)
+        print = real_print
+        check("L6 gunner (within 10 s): rate-limited",
+            not has_line(printed, "slow gunner:"), table.concat(printed, "|"))
+        gunner_delay = 0.0
+
+        -- Think below limit (14 ms): logs nothing.
+        think_delay = 0.014
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_think()
+        print = real_print
+        check("L6 think (< 15 ms): no slow think logged",
+            not has_line(printed, "slow think:"), table.concat(printed, "|"))
+
+        -- Think at 19 ms: logs "slow think: 19.0 ms".
+        think_delay = 0.019
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_think()
+        print = real_print
+        check("L6 think (>= 15 ms): logs slow think: 19.0 ms",
+            has_line(printed, "[TurretAmmoOrders] slow think: 19.0 ms"), table.concat(printed, "|"))
+
+        -- Second slow think within 10 s: rate-limited.
+        clock = 65.0
+        think_delay = 0.030
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_think()
+        print = real_print
+        check("L6 think (within 10 s): rate-limited",
+            not has_line(printed, "slow think:"), table.concat(printed, "|"))
+
+        -- After ERROR_INTERVAL (10 s) passes for each name, all three log again!
+        clock = 75.0
+        think_delay = 0.016
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_think()
+        print = real_print
+        check("L6 think (after 10 s): logs again",
+            has_line(printed, "[TurretAmmoOrders] slow think: 16.0 ms"), table.concat(printed, "|"))
+        think_delay = 0.0
+
+        send_delay = 0.021
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        TurretAmmoOrders.send("Tim", 1)
+        print = real_print
+        check("L6 send (after 10 s): logs again",
+            has_line(printed, "[TurretAmmoOrders] slow send: 21.0 ms"), table.concat(printed, "|"))
+        send_delay = 0.0
+
+        gunner_delay = 0.017
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        t_crew.callback(t_comp, t_pt)
+        print = real_print
+        check("L6 gunner (after 10 s): logs again",
+            has_line(printed, "[TurretAmmoOrders] slow gunner: 17.0 ms"), table.concat(printed, "|"))
+    end
+end)()
+
+-- Part 8: 0.3.0 icon menu (rules M1-M10, DA(V) Knuckle Duster data precondition) --------------
+
+;(function()
+    local panel_model = require("TurretAmmoOrders.panel_model")
+
+    -- Strict stub self-check: unknown members on strict stubs MUST raise.
+    do
+        local bad_col = make_strict_color(10, 20, 30, 255)
+        local ok_bad_c = pcall(function() return bad_col.Alpha end)
+        eq("Strict stub: unknown Color member raises", ok_bad_c, false)
+        local bad_img = make_strict_widget("Image", nil, {})
+        local ok_bad_i = pcall(function() bad_img.ScaleToFit = true end)
+        eq("Strict stub: unknown GUIImage member raises", ok_bad_i, false)
+        local bad_fr = make_strict_widget("Frame", nil, {})
+        local ok_bad_f = pcall(function() bad_fr.Recalculate() end)
+        eq("Strict stub: Frame.Recalculate raises", ok_bad_f, false)
+    end
+
+    -- Pure M8 precedence & all 7 status cases + colours + M4 tile sizing (> 7 shrinks).
+    do
+        local function make_m8_entry(overrides)
+            local e = {
+                index = 3, turret_id = 301, turret_name = "Swarm Torpedo Launcher",
+                loader_name = "Swarm Loader", capacity = 1,
+                contained = { { identifier = "swarm_he", condition = 80, condition_pct = 80 } },
+                loaded_id = "swarm_he", loaded_name = "Explosive Swarm Torpedoes",
+                loaded_condition = 80, loaded_condition_pct = 80,
+                wanted = "swarm_aa", wanted_name = "Anti-Armor Swarm Torpedoes",
+                aboard = { { identifier = "swarm_aa", name = "Anti-Armor Swarm Torpedoes", count = 2 } },
+                manned_by = { kind = "unmanned" },
+                pending_bot = nil,
+                backoff_seconds = 0,
+            }
+            for k, v in pairs(overrides or {}) do
+                if v == false then
+                    e[k] = nil
+                else
+                    e[k] = v
+                end
+            end
+            return e
+        end
+        local bots = { { id = 1, name = "Artie Dolittle", label = "Artie Dolittle" } }
+
+        -- 1. No choice -> grey
+        local r1 = panel_model.build_row(make_m8_entry({ wanted = false, wanted_name = false }), bots)
+        eq("M8 #1 no choice text", r1.status_text, "No choice: bots reload as usual")
+        eq("M8 #1 no choice color", r1.status_color, "grey")
+        eq("M8 #1 no choice hides Send", r1.show_send, false)
+
+        -- 2. Swap running (beats backoff, loaded, none aboard) -> orange
+        local r2 = panel_model.build_row(make_m8_entry({
+            pending_bot = "Pamela Carey", backoff_seconds = 15,
+            contained = { { identifier = "swarm_aa", condition = 100 } },
+            aboard = {},
+        }), bots)
+        eq("M8 #2 swap running text", r2.status_text, "Pamela Carey is swapping to Anti-Armor Swarm Torpedoes")
+        eq("M8 #2 swap running color", r2.status_color, "orange")
+
+        -- 3. Backed off (beats loaded, none aboard) -> orange
+        local r3 = panel_model.build_row(make_m8_entry({ backoff_seconds = 11.2, aboard = {} }), bots)
+        eq("M8 #3 backed off text", r3.status_text, "Retrying in 12 s")
+        eq("M8 #3 backed off color", r3.status_color, "orange")
+
+        -- Q7: with a spare aboard, Send stays visible during a back-off but is disabled.
+        local r3_spare = panel_model.build_row(make_m8_entry({ backoff_seconds = 11.2 }), bots)
+        eq("Q7: Send shown while backed off with a spare aboard", r3_spare.show_send, true)
+        eq("Q7: Send disabled while backed off", r3_spare.send_enabled, false)
+        eq("Q7: Send enabled once the back-off ends",
+            panel_model.build_row(make_m8_entry({}), bots).send_enabled, true)
+
+        -- 4. Chosen type loaded (beats none aboard) -> green
+        local r4 = panel_model.build_row(make_m8_entry({
+            contained = { { identifier = "swarm_aa", condition = 70 } },
+            loaded_id = "swarm_aa", loaded_name = "Anti-Armor Swarm Torpedoes",
+            aboard = {},
+        }), bots)
+        eq("M8 #4 loaded text", r4.status_text, "Ready: Anti-Armor Swarm Torpedoes")
+        eq("M8 #4 loaded color", r4.status_color, "green")
+        eq("M8 #4 loaded hides Send", r4.show_send, false)
+
+        -- 5. None aboard -> red, and Send is NOT offered!
+        local r5 = panel_model.build_row(make_m8_entry({ aboard = {} }), bots)
+        eq("M8 #5 none aboard text", r5.status_text, "None left: Anti-Armor Swarm Torpedoes")
+        eq("M8 #5 none aboard color", r5.status_color, "red")
+        eq("M8 #5 none aboard hides Send", r5.show_send, false)
+
+        -- 6. Manned by a bot -> orange, no Send
+        local r6 = panel_model.build_row(make_m8_entry({
+            manned_by = { kind = "bot", name = "Ignatius May" },
+        }), bots)
+        eq("M8 #6 manned by bot text", r6.status_text, "Waiting for Ignatius May")
+        eq("M8 #6 manned by bot color", r6.status_color, "orange")
+        eq("M8 #6 manned by bot hides Send", r6.show_send, false)
+
+        -- 7. Else (unmanned or player, spare aboard) -> orange, offers Send
+        local r7 = panel_model.build_row(make_m8_entry({}), bots)
+        eq("M8 #7 send a bot text", r7.status_text, "Send a bot: Anti-Armor Swarm Torpedoes")
+        eq("M8 #7 send a bot color", r7.status_color, "orange")
+        eq("M8 #7 send a bot offers Send", r7.show_send, true)
+
+        -- M4 tile layout: <= 7 full size, > 7 shrinks to fit within width 1.0.
+        local lay3 = panel_model.compute_tile_layout(3)
+        local lay7 = panel_model.compute_tile_layout(7)
+        local lay10 = panel_model.compute_tile_layout(10)
+        eq("M4: 3 tiles and 7 tiles share full width", lay3.width, lay7.width)
+        eq("M4: 3 tiles and 7 tiles share full height", lay3.height, lay7.height)
+        check("M4: 7 tiles fit inside 1.0", 7 * lay7.width + 6 * lay7.gap <= 1.0001)
+        check("M4: 10 tiles shrink width below 7-tile size", lay10.width < lay7.width)
+        check("M4: 10 tiles shrink height below 7-tile size", lay10.height < lay7.height)
+        check("M4: 10 tiles fit inside 1.0", 10 * lay10.width + 9 * lay10.gap <= 1.0001)
+
+        -- M2: filtered-out turret with duplicate name does NOT trigger numbering on shown row.
+        local dup_filtered = panel_model.build_rows({
+            bots = {},
+            turrets = {
+                { index = 1, turret_id = 1, turret_name = "Depth Charge Tube", loader_name = nil, capacity = 0 },
+                {
+                    index = 2, turret_id = 2, turret_name = "Depth Charge Tube",
+                    loader_name = "DC Loader", capacity = 1,
+                },
+            },
+        })
+        eq("M1/M2: filtered duplicate leaves 1 row", #dup_filtered, 1)
+        eq("M2: shown row not numbered when duplicate was filtered out",
+            dup_filtered[1].display_name, "Depth Charge Tube")
+        eq("M2: kept row preserves original console index 2", dup_filtered[1].index, 2)
+        eq("M2: kept row tooltip shows console index 2",
+            dup_filtered[1].name_tooltip, "console index 2")
+    end
+
+    -- DA(V) Knuckle Duster Data Precondition fixture (8 turrets: 2 filtered out, 6 shown; 2 Depth Charge Tubes).
+    local kd_sub = { ID = 8800 }
+    local kd_items = {}
+    kd_sub.GetItems = function() return kd_items end
+
+    local kd_prefab_reads = {}
+    local function add_kd_prefab(id, name, accept_tag, icon_opts)
+        local p = make_prefab(id, { accept_tag }, name, icon_opts)
+        if icon_opts and icon_opts.throw_icon then
+            local raw = p
+            p = setmetatable({}, {
+                __index = function(_, key)
+                    kd_prefab_reads[id] = (kd_prefab_reads[id] or 0) + 1
+                    if key == "InventoryIcon" then
+                        error("simulated icon getter boom", 0)
+                    end
+                    return raw[key]
+                end,
+            })
+        elseif icon_opts and icon_opts.track_reads then
+            local raw = p
+            p = setmetatable({}, {
+                __index = function(_, key)
+                    if key == "InventoryIcon" or key == "Sprite" then
+                        kd_prefab_reads[id] = (kd_prefab_reads[id] or 0) + 1
+                    end
+                    return raw[key]
+                end,
+            })
+        end
+        prefab_map[id] = p
+        return p
+    end
+
+    add_kd_prefab("swarm_he", "Explosive Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("swarm_aa", "Anti-Armor Swarm Torpedoes", "swarmammo", {
+        inventory_icon = { _sprite_id = "swarm_aa_inv" },
+        inventory_icon_color = { R = 255, G = 200, B = 120, A = 255 },
+        sprite = { _sprite_id = "swarm_aa_spr" },
+        sprite_color = { R = 10, G = 20, B = 30, A = 255 },
+        track_reads = true,
+    })
+    add_kd_prefab("swarm_inc", "Incendiary Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("swarm_adv", "Advanced Swarm Torpedoes", "swarmammo")
+    add_kd_prefab("depthcharge", "Depth Charge", "depthchargeammo")
+    add_kd_prefab("nucleardepthcharge", "Nuclear Depth Charge", "depthchargeammo")
+    add_kd_prefab("thales_std", "Thales Ammo", "thalesammo", {
+        no_inventory_icon = true,
+        sprite = { _sprite_id = "thales_std_spr", Loaded = true },
+        sprite_color = { R = 120, G = 180, B = 240, A = 255 },
+    })
+    add_kd_prefab("thales_chain", "Chaining Thales Ammo", "thalesammo")
+    add_kd_prefab("thales_power", "Powerful Thales Ammo", "thalesammo")
+    add_kd_prefab("cut_std", "Cutting Laser Ammo", "cuttinglaserammo")
+    add_kd_prefab("cut_aa", "Anti-Armor Cutting Laser Ammo", "cuttinglaserammo")
+    add_kd_prefab("cut_bio", "Anti-Bio Cutting Laser Ammo", "cuttinglaserammo", { no_sprite = true })
+    add_kd_prefab("torp_exp", "Explosive Torpedo", "torpedoammo")
+    add_kd_prefab("torp_board", "Boarding Torpedo", "torpedoammo")
+    add_kd_prefab("torp_hull", "Hullbuster Torpedo", "torpedoammo", { throw_icon = true })
+
+    local kd_seq = 8801
+    local function kd_id()
+        kd_seq = kd_seq + 1
+        return kd_seq
+    end
+    local function make_kd_box(pid, cond, x)
+        local p = prefab_map[pid]
+        local b = make_item({
+            id = kd_id(), name = p.Name.Value, prefab_id = pid, prefab = p,
+            tags = p.Tags, submarine = kd_sub, condition = cond, x = x or 10, y = 0,
+        })
+        b.ConditionPercentage = cond
+        return b
+    end
+
+    local bot_pam = make_bot("Pamela Carey", true, true)
+    local bot_ign = make_bot("Ignatius May", true, true)
+    local bot_ros = make_bot("Rosina Little", true, true)
+    local bot_art = make_bot("Artie Dolittle", true, true)
+    local player_cap = make_bot("Captain", false, true)
+
+    -- [1] plasmathruster: Turret component, NO linked loader (filtered out by M1).
+    local kd_thruster = make_turret(8810, "Plasma Thruster", "plasmathruster", { "turret" }, kd_sub, {})
+    -- [2] turrethardpoint: linked to blankloader WITHOUT ItemContainer (filtered out by M1).
+    local kd_blankloader = make_item({
+        id = 8811, name = "Blank Loader", prefab_id = "blankloader", tags = {}, submarine = kd_sub, components = {},
+    })
+    local kd_hardpoint = make_turret(8812, "Turret Hardpoint", "turrethardpoint", { "turret" }, kd_sub,
+        { kd_blankloader })
+
+    -- [3] swarmlauncher (Pamela Carey, loaded swarm_aa 80%, chosen swarm_aa)
+    local kd_swarm_loaded = make_kd_box("swarm_aa", 80, 10)
+    local kd_swarm_loader = make_loader(8813, "Swarm Loader", "swarmlauncherloader", { "turretammosource" },
+        1, "swarmammo", kd_sub, 10, 0, { kd_swarm_loaded })
+    local kd_swarm, kd_swarm_comp = make_turret(8814, "Swarm Torpedo Launcher", "swarmlauncher", { "turret" },
+        kd_sub, { kd_swarm_loader })
+    kd_swarm_comp.User = bot_pam
+    kd_swarm.AddTag("ammowant:swarm_aa")
+
+    -- [4] depthchargetube #1 (Unmanned, loaded depthcharge 100%)
+    local kd_dc1_loaded = make_kd_box("depthcharge", 100, 20)
+    local kd_dc1_loader = make_loader(8815, "Depth Charge Loader", "depthchargeloader", { "depthchargeammosource" },
+        1, "depthchargeammo", kd_sub, 20, 0, { kd_dc1_loaded })
+    local kd_dc1 = make_turret(8816, "Depth Charge Tube", "depthchargetube", { "turret" }, kd_sub, { kd_dc1_loader })
+
+    -- [5] depthchargetube #2 (Unmanned, empty loader)
+    local kd_dc2_loader = make_loader(8817, "Depth Charge Loader", "depthchargeloader", { "depthchargeammosource" },
+        1, "depthchargeammo", kd_sub, 25, 0, {})
+    local kd_dc2 = make_turret(8818, "Depth Charge Tube", "depthchargetube", { "turret" }, kd_sub, { kd_dc2_loader })
+
+    -- [6] thalescannon (Ignatius May, loaded thales_std 45%, chosen thales_power)
+    local kd_thales_loaded = make_kd_box("thales_std", 45, 30)
+    local kd_thales_loader = make_loader(8819, "Thales Loader", "thalesloader", { "turretammosource" },
+        1, "thalesammo", kd_sub, 30, 0, { kd_thales_loaded })
+    local kd_thales, kd_thales_comp = make_turret(8820, "Thales Arc Cannon", "thalescannon", { "turret" },
+        kd_sub, { kd_thales_loader })
+    kd_thales_comp.User = bot_ign
+    kd_thales.AddTag("ammowant:thales_power")
+
+    -- [7] cuttinglaserturret (Rosina Little, loaded cut_std 60%, chosen cut_bio with 0 spare!)
+    local kd_cut_loaded = make_kd_box("cut_std", 60, 40)
+    local kd_cut_loader = make_loader(8821, "Cutting Laser Loader", "cuttinglaserloader", { "turretammosource" },
+        1, "cuttinglaserammo", kd_sub, 40, 0, { kd_cut_loaded })
+    local kd_cut, kd_cut_comp = make_turret(8822, "Cutting Laser", "cuttinglaserturret", { "turret" },
+        kd_sub, { kd_cut_loader })
+    kd_cut_comp.User = bot_ros
+    kd_cut.AddTag("ammowant:cut_bio")
+
+    -- [8] torpedotube (Player-manned, loaded torp_board 100% with 0 spare!, chosen torp_exp)
+    local kd_torp_loaded = make_kd_box("torp_board", 100, 50)
+    local kd_torp_loader = make_loader(8823, "Torpedo Loader", "torpedoloader", { "turretammosource" },
+        1, "torpedoammo", kd_sub, 50, 0, { kd_torp_loaded })
+    local kd_torp, kd_torp_comp = make_turret(8824, "Torpedo Tube", "torpedotube", { "turret" },
+        kd_sub, { kd_torp_loader })
+    kd_torp_comp.User = player_cap
+    kd_torp.AddTag("ammowant:torp_exp")
+
+    local kd_spare_cut_aa = make_kd_box("cut_aa", 100, 42)
+    kd_items = {
+        kd_thruster, kd_blankloader, kd_hardpoint,
+        kd_swarm_loader, kd_swarm_loaded, kd_swarm,
+        kd_dc1_loader, kd_dc1_loaded, kd_dc1,
+        kd_dc2_loader, kd_dc2,
+        kd_thales_loader, kd_thales_loaded, kd_thales,
+        kd_cut_loader, kd_cut_loaded, kd_cut,
+        kd_torp_loader, kd_torp_loaded, kd_torp,
+        -- Spares aboard:
+        make_kd_box("swarm_he", 100), make_kd_box("swarm_he", 100),
+        make_kd_box("swarm_he", 100), make_kd_box("swarm_he", 100),
+        make_kd_box("swarm_aa", 100), make_kd_box("swarm_aa", 100), make_kd_box("swarm_aa", 100),
+        make_kd_box("swarm_inc", 100), make_kd_box("swarm_inc", 100),
+        make_kd_box("swarm_adv", 100),
+        make_kd_box("depthcharge", 100), make_kd_box("depthcharge", 100),
+        make_kd_box("nucleardepthcharge", 100),
+        make_kd_box("thales_std", 100), make_kd_box("thales_chain", 100), make_kd_box("thales_power", 100),
+        make_kd_box("cut_std", 100), kd_spare_cut_aa,
+        make_kd_box("torp_exp", 100), make_kd_box("torp_exp", 100), make_kd_box("torp_hull", 100),
+    }
+
+    local kd_screen_children = {}
+    local kd_widgets_created = 0
+    local kd_clear_calls = 0
+    local kd_fail_image = nil
+    local kd_fail_image_calls = 0
+    local kd_setting_hit = false
+    local function make_kd_widget(kind, rt, initial)
+        kd_widgets_created = kd_widgets_created + 1
+        return make_strict_widget(kind, rt, initial, {
+            on_clear_children = function() kd_clear_calls = kd_clear_calls + 1 end,
+        })
+    end
+
+    setup_stubs({
+        client = true,
+        is_multiplayer = false,
+        main_sub = kd_sub,
+        characters = { bot_pam, bot_ign, bot_ros, bot_art, player_cap },
+    })
+    Hook.Patch = function(identifier, class_name, method_name, a4, a5, a6)
+        local param_types, callback, hook_type
+        if type(a4) == "function" then
+            param_types, callback, hook_type = nil, a4, a5
+        else
+            param_types, callback, hook_type = a4, a5, a6
+        end
+        patches[identifier] = {
+            identifier = identifier, class_name = class_name, method_name = method_name,
+            parameter_types = param_types, callback = callback, hook_type = hook_type,
+        }
+    end
+    Hook.RemovePatch = function(identifier) patches[identifier] = nil end
+    Vector2 = make_strict_vector2
+    Color = make_strict_color
+    Keys = { F6 = "F6", Escape = "Escape" }
+    PlayerInput = { KeyHit = function() return false end }
+    local kd_screen_frame = {
+        Children = kd_screen_children,
+        RemoveChild = function(child)
+            for i = #kd_screen_children, 1, -1 do
+                if kd_screen_children[i] == child then
+                    table.remove(kd_screen_children, i)
+                end
+            end
+        end,
+    }
+    kd_screen_frame.RectTransform = { _owner = kd_screen_frame }
+    GUI = {
+        Anchor = make_strict_enum("Anchor", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Alignment = make_strict_enum("Alignment", {
+            "TopLeft", "TopCenter", "TopRight",
+            "CenterLeft", "Center", "CenterRight",
+            "BottomLeft", "BottomCenter", "BottomRight",
+        }),
+        Style = { Font = "Font", SubHeadingFont = "SubHeadingFont", SmallFont = "SmallFont" },
+        KeyboardDispatcher = { Subscriber = nil },
+        InputBlockingMenuOpen = false,
+        PauseMenuOpen = false,
+        SettingsMenuOpen = false,
+        Screen = { Selected = { Frame = kd_screen_frame } },
+        RectTransform = function(size, parent_rt, anchor) return make_strict_rt(size, parent_rt, anchor) end,
+        Frame = function(rt, style, color) return make_kd_widget("Frame", rt, { _style = style, Color = color }) end,
+        LayoutGroup = function(rt, is_h, anchor)
+            return make_kd_widget("LayoutGroup", rt, { _horizontal = is_h, _child_anchor = anchor })
+        end,
+        TextBlock = function(rt, text, color, font, align, wrap, style)
+            local tb
+            tb = make_kd_widget("TextBlock", rt, {
+                Text = text, TextColor = color, HoverTextColor = color, SelectedTextColor = color,
+                DisabledTextColor = color, _color = color, _font = font, _align = align,
+                _wrap = wrap, _style = style, OverflowClip = false, Shadow = false,
+            })
+            tb.OverrideTextColor = function(c)
+                tb.TextColor = c
+                tb.HoverTextColor = c
+                tb.SelectedTextColor = c
+                tb.DisabledTextColor = c
+            end
+            return tb
+        end,
+        Image = function(rt, sprite, scale_to_fit)
+            if sprite._sprite_id == kd_fail_image then
+                kd_fail_image_calls = kd_fail_image_calls + 1
+                error("simulated image boom", 0)
+            end
+            return make_kd_widget("Image", rt, {
+                Sprite = sprite, _scale_to_fit = scale_to_fit, LoadAsynchronously = false,
+            })
+        end,
+        Button = function(rt, text, align, style, color)
+            local bf = make_kd_widget("Frame", nil, { _style = style, Color = color, CanBeFocused = false })
+            local btb
+            btb = make_kd_widget("TextBlock", nil, {
+                Text = text, Wrap = false, OverflowClip = false, CanBeFocused = false,
+            })
+            btb.OverrideTextColor = function(c)
+                btb.TextColor = c
+                btb.HoverTextColor = c
+                btb.SelectedTextColor = c
+                btb.DisabledTextColor = c
+            end
+            return make_kd_widget("Button", rt, {
+                Text = text, TextBlock = btb, Frame = bf, Color = color,
+                _align = align, _style = style, Selected = false, Enabled = true,
+            })
+        end,
+        ListBox = function(rt)
+            local content = make_kd_widget("ListBoxContent", nil, {})
+            return make_kd_widget("ListBox", rt, {
+                Content = content, BarScroll = 0, Spacing = 0,
+                RecalculateChildren = function() end, UpdateScrollBarSize = function() end,
+            })
+        end,
+        DropDown = function(rt, text, elem_count)
+            local dd = make_kd_widget("DropDown", rt, {
+                Text = text, _elem_count = elem_count, _items = {},
+                SelectedData = nil, Dropped = false, ButtonEnabled = true,
+            })
+            dd.AddItem = function(label, data) dd._items[#dd._items + 1] = { label = label, data = data } end
+            dd.Select = function(zero_idx)
+                local item = dd._items[zero_idx + 1]
+                if item ~= nil then
+                    dd.SelectedData = item.data
+                    dd.Text = item.label
+                end
+            end
+            return dd
+        end,
+    }
+    SettingControl = { _type = "SettingControl" }
+    SettingBase = { Boolean = { _type = "Boolean" } }
+    local kd_pkgs = { { Name = "Turret Ammo Orders" } }
+    local kd_pkg_i = 0
+    ContentPackageManager = {
+        EnabledPackages = { All = function() kd_pkg_i = kd_pkg_i + 1; return kd_pkgs[kd_pkg_i] end },
+    }
+    ConfigService = {
+        TryGetConfig = function(kind, _, name)
+            if kind == SettingControl and name == "PanelKey" then
+                return true, { IsHit = function() return kd_setting_hit == true end }
+            end
+            if kind == SettingBase.Boolean and name == "PauseOnOpen" then
+                return true, { Value = false }
+            end
+            return false, nil
+        end,
+    }
+
+    load_autorun()
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    dofile(mod_lua_dir .. "/Autorun/turretammo_panel.lua")
+    print = real_print
+
+    local kd_think = hook_adds["think/turretammo.panel.think"]
+    local kd_roundend = hook_adds["roundEnd/turretammo.panel.roundend"]
+
+    local function kd_step_draw()
+        for _ = 1, 8 do
+            kd_think()
+        end
+    end
+    local function kd_find(kind, pred)
+        local out = {}
+        local function walk(node)
+            if node == nil then return end
+            if node._kind == kind and (pred == nil or pred(node)) then
+                out[#out + 1] = node
+            end
+            if node._kind == "ListBox" and node.Content ~= nil then
+                walk(node.Content)
+            end
+            for _, c in ipairs(node.Children or {}) do
+                walk(c)
+            end
+        end
+        for _, root in ipairs(kd_screen_children) do
+            walk(root)
+        end
+        return out
+    end
+
+    -- Open panel on Knuckle Duster and verify M1-M10!
+    clock = 10.0
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    kd_setting_hit = true
+    kd_think()
+    kd_setting_hit = false
+    kd_step_draw()
+    print = real_print
+
+    -- M5: missing sprite (cut_bio) and throwing icon getter (torp_hull) logged once each.
+    check("M5: missing sprite logged once for cut_bio",
+        has_line(printed, "icon fallback for cut_bio: no sprite"), table.concat(printed, "|"))
+    check("M5: throwing icon getter logged once for torp_hull",
+        has_line(printed, "icon fallback for torp_hull: simulated icon getter boom"), table.concat(printed, "|"))
+
+    -- M1 & M2: Knuckle Duster data precondition — 6 rows, Depth Charge Tubes numbered 1 and 2, indexes preserved.
+    local kd_names = kd_find("TextBlock", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 14) == "console index "
+    end)
+    eq("M1 Knuckle Duster: exactly 6 rows shown (plasmathruster & turrethardpoint filtered)", #kd_names, 6)
+    local got_names = {}
+    local got_tips = {}
+    for i, tb in ipairs(kd_names) do
+        got_names[i] = tb.Text
+        got_tips[i] = tb.ToolTip
+        eq("M2: turret name CanBeFocused=true for tooltip hover " .. tostring(i), tb.CanBeFocused, true)
+    end
+    eq("M2 Knuckle Duster: row display names",
+        table.concat(got_names, "|"),
+        "Swarm Torpedo Launcher|Depth Charge Tube 1|Depth Charge Tube 2|Thales Arc Cannon|Cutting Laser|Torpedo Tube")
+    eq("M2 Knuckle Duster: row console index tooltips (unrenumbered)",
+        table.concat(got_tips, "|"),
+        "console index 3|console index 4|console index 5|console index 6|console index 7|console index 8")
+
+    -- M1: console `turretammo list` is unchanged (lists all 8 turrets!).
+    local kd_console_lines = {}
+    print = function(line) kd_console_lines[#kd_console_lines + 1] = tostring(line) end
+    commands["turretammo"].fn({ "list" })
+    print = real_print
+    eq("M1 Knuckle Duster: console list still prints all 8 turrets", #kd_console_lines, 8)
+
+    -- M3: all 6 rows have identical height; crew lines match "Pamela Carey", "Unmanned", "You / a player".
+    local kd_listbox = kd_find("ListBox")[1]
+    local row_frames = kd_listbox.Content.Children
+    eq("M3: 6 row frames in ListBox", #row_frames, 6)
+    local first_row_h = row_frames[1].RectTransform.RelativeSize.Y
+    for i = 2, #row_frames do
+        eq("M3: uniform row height row " .. tostring(i), row_frames[i].RectTransform.RelativeSize.Y, first_row_h)
+    end
+    check("M3: crew line Pamela Carey", #kd_find("TextBlock", function(w) return w.Text == "Pamela Carey" end) == 1)
+    check("M3: crew line You / a player", #kd_find("TextBlock", function(w) return w.Text == "You / a player" end) == 1)
+    check("M3: crew line Unmanned", #kd_find("TextBlock", function(w) return w.Text == "Unmanned" end) == 2)
+
+    -- M4, M5, M6, M7: inspect tiles on Swarm, Thales, Cutting Laser, and Torpedo Tube!
+    eq("M6: zero Clear buttons anywhere in panel", #kd_find("Button", function(w) return w.Text == "Clear" end), 0)
+    -- Header legend names both marks (M7).
+    eq("M7: header legend has Your choice",
+        #kd_find("TextBlock", function(w) return w.Text == "Your choice" end), 1)
+    eq("M7: header legend has Loaded now",
+        #kd_find("TextBlock", function(w) return w.Text == "Loaded now" end), 1)
+
+    local function find_kd_tile(tip_prefix)
+        return kd_find("Button", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, #tip_prefix) == tip_prefix
+        end)[1]
+    end
+
+    -- Verify every child of every tile has CanBeFocused = false!
+    local all_tiles = kd_find("Button", function(w)
+        return w.Text ~= "X" and w.Text ~= "Send" and string.sub(tostring(w.Text), 1, 8) ~= "Change: "
+    end)
+    check("M4: Knuckle Duster rendered 17 tiles total", #all_tiles == 17, tostring(#all_tiles))
+    local all_children_unfocused = true
+    for _, tile in ipairs(all_tiles) do
+        for _, child in ipairs(tile.Children) do
+            if child.CanBeFocused ~= false then
+                all_children_unfocused = false
+            end
+        end
+    end
+    eq("M4/M5/M6: every child of every tile has CanBeFocused=false", all_children_unfocused, true)
+
+    -- M5: swarm_aa uses InventoryIcon + InventoryIconColor (255,200,120) + scaleToFit + LoadAsynchronously.
+    local swarm_aa_tile = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    check("M5: swarm_aa tile exists", swarm_aa_tile ~= nil)
+    local swarm_aa_img = swarm_aa_tile.Children[1]
+    eq("M5: swarm_aa first child is GUIImage", swarm_aa_img._kind, "Image")
+    eq("M5: swarm_aa chose InventoryIcon over Sprite", swarm_aa_img.Sprite._sprite_id, "swarm_aa_inv")
+    eq("M5: swarm_aa applied InventoryIconColor R", swarm_aa_img.Color.R, 255)
+    eq("M5: swarm_aa applied InventoryIconColor G", swarm_aa_img.Color.G, 200)
+    eq("M5: swarm_aa applied InventoryIconColor B", swarm_aa_img.Color.B, 120)
+    eq("M5: GUIImage scaleToFit is true", swarm_aa_img._scale_to_fit, true)
+    eq("M5: a texture not yet in memory loads asynchronously", swarm_aa_img.LoadAsynchronously, true)
+    local title_tbs = kd_find("TextBlock", function(w)
+        return string.sub(tostring(w.Text), 1, 18) == "Turret Ammo Orders"
+    end)
+    check("Title is laid out again after OverflowClip is set", title_tbs[1] ~= nil and title_tbs[1]._laid_clip == true)
+
+    -- M6: chosen tile has 4 orange border frames drawn LAST!
+    local n_ch = #swarm_aa_tile.Children
+    for bi = n_ch - 3, n_ch do
+        local bf = swarm_aa_tile.Children[bi]
+        eq("M6: border child " .. tostring(bi) .. " is Frame", bf._kind, "Frame")
+        eq("M6: chosen border orange R", bf.Color.R, 240)
+        eq("M6: chosen border orange G", bf.Color.G, 166)
+        eq("M6: chosen border orange B", bf.Color.B, 60)
+        eq("M6: chosen border HoverColor orange R", bf.HoverColor.R, 240)
+    end
+    check("M6: chosen tile tooltip has Click again to clear",
+        string.find(swarm_aa_tile.ToolTip, "Click again to clear", 1, true) ~= nil)
+
+    -- M7: loaded green bar width proportional to condition % (swarm_aa 80% vs thales_std 45% vs non-loaded hidden).
+    local swarm_aa_bar = swarm_aa_tile.Children[n_ch - 4]
+    eq("M7: swarm_aa loaded bar Visible=true", swarm_aa_bar.Visible, true)
+    eq("M7: swarm_aa loaded bar green R", swarm_aa_bar.Color.R, 108)
+    eq("M7: swarm_aa loaded bar green G", swarm_aa_bar.Color.G, 192)
+    eq("M7: swarm_aa loaded bar green B", swarm_aa_bar.Color.B, 143)
+    local swarm_bar_w = swarm_aa_bar.RectTransform.RelativeSize.X
+
+    local thales_std_tile = find_kd_tile("Thales Ammo")
+    local thales_img = thales_std_tile.Children[1]
+    eq("M5: thales_std falls back to Sprite when InventoryIcon nil", thales_img.Sprite._sprite_id, "thales_std_spr")
+    eq("M5: a texture already in memory draws without an async frame", thales_img.LoadAsynchronously, false)
+    eq("M5: thales_std uses SpriteColor R", thales_img.Color.R, 120)
+    eq("M5: thales_std uses SpriteColor G", thales_img.Color.G, 180)
+    eq("M5: thales_std uses SpriteColor B", thales_img.Color.B, 240)
+    local thales_bar = thales_std_tile.Children[#thales_std_tile.Children - 4]
+    eq("M7: thales_std loaded bar Visible=true", thales_bar.Visible, true)
+    check("M7: 45% bar is narrower than 80% bar",
+        thales_bar.RectTransform.RelativeSize.X < swarm_bar_w)
+    check("M7: bar ratio matches 45/80",
+        math.abs((thales_bar.RectTransform.RelativeSize.X / swarm_bar_w) - (45 / 80)) < 0.01)
+
+    local swarm_he_tile = find_kd_tile("Explosive Swarm Torpedoes")
+    local swarm_he_bar = swarm_he_tile.Children[#swarm_he_tile.Children - 4]
+    eq("M7: non-loaded tile green bar Visible=false", swarm_he_bar.Visible, false)
+
+    -- M4: torp_board (loaded, 0 spare) appears at x0 and is NOT dimmed; cut_bio (chosen, 0 spare, no sprite)
+    -- falls back to text, appears at x0, and IS dimmed; torp_hull (throwing icon) falls back to text.
+    local torp_board_tile = find_kd_tile("Boarding Torpedo")
+    check("M4: loaded x0 spare tile Boarding Torpedo exists", torp_board_tile ~= nil)
+    eq("M4: loaded x0 spare tile count text is x0", torp_board_tile.Children[2].Text, "x0")
+    eq("M4: loaded x0 spare tile image NOT dimmed (R=255)", torp_board_tile.Children[1].Color.R, 255)
+    eq("M4: loaded x0 spare tile image HoverColor NOT dimmed", torp_board_tile.Children[1].HoverColor.R, 255)
+
+    local cut_bio_tile = find_kd_tile("Anti-Bio Cutting Laser Ammo")
+    check("M5: missing-sprite tile shows name as button text", cut_bio_tile.Text == "Anti-Bio Cutting Laser Ammo")
+    eq("M4: chosen x0 non-loaded tile count text is x0", cut_bio_tile.Children[1].Text, "x0")
+    eq("M4: chosen x0 non-loaded tile is dimmed", cut_bio_tile.Children[1].TextColor.A, 180)
+    local torp_hull_tile = find_kd_tile("Hullbuster Torpedo")
+    eq("M5: throwing-icon tile shows name as button text", torp_hull_tile.Text, "Hullbuster Torpedo")
+    check("M5: text tile is laid out again after Wrap is set", torp_hull_tile.TextBlock._laid_wrap == true)
+    local laid_names = kd_find("TextBlock", function(w) return w.Text == "Depth Charge Tube 1" end)
+    check("M3: turret name is laid out again after OverflowClip is set",
+        laid_names[1] ~= nil and laid_names[1]._laid_clip == true)
+
+    -- M8 in panel: check status lines & colours across the Knuckle Duster rows!
+    local ready_tb = kd_find("TextBlock", function(w) return w.Text == "Ready: Anti-Armor Swarm Torpedoes" end)[1]
+    check("M8 panel: Swarm status Ready", ready_tb ~= nil and ready_tb.TextColor.G == 214)
+    local none_tb = kd_find("TextBlock", function(w) return w.Text == "None left: Anti-Bio Cutting Laser Ammo" end)[1]
+    check("M8 panel: Cutting Laser status None aboard (red)", none_tb ~= nil and none_tb.TextColor.R == 255)
+    local wait_tb = kd_find("TextBlock", function(w) return w.Text == "Waiting for Ignatius May" end)[1]
+    check("M8 panel: Thales status Waiting for Ignatius May (orange)", wait_tb ~= nil and wait_tb.TextColor.R == 246)
+    local send_tb = kd_find("TextBlock", function(w) return w.Text == "Send a bot: Explosive Torpedo" end)[1]
+    check("M8 panel: Torpedo Tube status Send a bot (orange)", send_tb ~= nil and send_tb.TextColor.R == 246)
+
+    -- M1/M6: clicking Nuclear Depth Charge on Depth Charge Tube 2 sends unrenumbered index 5 and clears on 2nd click!
+    local nuc_tiles = kd_find("Button", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+    end)
+    eq("M1: two Nuclear Depth Charge tiles (one per depth charge tube)", #nuc_tiles, 2)
+    nuc_tiles[2].OnClicked()
+    check("M1/M6: clicking Depth Charge Tube 2 tile writes tag to kd_dc2 (console index 5)",
+        kd_dc2.HasTag("ammowant:nucleardepthcharge"))
+    check("M1/M9: footer confirms console index [5] without renumbering",
+        string.find(kd_find("TextBlock")[#kd_find("TextBlock")].Text, "set [5] Depth Charge Tube -> nucleardepthcharge",
+            1, true) ~= nil)
+    -- Second click on same chosen tile clears it (M6)!
+    local nuc_tiles_chosen = kd_find("Button", function(w)
+        return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+    end)
+    nuc_tiles_chosen[2].OnClicked()
+    eq("M6: second click on chosen tile clears ammowant tag", kd_dc2.HasTag("ammowant:nucleardepthcharge"), false)
+
+    -- M10: in-place update changes count, dimming (all 5 GUIImage states!), orange border, bar width,
+    -- tooltip, crew, and status WITHOUT rebuilding (0 widgets created, 0 ClearChildren)!
+    kd_cut.RemoveTag("ammowant:cut_bio")
+    kd_cut.AddTag("ammowant:cut_aa")
+    clock = clock + 2.0
+    kd_step_draw()
+    local cut_aa_tile_before = find_kd_tile("Anti-Armor Cutting Laser Ammo")
+    local cut_aa_img_before = cut_aa_tile_before.Children[1]
+    eq("M10 setup: cut_aa tile image full brightness", cut_aa_img_before.Color.R, 255)
+    kd_spare_cut_aa.Condition = 0
+    kd_swarm.RemoveTag("ammowant:swarm_aa")
+    kd_swarm.AddTag("ammowant:swarm_he")
+    kd_swarm_loaded.Condition = 35
+    kd_swarm_loaded.ConditionPercentage = 35
+    kd_cut_comp.User = bot_art
+
+    kd_widgets_created = 0
+    kd_clear_calls = 0
+    local reads_before_inplace = kd_prefab_reads["swarm_aa"] or 0
+    clock = clock + 2.0
+    kd_step_draw()
+    eq("M10: in-place update creates 0 widgets", kd_widgets_created, 0)
+    eq("M10: in-place update calls ClearChildren 0 times", kd_clear_calls, 0)
+    eq("M5: icon cache prevented extra prefab reads across refresh",
+        kd_prefab_reads["swarm_aa"] or 0, reads_before_inplace)
+    eq("M10/M4: cut_aa count updated in place to x0", cut_aa_tile_before.Children[2].Text, "x0")
+    check("M10/M4: cut_aa GUIImage Color dimmed in place", cut_aa_img_before.Color.R < 200)
+    eq("M10/M4: cut_aa GUIImage HoverColor matches dimmed Color",
+        cut_aa_img_before.HoverColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage SelectedColor matches dimmed Color",
+        cut_aa_img_before.SelectedColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage PressedColor matches dimmed Color",
+        cut_aa_img_before.PressedColor.R, cut_aa_img_before.Color.R)
+    eq("M10/M4: cut_aa GUIImage DisabledColor matches dimmed Color",
+        cut_aa_img_before.DisabledColor.R, cut_aa_img_before.Color.R)
+    local swarm_he_after = find_kd_tile("Explosive Swarm Torpedoes")
+    local swarm_aa_after = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    eq("M10/M6: swarm_he border turned orange in place", swarm_he_after.Children[#swarm_he_after.Children].Color.R, 240)
+    eq("M10/M6: swarm_aa border turned default in place", swarm_aa_after.Children[#swarm_aa_after.Children].Color.R, 54)
+    check("M10/M6: swarm_he tooltip gained Click again to clear in place",
+        string.find(swarm_he_after.ToolTip, "Click again to clear", 1, true) ~= nil)
+    check("M10/M7: swarm_aa loaded bar shrank to 35% in place",
+        swarm_aa_after.Children[#swarm_aa_after.Children - 4].RectTransform.RelativeSize.X < swarm_bar_w)
+    eq("M10/M3: crew updated in place to Artie Dolittle",
+        #kd_find("TextBlock", function(w) return w.Text == "Artie Dolittle" end), 1)
+    eq("M10/M8: status updated in place to Waiting for Pamela Carey",
+        #kd_find("TextBlock", function(w) return w.Text == "Waiting for Pamela Carey" end), 1)
+    swarm_he_after.OnClicked()
+    eq("M6/M10: clicking tile toggled chosen in-place clears choice", kd_swarm.HasTag("ammowant:swarm_he"), false)
+
+    -- M9: newer swap event replaces older click result in one-line footer!
+    local kd_footer_before = kd_find("TextBlock")[#kd_find("TextBlock")].Text
+    check("M9: footer shows clear result after click",
+        string.find(kd_footer_before, "cleared [3]", 1, true) ~= nil, tostring(kd_footer_before))
+    print = function() end
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    print = real_print
+    clock = clock + 2.0
+    kd_step_draw()
+    local kd_footer_after = kd_find("TextBlock")[#kd_find("TextBlock")].Text
+    check("M9: newer event replaces older click result in one-line footer",
+        string.find(kd_footer_after, "swap start:", 1, true) ~= nil, tostring(kd_footer_after))
+
+    -- M1: sub where EVERY turret is filtered out (only plasmathruster + turrethardpoint) shows M1 empty message!
+    local kd_all_items = kd_items
+    kd_items = { kd_thruster, kd_blankloader, kd_hardpoint }
+    clock = clock + 32.0
+    kd_step_draw()
+    eq("M1: all-filtered-out sub shows exact M1 empty message",
+        #kd_find("TextBlock", function(w)
+            return w.Text == "No turrets with an ammo loader on the main submarine."
+        end), 1)
+
+    -- M5: roundEnd clears the icon cache; a refused GUI.Image and a missing prefab fall back to text, once each.
+    print = function() end
+    kd_roundend()
+    print = real_print
+    kd_items = kd_all_items
+    kd_fail_image = "swarm_aa_inv"
+    prefab_map["thales_power"] = nil
+    local reads_before_reopen = kd_prefab_reads["swarm_aa"] or 0
+    local function kd_toggle()
+        kd_setting_hit = true
+        kd_think()
+        kd_setting_hit = false
+        kd_step_draw()
+    end
+    printed = {}
+    print = function(line) printed[#printed + 1] = tostring(line) end
+    clock = clock + 32.0
+    kd_toggle()
+    check("M5: round end cleared the icon cache", (kd_prefab_reads["swarm_aa"] or 0) > reads_before_reopen)
+    check("M5: a refused image is logged",
+        has_line(printed, "icon fallback for swarm_aa: simulated image boom"), table.concat(printed, "|"))
+    check("M5: a missing prefab is logged as such",
+        has_line(printed, "icon fallback for thales_power: prefab not found"), table.concat(printed, "|"))
+    local refused_tile = find_kd_tile("Anti-Armor Swarm Torpedoes")
+    check("M5: the panel stays open with a refused image", refused_tile ~= nil)
+    eq("M5: a refused image shows the name as text", refused_tile.Text, "Anti-Armor Swarm Torpedoes")
+    check("M5: a refused image leaves the count as the first child", refused_tile.Children[1]._kind == "TextBlock")
+    kd_toggle()
+    kd_toggle()
+    eq("M5: a refused image is not tried again this round", kd_fail_image_calls, 1)
+
+    -- A panel error stays in the footer when a newer swap event arrives, until the next click.
+    kd_toggle()
+    local real_kd_listbox = GUI.ListBox
+    GUI.ListBox = function() error("simulated list boom", 0) end
+    kd_toggle()
+    GUI.ListBox = real_kd_listbox
+    commands["turretammo"].fn({ "set", "8", "torp_exp" })
+    printed = {}
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    check("Q2 setup: a swap event was logged after the panel error",
+        has_line(printed, "swap start:"), table.concat(printed, "|"))
+    clock = clock + 2.0
+    kd_toggle()
+    local function kd_footer_text()
+        local tbs = kd_find("TextBlock")
+        return tostring(tbs[#tbs].Text)
+    end
+    check("Q2: a panel error is not replaced by a newer swap event",
+        string.find(kd_footer_text(), "panel error (open_panel): simulated list boom", 1, true) ~= nil,
+        kd_footer_text())
+    find_kd_tile("Explosive Swarm Torpedoes").OnClicked()
+    check("Q2: the next click replaces the panel error",
+        string.find(kd_footer_text(), "[3]", 1, true) ~= nil, kd_footer_text())
+
+    -- After a bot gives up on a box, the row says "Retrying" for as long as every spare box is skipped.
+    local function kd_wait(seconds)
+        for _ = 1, seconds do
+            clock = clock + 1.0
+            kd_step_draw()
+            hook_adds["think/turretammo.think"]()
+        end
+    end
+    local function tube_status()
+        for _, prefix in ipairs({ "Retrying in ", "Send a bot: Explosive Torpedo", "Ready: Explosive Torpedo",
+            "Artie Dolittle is swapping" }) do
+            local tb = kd_find("TextBlock", function(w)
+                return string.sub(tostring(w.Text), 1, #prefix) == prefix
+            end)[1]
+            if tb ~= nil then return tb.Text end
+        end
+        return "none"
+    end
+    local function retry_seconds()
+        return tonumber(string.match(tube_status(), "^Retrying in (%d+) s$")) or 0
+    end
+    kd_wait(62)
+    check("retry: the timed-out Send starts the 30 s back-off", retry_seconds() > 20 and retry_seconds() <= 30,
+        tube_status())
+    kd_wait(32)
+    eq("retry: with another spare box the row offers Send after the back-off", tube_status(),
+        "Send a bot: Explosive Torpedo")
+    commands["turretammo"].fn({ "send", "Artie", "8" })
+    kd_wait(62)
+    local both_skipped = retry_seconds()
+    check("retry: with every spare box skipped the row counts down to the first one",
+        both_skipped > 30 and both_skipped <= 180, tube_status())
+    kd_wait(35)
+    check("retry: still retrying after the 30 s back-off", retry_seconds() > 0 and retry_seconds() < both_skipped,
+        tube_status())
+    eq("retry: no Send button can be pressed meanwhile",
+        #kd_find("Button", function(w) return w.Text == "Send" and w.Enabled == true end), 0)
+    local hand_loaded = make_kd_box("torp_exp", 100, 50)
+    kd_torp_loader.ContainedItems[1] = hand_loaded
+    kd_wait(3)
+    eq("retry: a turret that already holds the chosen type says Ready", tube_status(), "Ready: Explosive Torpedo")
+    kd_torp_loader.ContainedItems[1] = kd_torp_loaded
+    kd_wait(3)
+    kd_wait(retry_seconds() + 3)
+    eq("retry: Send is offered again once the first box may be tried", tube_status(), "Send a bot: Explosive Torpedo")
+
+    -- O2: type mode. One click sets every Depth Charge Tube, the next one clears them all.
+    local function mode_button()
+        return kd_find("Button", function(w) return string.sub(tostring(w.Text), 1, 8) == "Change: " end)[1]
+    end
+    local function nuke_tiles()
+        return kd_find("Button", function(w)
+            return type(w.ToolTip) == "string" and string.sub(w.ToolTip, 1, 20) == "Nuclear Depth Charge"
+        end)
+    end
+    local function dc_wants(tag)
+        return tostring(kd_dc1.HasTag("ammowant:" .. tag)) .. "|" .. tostring(kd_dc2.HasTag("ammowant:" .. tag))
+    end
+    local function orange_nukes()
+        local n = 0
+        for _, tile in ipairs(nuke_tiles()) do
+            if tile.Children[#tile.Children].Color.R == 240 then n = n + 1 end
+        end
+        return n
+    end
+    commands["turretammo"].fn({ "clear", "4" })
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(2)
+    eq("O2: starts by changing one turret", mode_button().Text, "Change: this turret")
+    nuke_tiles()[1].OnClicked()
+    eq("O2: with the mode off only the clicked turret changes", dc_wants("nucleardepthcharge"), "true|false")
+    local tag_of_swarm = kd_swarm.HasTag("ammowant:swarm_he")
+    mode_button().OnClicked()
+    eq("O2: button shows the mode", mode_button().Text, "Change: all of this type")
+    nuke_tiles()[1].OnClicked()
+    eq("O2: a click on a choice only one turret has gives it to all", dc_wants("nucleardepthcharge"), "true|true")
+    check("O2: footer says how many changed",
+        string.find(kd_footer_text(), "set 1 x Depth Charge Tube -> nucleardepthcharge", 1, true) ~= nil,
+        kd_footer_text())
+    kd_step_draw()
+    eq("O2: both rows show the orange border without a new count", orange_nukes(), 2)
+    eq("O2: other turret types keep their choice", kd_swarm.HasTag("ammowant:swarm_he"), tag_of_swarm)
+    kd_toggle()
+    kd_toggle()
+    eq("O2: the mode survives closing the panel", mode_button().Text, "Change: all of this type")
+    nuke_tiles()[2].OnClicked()
+    eq("O2: a click on a choice every turret has clears it on all", dc_wants("nucleardepthcharge"), "false|false")
+    check("O2: footer says how many were cleared",
+        string.find(kd_footer_text(), "cleared 2 x Depth Charge Tube", 1, true) ~= nil, kd_footer_text())
+    kd_step_draw()
+    eq("O2: both rows lose the orange border", orange_nukes(), 0)
+    nuke_tiles()[2].OnClicked()
+    eq("O2: a click sets every turret of the type", dc_wants("nucleardepthcharge"), "true|true")
+    mode_button().OnClicked()
+    nuke_tiles()[2].OnClicked()
+    eq("O2: with the mode off again one click clears one turret", dc_wants("nucleardepthcharge"), "true|false")
+
+    -- O2: a turret of the type that cannot take the ammo is left out; a shared loader inside the group is no conflict.
+    local toggle = TurretAmmoOrders.toggle_type
+    local dc1_links, dc2_links = kd_dc1.linkedTo, kd_dc2.linkedTo
+    kd_dc2.linkedTo = dc1_links
+    kd_wait(40)
+    commands["turretammo"].fn({ "set", "5", "nucleardepthcharge" })
+    local ok_shared = toggle(kd_dc1.ID, "depthcharge")
+    eq("O2: turrets of one type sharing a loader change together", ok_shared, true)
+    eq("O2: both sharing turrets want the new type", dc_wants("depthcharge"), "true|true")
+    kd_dc2.linkedTo = kd_torp.linkedTo
+    kd_wait(40)
+    local _, msg_left_out = toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a turret that cannot take the ammo is not reported as a failure", msg_left_out,
+        "set 1 x Depth Charge Tube -> nucleardepthcharge")
+    eq("O2: a turret whose loader refuses the ammo is left alone",
+        dc_wants("nucleardepthcharge") .. " " .. dc_wants("depthcharge"), "true|false false|true")
+    local ok_again, msg_again = toggle(kd_dc1.ID, "nucleardepthcharge")
+    check("O2: it does not stop the rest from being cleared",
+        ok_again == true and string.find(msg_again, "cleared 1 x ", 1, true) ~= nil, tostring(msg_again))
+    kd_dc2.linkedTo = dc2_links
+    local dc2_container = kd_dc2_loader.GetComponentString("ItemContainer")
+    dc2_container.Capacity = 2
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(40)
+    toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a multi-slot turret of the type is left alone", dc_wants("nucleardepthcharge"), "true|false")
+    dc2_container.Capacity = 1
+    local ok_unknown, msg_unknown = toggle(kd_dc1.ID, "no_such_ammo")
+    eq("O2: unknown ammo refused", tostring(ok_unknown) .. " " .. tostring(msg_unknown),
+        "false unknown item identifier: no_such_ammo")
+    eq("O2: unknown turret refused", toggle(123456, "depthcharge"), false)
+
+    -- O2: a turret of another type on the same loader that wants something else still blocks the change.
+    local kd_torp_links = kd_torp.linkedTo
+    kd_torp.linkedTo = dc1_links
+    kd_wait(40)
+    commands["turretammo"].fn({ "clear", "5" })
+    local ok_blocked, msg_blocked = toggle(kd_dc1.ID, "depthcharge")
+    check("O2: one blocked turret does not stop the others and is reported", ok_blocked == true
+        and string.find(msg_blocked, "; not changed: [4]: loader ", 1, true) ~= nil, tostring(msg_blocked))
+
+    -- O2: a click that cannot give the ammo to the last turret never clears the others instead.
+    kd_torp.linkedTo, kd_dc2.linkedTo = kd_torp_links, kd_torp_links
+    commands["turretammo"].fn({ "clear", "4" })
+    commands["turretammo"].fn({ "clear", "5" })
+    commands["turretammo"].fn({ "set", "4", "torp_exp" })
+    kd_dc2.linkedTo = dc2_links
+    commands["turretammo"].fn({ "set", "4", "nucleardepthcharge" })
+    commands["turretammo"].fn({ "set", "8", "torp_exp" })
+    kd_torp.linkedTo = dc2_links
+    kd_wait(40)
+    local ok_stuck, msg_stuck = toggle(kd_dc1.ID, "nucleardepthcharge")
+    eq("O2: a blocked set does not turn into a clear", dc_wants("nucleardepthcharge"), "true|false")
+    check("O2: a click that changed nothing fails and names the turret first", ok_stuck == false
+        and string.find(msg_stuck, "not changed: [5]: loader ", 1, true) == 1, tostring(msg_stuck))
+    local swarm_links = kd_swarm.linkedTo
+    kd_swarm.AddTag("ammowant:swarm_he")
+    commands["turretammo"].fn({ "clear", "4" })
+    kd_swarm.linkedTo = dc1_links
+    kd_wait(40)
+    local ok_two, msg_two = toggle(kd_dc1.ID, "nucleardepthcharge")
+    kd_swarm.linkedTo = swarm_links
+    check("O2: every turret that did not change is listed", ok_two == false
+        and string.find(msg_two, "not changed: [4], [5]: loader ", 1, true) == 1, tostring(msg_two))
+    kd_torp.linkedTo = kd_torp_links
+    commands["turretammo"].fn({ "clear", "5" })
+    kd_wait(40)
+
+    -- O3: the player's character calls out changed orders once, when the panel closes.
+    local shouts = {}
+    local real_controlled, real_text_manager = Character.Controlled, TextManager
+    local captain = { ID = 4242, IsDead = false, IsIncapacitated = false }
+    function captain:Speak(text, message_type, delay, id, min_duration)
+        shouts[#shouts + 1] = {
+            self = self, text = text, type = message_type, delay = delay, id = id, min = min_duration,
+        }
+    end
+    Character.Controlled = captain
+    TextManager = {
+        Get = function(key) return { Value = key == "turretammo.ordersupdated" and "New orders!" or "" } end,
+    }
+    if #kd_find("ListBox") == 0 then kd_toggle() end
+    if string.find(mode_button().Text, "all of", 1, true) then mode_button().OnClicked() end
+    kd_toggle()
+    shouts = {}
+    kd_toggle()
+    kd_toggle()
+    eq("O3: silent when nothing was clicked", #shouts, 0)
+    kd_toggle()
+    nuke_tiles()[2].OnClicked()
+    eq("O3: silent while the panel is open", #shouts, 0)
+    nuke_tiles()[1].OnClicked()
+    kd_toggle()
+    eq("O3: one shout for several changes", #shouts, 1)
+    eq("O3: the controlled character shouts the line from the text file",
+        shouts[1] and shouts[1].self == captain and shouts[1].text, "New orders!")
+    eq("O3: the shout has no delay and its own speech id",
+        shouts[1] and (tostring(shouts[1].delay) .. " " .. tostring(shouts[1].id)), "0 turretammoordersupdated")
+    eq("O3: no minimum gap, so a second visit right after is heard", shouts[1] and shouts[1].min, 0)
+    kd_toggle()
+    kd_toggle()
+    eq("O3: the shout is not repeated", #shouts, 1)
+    kd_toggle()
+    nuke_tiles()[1].OnClicked()
+    nuke_tiles()[1].OnClicked()
+    kd_toggle()
+    eq("O3: silent when the clicks cancel out", #shouts, 1)
+    local function change_and_close(close)
+        kd_toggle()
+        nuke_tiles()[1].OnClicked()
+        close()
+    end
+    change_and_close(function()
+        kd_find("Button", function(w) return w.Text == "X" end)[1].OnClicked()
+    end)
+    eq("O3: the X button shouts too", #shouts, 2)
+    commands["turretammo"].fn({ "set", "5", "depthcharge" })
+    kd_toggle()
+    kd_toggle()
+    eq("O3: console commands do not shout", #shouts, 2)
+    TextManager = { Get = function() error("text boom") end }
+    change_and_close(kd_toggle)
+    eq("O3: built-in line when the text cannot be read", shouts[3] and shouts[3].text, "Ammo orders updated!")
+    captain.IsIncapacitated = true
+    change_and_close(kd_toggle)
+    captain.IsIncapacitated = false
+    captain.IsDead = true
+    change_and_close(kd_toggle)
+    captain.IsDead = false
+    Character.Controlled = nil
+    change_and_close(kd_toggle)
+    Character.Controlled = captain
+    eq("O3: silent without a character able to speak", #shouts, 3)
+    kd_toggle()
+    kd_toggle()
+    eq("O3: a skipped shout does not come later", #shouts, 3)
+    printed = {}
+    captain.Speak = function() error("speak boom") end
+    change_and_close(kd_toggle)
+    check("O3: a failing shout is logged", has_line(printed, "error in order shout: "), table.concat(printed, "|"))
+    eq("O3: a failing shout still closes the panel", #kd_find("ListBox"), 0)
+    captain.Speak = function() shouts[#shouts + 1] = {} end
+    change_and_close(function()
+        kd_roundend()
+        hook_adds["roundEnd/turretammo.roundend"]()
+    end)
+    eq("O3: a round end does not shout", #shouts, 3)
+    TurretAmmoOrders.announce_orders()
+    eq("O3: a round end forgets the changes", #shouts, 3)
+    kd_wait(3)
+    kd_toggle()
+    nuke_tiles()[1].OnClicked()
+    local kd_core_patch = patches["turretammo.crewaioperate.before"].callback
+    kd_core_patch(setmetatable({}, { __index = function() error("crew boom") end }), {})
+    eq("O3: an error in the swap hook turned swaps off", select(2, TurretAmmoOrders.status_data()).mode, "disabled")
+    kd_toggle()
+    eq("O3: no shout while swaps are off", #shouts, 3)
+    hook_adds["roundEnd/turretammo.roundend"]()
+    captain.Speak = function(_, text) shouts[#shouts + 1] = { text = text } end
+    local before_count = #shouts
+    kd_wait(3)
+    for _, first in ipairs({ 1, 2 }) do
+        kd_toggle()
+        nuke_tiles()[first].OnClicked()
+        nuke_tiles()[3 - first].OnClicked()
+        nuke_tiles()[3 - first].OnClicked()
+        kd_toggle()
+    end
+    eq("O3: a cancelled click does not hide a real change on another turret", #shouts, before_count + 2)
+    commands["turretammo"].fn({ "set", "4", "depthcharge" })
+    commands["turretammo"].fn({ "clear", "4" })
+    TurretAmmoOrders.announce_orders()
+    eq("O3: console set and clear leave nothing to shout", #shouts, before_count + 2)
+    kd_toggle()
+    kd_wait(40)
+    kd_toggle()
+    TextManager = { Get = function(key) return { Value = key } end }
+    change_and_close(kd_toggle)
+    eq("O3: built-in line when the text is missing", shouts[#shouts].text, "Ammo orders updated!")
+    local real_refresh = TurretAmmoOrders.panel_refresh_row
+    TurretAmmoOrders.panel_refresh_row = function() error("refresh boom") end
+    change_and_close(function() end)
+    TurretAmmoOrders.panel_refresh_row = real_refresh
+    eq("O3: a menu error closes the panel", #kd_find("ListBox"), 0)
+    eq("O3: a change is still called out when a menu error closes the panel", #shouts, before_count + 4)
+    kd_toggle()
+    kd_toggle()
+    eq("O3: and not again on the next visit", #shouts, before_count + 4)
+    shouts = { {}, {}, {} }
+    local real_key_hit = PlayerInput.KeyHit
+    local function press_escape(fn)
+        PlayerInput.KeyHit = function(key) return key == Keys.Escape end
+        fn()
+        PlayerInput.KeyHit = real_key_hit
+    end
+    kd_wait(3)
+    change_and_close(function()
+        press_escape(function() patches["turretammo.panel.escape"].callback(nil, {}) end)
+    end)
+    eq("O3: Escape shouts too", #shouts, 4)
+    kd_think()
+    change_and_close(function() press_escape(kd_think) end)
+    eq("O3: Escape the game did not route shouts too", #shouts, 5)
+    Character.Controlled, TextManager = real_controlled, real_text_manager
+    kd_roundend()
+    print = real_print
+end)()
+
+-- Part 9: out-of-ammo callout (rule O1) ------------------------------------------------------
+
+;(function()
+    eq("O1: callout fills both names as plain text",
+        logic.callout_text("No [old] left! Switching to [new]. [x]", "100% AP", "Box %1"),
+        "No 100% AP left! Switching to Box %1. [x]")
+
+    local o_sub = { ID = 9900 }
+    local far_sub = { ID = 9901 }
+    local items = {}
+    o_sub.GetItems = function() return items end
+    far_sub.GetItems = o_sub.GetItems
+    local spoken, text_calls, text_fails = {}, 0, false
+    local bot = make_bot("Artie Dolittle", true, true)
+    bot.Speak = function(_, text, message_type, delay, id, min_duration)
+        spoken[#spoken + 1] = { text = text, message_type = message_type, delay = delay, id = id, min = min_duration }
+    end
+    local phys = make_ammo_box(9911, "physicoriumammobox", 100, o_sub, 10, 0)
+    local std = make_ammo_box(9912, "coilgunammobox", 100, o_sub, 10, 0)
+    local spare_phys = make_ammo_box(9913, "physicoriumammobox", 100, o_sub, 12, 0)
+    local loader = make_loader(9914, "Coilgun Loader", "coilgunloader",
+        { "coilgunequipment", "coilgunammosource", "turretammosource" }, 1, "coilgunammo", o_sub, 10, 0, { phys })
+    local container = loader.GetComponentString("ItemContainer")
+    local turret2, comp2 = make_turret(9916, "Coilgun", "coilgun", { "turret" }, o_sub, { loader })
+    local turret, comp = make_turret(9915, "Coilgun", "coilgun", { "turret" }, o_sub, { loader })
+    local patch, think
+
+    local function start()
+        setup_stubs({ client = true, is_multiplayer = false, main_sub = o_sub, characters = { bot } })
+        TextManager = {
+            Get = function(key)
+                text_calls = text_calls + 1
+                if text_fails then error("text boom") end
+                return { Value = key == "turretammo.outofammo" and "No [old] left! Switching to [new]." or "" }
+            end,
+        }
+        load_autorun()
+        patch = patches["turretammo.crewaioperate.before"].callback
+        think = hook_adds["think/turretammo.think"]
+        printed = {}
+        spoken = {}
+        turret.Submarine = o_sub
+        loader.Submarine = o_sub
+        phys.Condition = 100
+        phys.Container = loader
+        loader.ContainedItems = { phys }
+        items = { turret, loader, phys, std }
+    end
+    local function man(seconds, no_bot)
+        local op = make_operate_objective(bot)
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        for _ = 1, seconds * 10 do
+            clock = clock + 0.1
+            if not no_bot then
+                patch(comp, { character = bot, objective = op, PreventExecution = false })
+            end
+            think()
+        end
+        print = real_print
+    end
+    -- The loaded box runs dry, the loader stands empty for a while, then the bot loads the standard box.
+    local function run_dry_and_reload()
+        phys.Condition = 0
+        man(5)
+        loader.ContainedItems = { std }
+        man(5)
+    end
+
+    start()
+    man(3)
+    eq("O1: silent while the same type stays loaded", #spoken, 0)
+    phys.Condition = 0
+    man(5)
+    eq("O1: silent while the loader is empty", #spoken, 0)
+    loader.ContainedItems = { std }
+    man(5)
+    eq("O1: one callout when the last box is gone and another type is loaded", #spoken, 1)
+    eq("O1: callout names both types", spoken[1] and spoken[1].text,
+        "No " .. prefab_map["physicoriumammobox"].Name.Value .. " left! Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+    eq("O1: callout goes out without delay", spoken[1] and spoken[1].delay, 0)
+    eq("O1: callout has its own speech id", spoken[1] and spoken[1].id, "turretammooutofammo")
+    check("O1: callout is logged", has_line(printed, "out of "), table.concat(printed, "|"))
+    man(30)
+    eq("O1: the callout is not repeated", #spoken, 1)
+
+    start()
+    items[#items + 1] = spare_phys
+    man(3)
+    run_dry_and_reload()
+    man(20)
+    eq("O1: silent while a box of the old type is still aboard", #spoken, 0)
+
+    -- The player swaps a part-used box out: it is still aboard.
+    start()
+    man(3)
+    loader.ContainedItems = { std }
+    phys.Container = nil
+    man(20)
+    eq("O1: silent when the old box was only taken out", #spoken, 0)
+
+    -- The same swap while a count is running that already skipped the box as loaded: that count must not be used.
+    start()
+    for i = 1, 400 do
+        items[#items + 1] = make_item({ id = 20000 + i, name = "filler", prefab_id = "filler", submarine = o_sub })
+    end
+    for _ = 1, 50 do
+        clock = clock + 0.1
+        if TurretAmmoOrders.panel_step().completed then break end
+    end
+    man(3)
+    clock = clock + 2.0
+    eq("O1 setup: a count is under way", TurretAmmoOrders.panel_step().state, "working")
+    loader.ContainedItems = { std }
+    phys.Container = nil
+    clock = clock + 1.0
+    patch(comp, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+    TurretAmmoOrders.panel_pause()
+    man(20)
+    eq("O1: a count started before the change is not used", #spoken, 0)
+
+    -- Two gunners on turrets that share the loader: one callout.
+    start()
+    items[#items + 1] = turret2
+    print = function() end
+    for step = 1, 130 do
+        clock = clock + 0.1
+        if step == 30 then phys.Condition = 0 end
+        if step == 60 then loader.ContainedItems = { std } end
+        for _, c in ipairs({ comp, comp2 }) do
+            patch(c, { character = bot, objective = make_operate_objective(bot), PreventExecution = false })
+        end
+        think()
+    end
+    print = real_print
+    eq("O1: two gunners sharing a loader call out once", #spoken, 1)
+
+    -- A chosen type that is aboard: the swap and the callout both happen.
+    start()
+    man(3)
+    commands["turretammo"].fn({ "set", "1", "coilgunammobox" })
+    phys.Condition = 0
+    man(3)
+    eq("O1: the swap to the chosen type still starts", #constructed_moves, 1)
+    loader.ContainedItems = { std }
+    man(8)
+    eq("O1: the callout follows the mod's own swap", #spoken, 1)
+    turret.RemoveTag("ammowant:coilgunammobox")
+
+    -- The loader is read once a second, not every tick.
+    start()
+    local reads = 0
+    local real_contained = loader.ContainedItems
+    loader.ContainedItems = nil
+    setmetatable(loader, { __index = function(_, key)
+        if key == "ContainedItems" then
+            reads = reads + 1
+            return real_contained
+        end
+        return nil
+    end })
+    man(10)
+    setmetatable(loader, nil)
+    check("O1: the loader is read about once a second", reads >= 9 and reads <= 12, tostring(reads))
+
+    -- L1: a count that fails is not asked for again by a waiting callout, and the callout gives up after 15 s.
+    start()
+    man(3)
+    phys.Condition = 0
+    man(2)
+    loader.ContainedItems = { std }
+    local scan_module = require("TurretAmmoOrders.scan")
+    local real_scan_step, failed_steps = scan_module.step, 0
+    scan_module.step = function()
+        failed_steps = failed_steps + 1
+        error("scan boom")
+    end
+    man(14)
+    eq("O1/L1: a failed count is not repeated while a callout waits", failed_steps, 1)
+    man(4)
+    scan_module.step = real_scan_step
+    man(40)
+    eq("O1: a callout that waited over 15 s for a count is dropped", #spoken, 0)
+    local skipped = 0
+    for _, line in ipairs(printed) do
+        if string.find(line, "callout skipped on Coilgun: no fresh box count (", 1, true) then skipped = skipped + 1 end
+    end
+    eq("O1: the dropped callout is logged once", skipped, 1)
+
+    -- A loader first seen empty: its first box is no change, the next type is.
+    start()
+    phys.Condition = 0
+    man(3)
+    loader.ContainedItems = { std }
+    man(10)
+    eq("O1: silent when a loader first seen empty gets its first box", #spoken, 0)
+    check("O1: and no error is logged", not has_line(printed, "error in callout"), table.concat(printed, "|"))
+    std.Condition = 0
+    man(2)
+    phys.Condition = 100
+    loader.ContainedItems = { phys }
+    man(5)
+    eq("O1: the next change of that loader is called out", #spoken, 1)
+    std.Condition = 100
+
+    do
+        local box_a = { { identifier = "a", condition = 100, name = "A" } }
+        local box_b = { { identifier = "b", condition = 100, name = "B" } }
+        local memory = {}
+        logic.observe_loaded_ammo(memory, 1, box_a, 100, 100)
+        check("O1: a change is seen while the clock runs on",
+            logic.observe_loaded_ammo(memory, 1, box_b, 101, 101) ~= nil)
+        memory = {}
+        logic.observe_loaded_ammo(memory, 1, box_a, 100, 100)
+        eq("O1: a clock that went back forgets the old type",
+            logic.observe_loaded_ammo(memory, 1, box_b, 50, 50), nil)
+    end
+
+    -- Round end forgets what the loaders held.
+    start()
+    man(3)
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
+    print = real_print
+    man(10, true)
+    phys.Condition = 0
+    loader.ContainedItems = { std }
+    man(10)
+    eq("O1: nothing is remembered across rounds", #spoken, 0)
+
+    start()
+    container.Capacity = 2
+    loader.ContainedItems = { phys, std }
+    man(3)
+    loader.ContainedItems = { std }
+    items = { turret, loader, std }
+    man(5)
+    eq("O1: multi-slot loader calls out once its first type is used up", #spoken, 1)
+
+    start()
+    loader.ContainedItems = { std, phys }
+    std.Container = loader
+    man(3)
+    loader.ContainedItems = { phys, std }
+    man(5)
+    eq("O1: silent while the old type is still in another slot", #spoken, 0)
+    container.Capacity = 1
+    std.Container = nil
+
+    start()
+    man(3)
+    phys.Condition = 0
+    loader.ContainedItems = { std }
+    man(130, true)
+    man(10)
+    eq("O1: an ammo type seen over 120 s ago is forgotten", #spoken, 0)
+
+    start()
+    turret.Submarine = far_sub
+    loader.Submarine = far_sub
+    items = { std } -- the main sub's own list
+    man(3)
+    run_dry_and_reload()
+    eq("O1: silent off the main submarine", #spoken, 0)
+
+    start()
+    text_fails = true
+    man(3)
+    run_dry_and_reload()
+    text_fails = false
+    eq("O1: built-in line when the text cannot be read", spoken[1] and spoken[1].text,
+        "That was our last " .. prefab_map["physicoriumammobox"].Name.Value .. ". Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+
+    start()
+    TextManager = { Get = function(key) return { Value = key } end }
+    man(3)
+    run_dry_and_reload()
+    eq("O1: built-in line when the text is missing", spoken[1] and spoken[1].text,
+        "That was our last " .. prefab_map["physicoriumammobox"].Name.Value .. ". Switching to "
+            .. prefab_map["coilgunammobox"].Name.Value .. ".")
+
+    start()
+    local real_speak = bot.Speak
+    bot.Speak = function() error("speak boom") end
+    man(3)
+    run_dry_and_reload()
+    bot.Speak = real_speak
+    check("O1: a failing callout is logged", has_line(printed, "error in callout: "), table.concat(printed, "|"))
+    eq("O1: a failing callout leaves swaps on", select(2, TurretAmmoOrders.status_data()).mode, "active")
+    TextManager = nil
+    print = function() end
+    hook_adds["roundEnd/turretammo.roundend"]()
+    print = real_print
 end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))

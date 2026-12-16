@@ -1,63 +1,52 @@
--- Pure row and footer model for the Turret Ammo Orders picker panel (no game globals).
+-- Pure row and footer model for the Turret Ammo Orders icon-menu picker panel (no game globals).
 -- Target: Lua 5.2 semantics (MoonSharp and PUC-Rio Lua 5.4).
 
 local logic = require("TurretAmmoOrders.logic")
 
 local M = {}
 
-M.MAX_FOOTER_EVENTS = 5
-M.CHOSEN_PREFIX = "* "
+M.MAX_FULL_TILES = 7
+M.TILE_GAP = 0.012
+M.FULL_TILE_HEIGHT = 0.88
+M.MULTI_SLOT_TEXT = "Multi-slot loader: not supported yet"
+M.NO_LOADERS_TEXT = "No turrets with an ammo loader on the main submarine."
+M.NO_TURRETS_TEXT = "No turrets found on main submarine."
+M.STATUS_NO_CHOICE = "No choice: bots reload as usual"
+M.CHOSEN_TOOLTIP_SUFFIX = "Click again to clear"
 
 local function non_empty(value)
     return type(value) == "string" and value ~= ""
 end
 
--- U2: loader state string ("loaded: <display name> <pct>%", "empty", "no loader", or "multi-slot: not yet").
-function M.format_loader_state(entry)
-    if type(entry) ~= "table" or entry.loader_name == nil
-        or type(entry.capacity) ~= "number" or entry.capacity < 1 then
-        return "no loader"
+local function clamp(value, lo, hi)
+    if value < lo then
+        return lo
     end
-    if entry.capacity > 1 then
-        return "multi-slot: not yet"
+    if value > hi then
+        return hi
     end
-    if entry.loaded_id == nil then
-        return "empty"
-    end
-    local display = non_empty(entry.loaded_name) and entry.loaded_name or tostring(entry.loaded_id)
-    local pct = entry.loaded_condition_pct
-    if type(pct) == "number" then
-        return string.format("loaded: %s %.0f%%", display, pct)
-    end
-    return "loaded: " .. display
+    return value
 end
 
--- U2: who mans the turret (bot name, "player", or "unmanned") and kind ("bot"|"player"|"unmanned").
+-- M1: the panel lists only turrets whose loader was found with an ItemContainer (loader_name and capacity >= 1).
+function M.has_usable_loader(entry)
+    return type(entry) == "table"
+        and entry.loader_name ~= nil
+        and type(entry.capacity) == "number"
+        and entry.capacity >= 1
+end
+
+-- M3: who mans the turret (bot name, "You / a player", or "Unmanned") and kind ("bot"|"player"|"unmanned").
 function M.format_manned(manned_by)
     if type(manned_by) == "table" then
         if manned_by.kind == "bot" and non_empty(manned_by.name) then
             return manned_by.name, "bot"
         end
         if manned_by.kind == "player" then
-            return "player", "player"
+            return "You / a player", "player"
         end
     end
-    return "unmanned", "unmanned"
-end
-
--- U2: swap state ("swapping: <bot>", "paused <n> s", or blank "").
-function M.format_swap_state(entry)
-    if type(entry) ~= "table" then
-        return ""
-    end
-    if non_empty(entry.pending_bot) then
-        return "swapping: " .. entry.pending_bot
-    end
-    if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
-        local secs = math.max(1, math.ceil(entry.backoff_seconds))
-        return string.format("paused %d s", secs)
-    end
-    return ""
+    return "Unmanned", "unmanned"
 end
 
 -- U4 & Q8: living player-team bots ({name, id}), sorted deterministically by name then id,
@@ -103,9 +92,90 @@ function M.sort_bots(bots)
     return out
 end
 
--- U3: ammo buttons for a single-slot loader (types aboard + chosen type at x0 if none aboard).
--- Multi-slot and no-loader rows return an empty list.
-function M.build_ammo_buttons(entry)
+-- M4: up to 7 square tiles at full size; more shrink proportionally to fit the tile area.
+function M.compute_tile_layout(tile_count)
+    local n = type(tile_count) == "number" and tile_count or 0
+    local base_w = (1.0 - (M.MAX_FULL_TILES - 1) * M.TILE_GAP) / M.MAX_FULL_TILES
+    if n <= M.MAX_FULL_TILES then
+        return {
+            width = base_w,
+            height = M.FULL_TILE_HEIGHT,
+            gap = M.TILE_GAP,
+        }
+    end
+    local scale = M.MAX_FULL_TILES / n
+    local gap = M.TILE_GAP * scale
+    local width = (1.0 - (n - 1) * gap) / n
+    local height = M.FULL_TILE_HEIGHT * scale
+    return {
+        width = width,
+        height = height,
+        gap = gap,
+    }
+end
+
+-- Resolves an actively loaded (Condition > 0) ammo box for M4/M7.
+local function resolve_active_loaded(entry)
+    if type(entry) ~= "table" then
+        return nil, nil, 0
+    end
+    local loaded_id = logic.normalize_identifier(entry.loaded_id)
+    if loaded_id == nil then
+        return nil, nil, 0
+    end
+    if type(entry.loaded_condition) == "number" and entry.loaded_condition <= 0 then
+        return nil, nil, 0
+    end
+    if entry.loaded_condition == nil and type(entry.contained) == "table" and #entry.contained > 0 then
+        if logic.first_usable_item(entry.contained) == nil then
+            return nil, nil, 0
+        end
+    end
+    local pct = type(entry.loaded_condition_pct) == "number" and entry.loaded_condition_pct
+        or (type(entry.loaded_condition) == "number" and entry.loaded_condition or 100)
+    pct = clamp(pct, 0, 100)
+    local name = non_empty(entry.loaded_name) and entry.loaded_name or loaded_id
+    return loaded_id, name, pct
+end
+
+local function spare_count_for(entry, target_id)
+    if target_id == nil or type(entry) ~= "table" or type(entry.aboard) ~= "table" then
+        return 0
+    end
+    for _, item in ipairs(entry.aboard) do
+        if type(item) == "table" and logic.normalize_identifier(item.identifier) == target_id then
+            return type(item.count) == "number" and item.count or 0
+        end
+    end
+    return 0
+end
+
+local function resolve_ammo_name(entry, target_id)
+    if target_id == nil then
+        return ""
+    end
+    if type(entry) == "table" then
+        if logic.normalize_identifier(entry.wanted) == target_id and non_empty(entry.wanted_name) then
+            return entry.wanted_name
+        end
+        if type(entry.aboard) == "table" then
+            for _, item in ipairs(entry.aboard) do
+                if type(item) == "table" and logic.normalize_identifier(item.identifier) == target_id
+                    and non_empty(item.name) then
+                    return item.name
+                end
+            end
+        end
+        if logic.normalize_identifier(entry.loaded_id) == target_id and non_empty(entry.loaded_name) then
+            return entry.loaded_name
+        end
+    end
+    return target_id
+end
+
+-- M4, M6, M7: tiles for a single-slot loader = types aboard + chosen type + loaded type (even at x0 spare),
+-- ordered by display name then identifier. Multi-slot and no-loader entries return {}.
+function M.build_tiles(entry)
     if type(entry) ~= "table" or entry.loader_name == nil or entry.capacity ~= 1 then
         return {}
     end
@@ -133,6 +203,14 @@ function M.build_ammo_buttons(entry)
             count = 0,
         }
     end
+    local loaded_id, loaded_name, loaded_pct = resolve_active_loaded(entry)
+    if loaded_id ~= nil and by_id[loaded_id] == nil then
+        by_id[loaded_id] = {
+            identifier = loaded_id,
+            name = loaded_name,
+            count = 0,
+        }
+    end
     local list = {}
     local count = 0
     for _, item in pairs(by_id) do
@@ -147,23 +225,30 @@ function M.build_ammo_buttons(entry)
         end
         return a.identifier < b.identifier
     end)
-    local buttons = {}
+    local tiles = {}
     for i = 1, count do
         local item = list[i]
         local is_chosen = (wanted ~= nil and item.identifier == wanted)
-        local base_label = item.name .. " x" .. tostring(item.count)
-        buttons[i] = {
+        local is_loaded = (loaded_id ~= nil and item.identifier == loaded_id)
+        local is_dimmed = (item.count == 0 and not is_loaded)
+        local tooltip = is_chosen and (item.name .. "\n" .. M.CHOSEN_TOOLTIP_SUFFIX) or item.name
+        tiles[i] = {
             identifier = item.identifier,
             name = item.name,
             count = item.count,
+            count_text = "x" .. tostring(item.count),
             is_chosen = is_chosen,
-            label = is_chosen and (M.CHOSEN_PREFIX .. base_label) or base_label,
+            is_loaded = is_loaded,
+            loaded_pct = is_loaded and loaded_pct or 0,
+            is_dimmed = is_dimmed,
+            tooltip = tooltip,
         }
     end
-    return buttons
+    return tiles
 end
 
--- U4: Send is offered for a single-slot turret with no bot gunner and a chosen type not currently held by its loader.
+-- U4 & M8: Send is offered for a single-slot turret with no bot gunner, a chosen type not currently held by
+-- its loader, and at least one spare box of that type aboard.
 function M.is_send_offered(entry, manned_kind)
     if type(entry) ~= "table" or entry.loader_name == nil or entry.capacity ~= 1 then
         return false
@@ -175,21 +260,60 @@ function M.is_send_offered(entry, manned_kind)
     if wanted == nil then
         return false
     end
-    return not logic.has_wanted_loaded(wanted, entry.contained or {})
+    if logic.has_wanted_loaded(wanted, entry.contained or {}) then
+        return false
+    end
+    return spare_count_for(entry, wanted) > 0
 end
 
--- U2-U4, Q7, Q8, Q11: builds one UI row model from a turret entry and sorted {id, name, label} bots.
-function M.build_row(entry, sorted_bots)
+-- M1 & M8: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
+function M.format_status(entry, manned_text, manned_kind)
+    if not M.has_usable_loader(entry) then
+        return "", "grey"
+    end
+    if entry.capacity > 1 then
+        return M.MULTI_SLOT_TEXT, "grey"
+    end
+    local wanted = logic.normalize_identifier(entry.wanted)
+    if wanted == nil then
+        return M.STATUS_NO_CHOICE, "grey"
+    end
+    local ammo_name = resolve_ammo_name(entry, wanted)
+    if non_empty(entry.pending_bot) then
+        return entry.pending_bot .. " is swapping to " .. ammo_name, "orange"
+    end
+    if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
+        local secs = math.max(1, math.ceil(entry.backoff_seconds))
+        return string.format("Retrying in %d s", secs), "orange"
+    end
+    if logic.has_wanted_loaded(wanted, entry.contained or {}) then
+        return "Ready: " .. ammo_name, "green"
+    end
+    if spare_count_for(entry, wanted) <= 0 then
+        return "None left: " .. ammo_name, "red"
+    end
+    if manned_kind == "bot" then
+        return "Waiting for " .. tostring(manned_text or "bot"), "orange"
+    end
+    return "Send a bot: " .. ammo_name, "orange"
+end
+
+-- M1-M8, Q7, Q8: builds one UI row model from a turret entry, sorted {id, name, label} bots, and optional display name.
+function M.build_row(entry, sorted_bots, display_name)
     local bots = type(sorted_bots) == "table" and sorted_bots or {}
     local index = entry.index
-    local turret_name = non_empty(entry.turret_name) and entry.turret_name or "turret"
-    local show_buttons = entry.loader_name ~= nil and entry.capacity == 1
-    local loader_state = M.format_loader_state(entry)
+    local raw_name = non_empty(entry.turret_name) and entry.turret_name or "turret"
+    local shown_name = non_empty(display_name) and display_name or raw_name
+    local name_tooltip = "console index " .. tostring(index or 0)
+    local crew_text, manned_kind = M.format_manned(entry.manned_by)
     local wanted = logic.normalize_identifier(entry.wanted)
-    local choice_text = wanted ~= nil and (non_empty(entry.wanted_name) and entry.wanted_name or wanted) or "none"
-    local manned_text, manned_kind = M.format_manned(entry.manned_by)
-    local swap_state = M.format_swap_state(entry)
-    local ammo_buttons = M.build_ammo_buttons(entry)
+    local is_multi_slot = entry.loader_name ~= nil and type(entry.capacity) == "number" and entry.capacity > 1
+    local show_tiles = entry.loader_name ~= nil and entry.capacity == 1
+    local tiles = M.build_tiles(entry)
+    local tile_layout = M.compute_tile_layout(#tiles)
+    local status_text, status_color = M.format_status(entry, crew_text, manned_kind)
+    local is_swapping = non_empty(entry.pending_bot)
+    local is_backed_off = type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0
     local show_send = M.is_send_offered(entry, manned_kind)
     local send_bots = {}
     if show_send then
@@ -197,41 +321,57 @@ function M.build_row(entry, sorted_bots)
             send_bots[i] = bots[i]
         end
     end
-    local header_text = string.format("[%d] %s | manned: %s", index or 0, turret_name, manned_text)
-    if swap_state ~= "" then
-        header_text = header_text .. " | " .. swap_state
-    end
-    local detail_text = string.format("%s | choice: %s", loader_state, choice_text)
     return {
         index = index,
         turret_id = entry.turret_id,
-        turret_name = turret_name,
-        loader_state = loader_state,
-        wanted = wanted,
-        choice_text = choice_text,
+        turret_name = raw_name,
+        display_name = shown_name,
+        name_tooltip = name_tooltip,
+        crew_text = crew_text,
         manned_kind = manned_kind,
-        manned_text = manned_text,
-        swap_state = swap_state,
-        show_buttons = show_buttons,
-        ammo_buttons = ammo_buttons,
-        clear_enabled = show_buttons and wanted ~= nil,
+        wanted = wanted,
+        is_multi_slot = is_multi_slot,
+        show_tiles = show_tiles,
+        tiles = tiles,
+        tile_layout = tile_layout,
+        status_text = status_text,
+        status_color = status_color,
         show_send = show_send,
         send_bots = send_bots,
-        send_enabled = show_send and #send_bots > 0 and swap_state == "",
-        header_text = header_text,
-        detail_text = detail_text,
+        send_enabled = show_send and #send_bots > 0 and not is_swapping and not is_backed_off,
     }
 end
 
--- U2-U4: builds the ordered row list from a { turrets, bots } payload (list_data or the scan's published table).
+-- M1 & M2: filters to turrets with a usable loader (loader_name and capacity >= 1), preserves original console
+-- indexes without renumbering, and numbers duplicate display names " 1", " 2" ... over the shown rows.
 function M.build_rows(list_data)
     if type(list_data) ~= "table" or type(list_data.turrets) ~= "table" then
         return {}
     end
     local sorted_bots = M.sort_bots(list_data.bots)
+    local kept = {}
+    local kept_count = 0
+    local name_totals = {}
+    for _, entry in ipairs(list_data.turrets) do
+        if M.has_usable_loader(entry) then
+            kept_count = kept_count + 1
+            kept[kept_count] = entry
+            local raw_name = non_empty(entry.turret_name) and entry.turret_name or "turret"
+            name_totals[raw_name] = (name_totals[raw_name] or 0) + 1
+        end
+    end
+    local seen_names = {}
     local rows = {}
-    for i, entry in ipairs(list_data.turrets) do
-        rows[i] = M.build_row(entry, sorted_bots)
+    for i = 1, kept_count do
+        local entry = kept[i]
+        local raw_name = non_empty(entry.turret_name) and entry.turret_name or "turret"
+        local shown_name = raw_name
+        if (name_totals[raw_name] or 0) > 1 then
+            local n = (seen_names[raw_name] or 0) + 1
+            seen_names[raw_name] = n
+            shown_name = raw_name .. " " .. tostring(n)
+        end
+        rows[i] = M.build_row(entry, sorted_bots, shown_name)
     end
     return rows
 end
@@ -252,40 +392,55 @@ function M.pick_selected_bot(send_bots, preferred_id)
     return 1, send_bots[1]
 end
 
--- U5 & Q6: builds footer text from the last action result, disabled flag, and last max_events (default 5) events.
-function M.build_footer(last_result, events, max_events, swap_disabled)
-    local limit = type(max_events) == "number" and max_events or M.MAX_FOOTER_EVENTS
-    local result_text = non_empty(last_result) and ("Result: " .. last_result) or "Result: -"
-    if swap_disabled == true then
-        result_text = result_text .. " | swap logic disabled this round"
-    end
-    local recent = {}
-    local r_count = 0
-    if type(events) == "table" and limit > 0 then
-        local total = #events
-        local start_i = math.max(1, total - limit + 1)
-        for i = start_i, total do
+-- M9 & Q6: one-line footer showing the last result, or the newest event when it is strictly newer,
+-- plus "swap logic disabled this round" when swap_disabled is true.
+function M.build_footer(last_result, events, swap_disabled, result_seq, event_seq)
+    local newest_ev = nil
+    if type(events) == "table" then
+        for i = #events, 1, -1 do
             local ev = events[i]
-            if type(ev) == "table" then
-                r_count = r_count + 1
-                recent[r_count] = string.format(
-                    "[%.1fs %s] %s",
-                    type(ev.at) == "number" and ev.at or 0,
-                    tostring(ev.kind or "event"),
-                    tostring(ev.message or "")
-                )
+            if type(ev) == "table" and non_empty(ev.message) then
+                newest_ev = ev
+                break
             end
         end
     end
+    local has_result = non_empty(last_result)
+    local has_event = newest_ev ~= nil
+    local text = ""
+    local source = "none"
+    if has_event and not has_result then
+        text = newest_ev.message
+        source = "event"
+    elseif has_result and not has_event then
+        text = last_result
+        source = "result"
+    elseif has_result and has_event then
+        local ev_ord = type(event_seq) == "number" and event_seq or 0
+        local res_ord = type(result_seq) == "number" and result_seq or -1
+        if ev_ord > res_ord then
+            text = newest_ev.message
+            source = "event"
+        else
+            text = last_result
+            source = "result"
+        end
+    end
+    if swap_disabled == true then
+        if text ~= "" then
+            text = text .. " | swap logic disabled this round"
+        else
+            text = "swap logic disabled this round"
+        end
+    end
     return {
-        result_text = result_text,
-        events = recent,
-        events_text = r_count > 0 and table.concat(recent, "\n") or "No recent events.",
+        text = text,
+        source = source,
     }
 end
 
--- F1: two row models share one widget structure when turret id, index, show_buttons, show_send,
--- ordered ammo identifiers, and ordered send-bot ids and labels all match.
+-- F1 & M10: two row models share one widget structure when turret id, index, show_tiles, is_multi_slot,
+-- show_send, ordered tile identifiers, and ordered send-bot ids and labels all match.
 function M.is_same_row_structure(a, b)
     if type(a) ~= "table" or type(b) ~= "table" then
         return false
@@ -293,20 +448,23 @@ function M.is_same_row_structure(a, b)
     if a.turret_id ~= b.turret_id or a.index ~= b.index then
         return false
     end
-    if (a.show_buttons == true) ~= (b.show_buttons == true) then
+    if (a.show_tiles == true) ~= (b.show_tiles == true) then
+        return false
+    end
+    if (a.is_multi_slot == true) ~= (b.is_multi_slot == true) then
         return false
     end
     if (a.show_send == true) ~= (b.show_send == true) then
         return false
     end
-    local ab_a = a.ammo_buttons or {}
-    local ab_b = b.ammo_buttons or {}
-    local ab_len = #ab_a
-    if ab_len ~= #ab_b then
+    local t_a = a.tiles or {}
+    local t_b = b.tiles or {}
+    local t_len = #t_a
+    if t_len ~= #t_b then
         return false
     end
-    for i = 1, ab_len do
-        if ab_a[i].identifier ~= ab_b[i].identifier then
+    for i = 1, t_len do
+        if t_a[i].identifier ~= t_b[i].identifier then
             return false
         end
     end
@@ -324,8 +482,8 @@ function M.is_same_row_structure(a, b)
     return true
 end
 
--- F1: two ordered row lists share one widget structure when every row matches in order.
-function M.is_same_list_structure(a_rows, b_rows)
+-- N2: two ordered row lists represent the same turret list when count, turret IDs, and order match.
+function M.is_same_turret_list(a_rows, b_rows)
     if type(a_rows) ~= "table" or type(b_rows) ~= "table" then
         return false
     end
@@ -334,7 +492,15 @@ function M.is_same_list_structure(a_rows, b_rows)
         return false
     end
     for i = 1, n do
-        if not M.is_same_row_structure(a_rows[i], b_rows[i]) then
+        local a = a_rows[i]
+        local b = b_rows[i]
+        if type(a) ~= "table" or type(b) ~= "table" then
+            return false
+        end
+        if a.turret_id ~= b.turret_id then
+            return false
+        end
+        if a.turret_id == nil and a.index ~= b.index then
             return false
         end
     end

@@ -9,6 +9,11 @@ M.NO_CANDIDATE_CACHE_TTL = 5.0
 M.SWAP_TIMEOUT = 60.0
 M.BACKOFF_SECONDS = 30.0
 M.BOX_EXCLUSION_SECONDS = 180.0
+-- O1: how often a manned turret's loader is read for callouts, how long its last type is remembered while no bot
+-- mans it, and how long a callout waits for a fresh count of the boxes aboard.
+M.CALLOUT_INTERVAL = 1.0
+M.CALLOUT_MEMORY_SECONDS = 120.0
+M.CALLOUT_WAIT_SECONDS = 15.0
 M.ERROR_INTERVAL = 10.0
 M.MAX_EVENTS = 10
 
@@ -270,6 +275,48 @@ function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate
     return true, "needs_swap"
 end
 
+-- O1: remembers the ammo type each loader of a manned turret last held (per loader, so two gunners sharing one call
+-- out once). Returns the loader's record while its type has changed to
+-- another one and none of the old type is left in the loader (record.change = { id, name, at, wall }); the caller then
+-- checks the boxes aboard and calls M.finish_ammo_change.
+function M.observe_loaded_ammo(memory, loader_id, contained, now, wall)
+    local rec = memory[loader_id]
+    if rec ~= nil and (now < rec.seen_at or now - rec.seen_at > M.CALLOUT_MEMORY_SECONDS) then
+        rec = nil
+    end
+    local shown = M.first_usable_item(contained)
+    if rec == nil then
+        memory[loader_id] = { id = shown and shown.identifier, name = shown and shown.name, seen_at = now }
+        return nil
+    end
+    rec.seen_at = now
+    if shown == nil then
+        return nil
+    end
+    if rec.id == nil or M.has_wanted_loaded(rec.id, contained) then
+        rec.id = rec.id or shown.identifier
+        rec.name = rec.name or shown.name
+        rec.change = nil
+        return nil
+    end
+    if rec.change == nil or rec.change.id ~= shown.identifier then
+        rec.change = { id = shown.identifier, name = shown.name, at = now, wall = wall }
+    end
+    return rec
+end
+
+function M.finish_ammo_change(rec)
+    rec.id = rec.change.id
+    rec.name = rec.change.name
+    rec.change = nil
+end
+
+-- Fills [old] and [new] in a callout line; the names are inserted as plain text.
+function M.callout_text(template, old_name, new_name)
+    local names = { old = old_name, new = new_name }
+    return (string.gsub(template, "%[(%a+)%]", names))
+end
+
 -- Per-round state (cache, pending swaps, back-offs, abandoned-box exclusions, last 10 events).
 function M.new_state()
     return {
@@ -345,6 +392,7 @@ function M.start_pending_swap(state, turret_id, now, info)
         bot_id = info.bot_id,
         bot_name = info.bot_name,
         bot = info.bot,
+        box = info.box,
         box_id = info.box_id,
         via = info.via,
         objective = info.objective,
@@ -446,6 +494,26 @@ function M.is_box_excluded(state, turret_id, box_id, now)
         state.excluded_boxes[turret_id] = nil
     end
     return false
+end
+
+-- Seconds until the first of these boxes may be tried again for this turret, or 0 when one of them already may be
+-- (or there are none). read_id(box) returns a box's entity id.
+function M.seconds_until_box_allowed(state, turret_id, boxes, read_id, now)
+    local map = type(state.excluded_boxes) == "table" and state.excluded_boxes[turret_id] or nil
+    if map == nil or boxes == nil then
+        return 0
+    end
+    local soonest = nil
+    for _, box in ipairs(boxes) do
+        local until_time = map[read_id(box)]
+        if until_time == nil or until_time <= now then
+            return 0
+        end
+        if soonest == nil or until_time < soonest then
+            soonest = until_time
+        end
+    end
+    return soonest ~= nil and soonest - now or 0
 end
 
 function M.clear_box_exclusions(state, turret_id)

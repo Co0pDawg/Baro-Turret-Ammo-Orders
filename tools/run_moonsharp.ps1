@@ -1,13 +1,15 @@
-# Runs the offline tests on MoonSharp, the Lua interpreter LuaCs uses in the game, instead of reference Lua.
+# Runs the offline tests (or another Lua script, such as tests/bench.lua) on MoonSharp, the Lua interpreter LuaCs uses
+# in the game, instead of reference Lua.
 # From the repo root (PowerShell 7):
-#   pwsh -NoProfile -File tools/run_moonsharp.ps1 [-Dll <path to MoonSharp.Interpreter.dll>]
-# Without -Dll it uses the copy inside the installed "Lua For Barotrauma" Workshop item (id 2559634234): first
-# the Steam Workshop content folder, then the game's own copy under
-# %LOCALAPPDATA%\Daedalic Entertainment GmbH\Barotrauma\WorkshopMods\Installed.
+#   pwsh -NoProfile -File tools/run_moonsharp.ps1 [<script path>] [-Dll <path to MoonSharp.Interpreter.dll>]
+# Without a script path it runs tests/run_tests.lua. Without -Dll it uses the copy inside the installed
+# "Lua For Barotrauma" Workshop item (id 2559634234): first the Steam Workshop content folder, then the game's
+# own copy under %LOCALAPPDATA%\Daedalic Entertainment GmbH\Barotrauma\WorkshopMods\Installed.
 # Exit code: 0 when every test passes, 1 when a test fails or the script raises, 2 when the DLL is missing.
 param(
-    [string]$Dll,
-    [string]$Script = "tests/run_tests.lua"
+    [Parameter(Position = 0)]
+    [string]$Script = "tests/run_tests.lua",
+    [string]$Dll
 )
 $ErrorActionPreference = "Stop"
 

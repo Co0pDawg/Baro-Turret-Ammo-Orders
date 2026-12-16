@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.4.1 (Barotrauma 1.15.38.1)
+
+- **Swap survives a new order (N5):** when a gunner got an order again while swapping (KAIO's auto orders do this), the swap could hang on the old order until its 60 s timeout, with the box in the bot's hands. The swap now goes on under the new order, with the same box, within about a second of the bot taking up that order. If the new order is for another gun, the swap ends and the first gun is free for another gunner. F3 logs `swap goes on under a new order`, or `swap abandoned (new order, <why>)` when it cannot.
+- Choosing another ammo type in the second after a gunner got a new order no longer makes the bot give up that order.
+
+## 0.4.0 (Barotrauma 1.15.38.1)
+
+- **Out-of-ammo callout (O1):** a gunner whose turret goes over to another ammo type because no box of the old type is left aboard now says which type ran out and which one is loaded (three lines, picked at random). Nothing is said while a box of the old type is still aboard, for example after swapping a part-used box out. F3 and the panel footer log `out of <old>: <turret> now uses <new>`.
+- **Type mode (O2):** a header button switches what an ammo icon changes: only its own turret, or every turret of the same type. In type mode a click sets the ammo on all of them, and clears it when all already have it. Turrets that could not change are listed in the footer by console index.
+- **Order shout (O3):** closing the panel after changing any choice makes your own character call it out once (three lines, picked at random).
+- **Start-up failures:** when a hook cannot be registered (for example after a game update), `turretammo status` and the panel still work and show that swaps are off, instead of both being missing.
+- A panel that fails while opening or closing no longer leaves a box on the screen. Without its Escape patch the panel now closes on Escape (the pause menu opens too).
+- Shorter title notes so they fit beside the new button: `(using F6)`, `(no pause)`, `(pause failed)`.
+
+## 0.3.0 (Barotrauma 1.15.38.1)
+
+Icon-menu picker panel, draw-cost budgeting, and offline benchmark (rules M1–M12, N1–N4).
+
+- **M1 (loader-filtered rows):** the picker panel now lists only turrets whose loader was found with an `ItemContainer` (`loader_name` and `capacity >= 1`), hiding thrusters and empty hardpoints while keeping multi-slot loaders (`Multi-slot loader: not supported yet`, no icons). Console `turretammo list` and API turret indexes are unchanged and never renumbered. When every turret is filtered out, the panel shows `No turrets with an ammo loader on the main submarine.`.
+- **M2 (duplicate turret numbering & tooltip):** turrets sharing a display name get `" 1"`, `" 2"`, ... counted over the shown rows; each turret name carries a `"console index <n>"` tooltip.
+- **M3 (uniform single-line row layout):** every row uses the same height with three columns — left: name over crew (`<bot>`, `"You / a player"`, `"Unmanned"`); middle: square icon tiles; right: colour-coded status over bot picker and **Send** when offered — with text clipping/wrapping inside its box.
+- **M4 (icon tiles):** square ammo buttons for the union of types aboard, the chosen type, and the loaded type (even at `x0` spare), ordered by name, with `"x<n>"` at bottom right, type name tooltip, dimming when `x0` spare and not loaded, full size up to 7 tiles and proportional shrinking beyond 7.
+- **M5 (icon source & caching):** renders `ItemPrefab.InventoryIcon` (else `Sprite`) with the matching prefab colour via `GUI.Image` (`scaleToFit = true`, `CanBeFocused = false`, `LoadAsynchronously` only while the texture is not yet in memory, so rebuilt rows do not blink), cached once per identifier per round; missing sprites or errors fall back to the display name as button text and log once.
+- **M6 (toggle-to-clear choice):** removes the Clear button; the chosen tile gets an orange border drawn last as thin `CanBeFocused = false` child frames, adds `"Click again to clear"` to its tooltip, and clicking the chosen tile clears the choice (`api.clear`) while clicking another sets it (`api.set`).
+- **M7 (loaded bar & header legend):** the loaded type's tile shows a green bottom bar sized to condition percent; the header includes a legend for **Your choice** and **Loaded now**.
+- **M8 (status line & Send rule):** colour-coded status in exact priority order (`No choice: bots reload as usual`, `<bot> is swapping to <ammo>`, `Retrying in <n> s`, `Ready: <ammo>`, `None left: <ammo>`, `Waiting for <bot>`, `Send a bot: <ammo>`); **Send** is no longer offered when none of the chosen type is aboard.
+- **M9 (one-line footer):** replaces the 5-event panel log with one line showing the last result or the newest swap event when strictly newer (tracked via monotonic `event_seq` on `status_data`), keeping `"swap logic disabled this round"`. F3 and `turretammo status` keep the full event log.
+- **M10 (in-place updates):** counts, dimming (all 5 `GUIImage` state colours), border, bar width, tooltip, crew, and status update in place without rebuilding; rebuilds occur only when rows, tiles, or bots change.
+- **M11 (offline benchmark):** added `tests/bench.lua` (3,800 items, 15 turrets) and positional/optional `<script path>` support in `tools/run_moonsharp.ps1`.
+- **M12 (docs, tests, version 0.3.0):** bumped version to `0.3.0`, made GUI test stubs strict against `baro-src`, added M1–M10 tests on the DA(V) Knuckle Duster fixture, and updated `README.md`, `TESTING.md`, and `CHANGELOG.md`.
+- **N1 (spread row building):** initial list draw, full rebuilds, and reopening with cached data now build at most `ROWS_PER_BUILD = 2` rows per think, and only 1 when that row already took 6 ms (`ROW_BUILD_BUDGET`), starting in the opening think, laying out each built row top-down in the think that builds it so already-built rows work immediately; mid-build clicks, newer data, close, and round end leave no duplicate, missing, or stale rows.
+- **N2 (one-row rebuilds):** added `panel_model.is_same_turret_list` so when turret IDs and order are unchanged, structural row diffs (tiles, Send shown, bot list, multi-slot) rebuild only the changed rows inside their existing `row_frame` (clearing children, repopulating, recalculating), at most `ROWS_PER_BUILD = 2` per think with a clicked row first and in the click's own think, preserving other rows' widgets and scroll position; full rebuilds occur only when turret IDs or their order change.
+- **N3 (per-row dropdown deferral):** an open bot dropdown defers only its own row's rebuild without blocking other rows, and rebuilding a row removes its discarded dropdown widget from the tracked dropdown table.
+- **N4 (benchmark & tests):** updated `tests/bench.lua` to report scan steps and draw steps apart (worst think of each), opening with data as worst single think plus think count, and a click that shows Send on row 3; added N1–N3 tests (including all mid-build interruptions) in `tests/run_tests.lua` and updated `README.md`, `TESTING.md`, and `CHANGELOG.md` (version stays `0.3.0`).
+- **Review fixes:** a **Send** whose objective cannot be confirmed now abandons that objective, so the bot never runs an untracked swap; a panel error stays in the footer until the next click instead of being replaced by a newer swap event; a full rebuild that interrupts another keeps the scroll position; an ammo type with no prefab logs `prefab not found`.
+- **Retry countdown:** after a bot gives up on a box, the row now shows `Retrying in <n> s` (and **Send** stays disabled) until a spare box of that type may be tried again, up to 180 s. It used to switch to `Waiting for <bot>` or `Send a bot` after 30 s while the only box was still skipped.
+
+## 0.2.3 (Barotrauma 1.15.38.1)
+
+0.2.2 review fixes and timing attribution (rules L1–L10).
+
+- **L1 (core scan failure fallback):** when `step_core_scan` catches an error, it remembers the wall time and for 30 s `evaluate_turret` on the main sub falls back to direct search (`find_candidate_box` with `nil` pool) without requesting the failing scan, keeping gunners swapping and decisions cached; after 30 s, on a backwards clock, or on `reset_runtime_state`, the shared scan is tried again. Merged the two `find_candidate_box` calls in `evaluate_turret` into one.
+- **L2 (same-frame core error):** `step_core_scan` returns `{ state = "error", error = <text> }` on a caught error so a same-frame `api_panel_step` reports the error to the panel instead of `"working"`.
+- **L3 (strict Send add confirmation):** `add_top_level_objective` confirms via `to_list_checked` directly and raises `"could not confirm the bot got the objective"` when `Objectives` is unreadable after `Add` (`is_pending_attached` keeps its fail-open behaviour).
+- **L4 (pause with no controlled character):** `pause_game` does nothing (not an error, no log line) when `Character.Controlled` is `nil`.
+- **L5 (visible pause failure/unavailability):** when `PauseOnOpen` cannot be loaded or fails to pause while on, the panel title appends `(pause unavailable)` or `(pause failed)`; nothing is appended when the setting is loaded and off.
+- **L6 (slow-call timing):** measures `api_send`, the gunner `CrewAIOperate` hook body, and the whole core `think` body on the real clock; calls of 15 ms or more log `[TurretAmmoOrders] slow <send|gunner|think>: <ms> ms`, rate-limited per name by `logic.ERROR_INTERVAL`, with zero table/string allocations below the limit.
+- **L7 (`scan.lua` cleanup):** shared one staleness helper and one entry-build helper across `is_turret_cache_stale` and both `build_entries` loops, and updated the header comment to name main-sub gunners.
+- **L8–L10:** bumped version strings to `0.2.3`, updated `README.md`, `TESTING.md`, and `turretammo_panel.lua` header comments, and added L1–L6 and L8(a)–(f) tests in `tests/run_tests.lua`.
+
 ## 0.2.2 (Barotrauma 1.15.38.1)
 
 Slice 3a review fixes and gunner scan budgeting (rules H1–H9).

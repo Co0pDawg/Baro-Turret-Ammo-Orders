@@ -7,4 +7,12 @@
   <Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.DisplayName>Pause the game while the panel is open</Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.DisplayName>
   <Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.Tooltip>Opening the turret ammo panel pauses the game, and closing it unpauses (singleplayer). Bots start on your choices when the panel closes. Press Apply to save changes.</Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.Tooltip>
   <Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.DisplayCategory>Picker panel</Turret_x0020_Ammo_x0020_Orders.PauseOnOpen.DisplayCategory>
+  <!-- What a gunner says when no box of the old ammo type is left; the game picks one line at random. -->
+  <turretammo.outofammo>That was our last [old]. Switching to [new].</turretammo.outofammo>
+  <turretammo.outofammo>No [old] left! Switching to [new].</turretammo.outofammo>
+  <turretammo.outofammo>We're out of [old]. Loading [new] instead.</turretammo.outofammo>
+  <!-- What the player's own character calls out when the ammo panel closes with new choices; one line at random. -->
+  <turretammo.ordersupdated>Ammo orders updated!</turretammo.ordersupdated>
+  <turretammo.ordersupdated>New ammo orders, gunners! Check your loaders.</turretammo.ordersupdated>
+  <turretammo.ordersupdated>Switch up that ammo, crew!</turretammo.ordersupdated>
 </infotexts>

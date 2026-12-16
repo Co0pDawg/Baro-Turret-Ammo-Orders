@@ -1,5 +1,5 @@
 -- luacheck config for Turret Ammo Orders. Run from the repo root:
---   luacheck --config tests/.luacheckrc TurretAmmoOrders/Lua tests/run_tests.lua
+--   luacheck --config tests/.luacheckrc TurretAmmoOrders/Lua tests/run_tests.lua tests/bench.lua
 -- MoonSharp (the LuaCs interpreter) is close to Lua 5.2.
 std = "lua52"
 max_line_length = 120
@@ -16,9 +16,11 @@ local luacs_globals = {
     "Character",
     "ItemPrefab",
     "Identifier",
+    "TextManager",
     -- Client GUI, input, and Mod Settings globals (LuaCs LibClient / LibShared / ConfigService).
     "GUI",
     "Vector2",
+    "Color",
     "PlayerInput",
     "Keys",
     "ConfigService",
@@ -47,7 +49,10 @@ files["TurretAmmoOrders/Lua/Autorun/turretammo_panel.lua"] = {
     read_globals = { "TurretAmmoOrders" },
 }
 
--- The test runner defines stubs for the same globals and swaps print/require.
+-- The test runner and benchmark define stubs for the same globals and swap print/require.
 files["tests/run_tests.lua"] = {
+    globals = test_globals,
+}
+files["tests/bench.lua"] = {
     globals = test_globals,
 }

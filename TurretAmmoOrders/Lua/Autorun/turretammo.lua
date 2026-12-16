@@ -21,11 +21,21 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.2.2"
+local VERSION = "0.4.1"
 local GUNNER_SCAN_MAX_AGE = 2.0
+local CALLOUT_KEY = "turretammo.outofammo"
+local CALLOUT_FALLBACK = "That was our last [old]. Switching to [new]."
+local CALLOUT_SPEECH_ID = "turretammooutofammo"
+local CALLOUT_MIN_DURATION = 5
+local ORDER_KEY = "turretammo.ordersupdated"
+local ORDER_FALLBACK = "Ammo orders updated!"
+local ORDER_SPEECH_ID = "turretammoordersupdated"
+local CORE_SCAN_FALLBACK_SECONDS = 30.0
+local SLOW_CALL_THRESHOLD = 0.015
 local PREFIX = "[TurretAmmoOrders] "
 local TURRET_CLASS = "Barotrauma.Items.Components.Turret"
 local MOVE_ITEM_CLASS = "Barotrauma.AIObjectiveMoveItem"
+local OPERATE_ITEM_CLASS = "Barotrauma.AIObjectiveOperateItem"
 local OBJECTIVE_LIST_CLASS = "System.Collections.Generic.List`1[[Barotrauma.AIObjective, "
     .. (CLIENT and "Barotrauma" or "DedicatedServer") .. "]]"
 local OBJECTIVE_MANAGER_CLASS = "Barotrauma.AIObjectiveManager"
@@ -41,8 +51,10 @@ local SEND_BASE_PRIORITY = 75
 local USAGE = "turretammo list | set <index> <identifier> | clear <index|all> | send <bot name> <turret index> | status"
 
 local state = logic.new_state()
+local event_seq = 0
 local panel_scan = scan.new_state()
 local error_times = {}
+local slow_times = {}
 local patch_status = {}
 local registration_failed = false
 local disabled_for_round = false
@@ -50,7 +62,14 @@ local mod_clock = 0
 local last_wall_time = nil
 local last_poll_time = -1
 local move_item_ctor = nil
+local callout_memory = {}
+local callout_checks = {}
+-- O3: turret id -> { before, after } wanted ammo (false = none) of the panel clicks not announced yet.
+local order_changes = {}
+-- N5: released swaps whose move is abandoned once the bot has changed over to its new order.
+local late_releases = {}
 local gunner_scan_requested = false
+local core_scan_failed_at = nil
 local panel_stepping = false
 -- H7: the frame (game clock, which stands still within one) of the last scan step by the core and by the panel, so
 -- the two never both step in one frame. LuaCs runs think hooks in no fixed order, so each side checks the other.
@@ -93,6 +112,7 @@ end
 
 local function log_event(t, kind, message)
     log_line(message)
+    event_seq = event_seq + 1
     logic.record_event(state, t, kind, message)
 end
 
@@ -115,6 +135,8 @@ local function read_objective_flags(obj)
     return completed, abandoned
 end
 
+local is_parent_replaced -- set below, next to is_parent_current
+
 local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude_box)
     local entry = state.pending[turret_id]
     if entry == nil then
@@ -122,9 +144,13 @@ local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude
     end
     local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
     if entry.objective ~= nil and not obj_completed and not obj_abandoned then
-        pcall(function()
-            entry.objective.Abandon = true
-        end)
+        if is_parent_replaced(entry.parent_objective) then
+            late_releases[#late_releases + 1] = entry
+        else
+            pcall(function()
+                entry.objective.Abandon = true
+            end)
+        end
     end
     logic.clear_pending_swap(state, turret_id)
     logic.invalidate_cache(state, turret_id)
@@ -966,6 +992,49 @@ local function is_parent_live(parent)
     return false
 end
 
+-- Is this the objective its bot is running now? Returns true, false, or nil when it cannot be read.
+local function is_parent_current(parent)
+    local ok, current = pcall(function() return parent.objectiveManager.CurrentObjective end)
+    if not ok or current == nil then
+        return nil
+    end
+    return current == parent
+end
+
+-- After a new order the bot runs the old objective until its next sort (up to 1 s). Abandoning a move inside it then
+-- makes it dismiss the new order, because AIObjectiveManager.DismissSelf matches by order type only.
+function is_parent_replaced(parent)
+    return parent ~= nil and is_parent_live(parent) == false and is_parent_current(parent) == true
+end
+
+-- Abandons the moves whose release had to wait, which also makes the bot let go of the box, unless another swap has
+-- claimed that box meanwhile.
+local function finish_late_releases()
+    for i = #late_releases, 1, -1 do
+        local entry = late_releases[i]
+        -- A dead bot never changes over.
+        if not is_parent_replaced(entry.parent_objective) or not is_bot_alive(entry.bot) then
+            table.remove(late_releases, i)
+            local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
+            if not obj_completed and not obj_abandoned then
+                pcall(function()
+                    if logic.is_box_reserved(state, entry.box_id, nil) then
+                        entry.objective.DropIfFails = false
+                    end
+                    entry.objective.Abandon = true
+                end)
+            end
+        end
+    end
+end
+
+-- What can be known about the parent when a swap begins on it: only a parent that was a live order or the bot's
+-- current objective then can be judged orphaned later.
+local function note_parent(entry)
+    entry.parent_was_known = is_parent_live(entry.parent_objective) == true
+        or is_parent_current(entry.parent_objective) == true
+end
+
 local function is_pending_attached(entry)
     if entry == nil or entry.objective == nil then
         return false
@@ -981,8 +1050,9 @@ local function is_pending_attached(entry)
         if not is_objective_in_collection(subs, entry.objective) then
             return false
         end
-        -- Only a parent that was a live order when the swap began can be judged orphaned later.
-        if entry.parent_was_live == true and is_parent_live(entry.parent_objective) == false then
+        -- A replaced parent that still runs is left alone until the bot has changed over (is_parent_replaced).
+        if entry.parent_was_known == true and is_parent_live(entry.parent_objective) == false
+            and is_parent_current(entry.parent_objective) ~= true then
             return false
         end
         return true
@@ -1020,18 +1090,34 @@ local function read_live_objective_list(obj_mgr)
     return list
 end
 
--- J1: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
--- MoonSharp calls it with a null objective, which the game ignores without an error. Raises when the bot did not
--- get the objective.
+-- J1 & L3: gives a bot a top-level objective. AIObjectiveManager.AddObjective<T> cannot be used: it is generic, and
+-- MoonSharp calls it with a null objective, which the game ignores without an error. Confirms directly with
+-- to_list_checked so an unreadable list fails closed (is_pending_attached keeps its fail-open behaviour). An
+-- objective that may already be in the list is abandoned on a failure, so the bot never runs an untracked swap.
 local function add_top_level_objective(obj_mgr, objective)
     local list = read_live_objective_list(obj_mgr)
     if list == nil then
         error("the bot's objective list cannot be changed", 0)
     end
-    list.Add(objective)
-    if not is_objective_in_collection(obj_mgr.Objectives, objective) then
-        error("the bot did not get the objective", 0)
+    local function fail_after_add(message)
+        pcall(function() objective.Abandon = true end)
+        error(message, 0)
     end
+    list.Add(objective)
+    local ok_read, objs = pcall(function() return obj_mgr.Objectives end)
+    if not ok_read then
+        fail_after_add("could not confirm the bot got the objective")
+    end
+    local items, ok_iter = to_list_checked(objs)
+    if not ok_iter then
+        fail_after_add("could not confirm the bot got the objective")
+    end
+    for _, obj in ipairs(items) do
+        if obj == objective then
+            return
+        end
+    end
+    fail_after_add("the bot did not get the objective")
 end
 
 local function is_move_item_objective(obj)
@@ -1092,6 +1178,7 @@ local function begin_swap(
         bot_id = bot.ID,
         bot_name = bot_name,
         bot = bot,
+        box = box,
         box_id = box.ID,
         via = via,
         objective = move_obj,
@@ -1101,13 +1188,68 @@ local function begin_swap(
         loader_item = loader_item,
     })
     if parent_objective ~= nil and state.pending[turret_id] ~= nil then
-        state.pending[turret_id].parent_was_live = (is_parent_live(parent_objective) == true)
+        note_parent(state.pending[turret_id])
     end
     logic.invalidate_cache(state, turret_id)
     log_event(t, "start", string.format(
         "swap start: %s (#%s) -> %s (box #%s, bot %s, via %s)",
         turret_name, tostring(turret_id), wanted, tostring(box.ID), bot_name, via
     ))
+end
+
+-- N5: a new order (KAIO gives them often) replaces the gunner's operate objective, and after the bot's next sort the
+-- game never runs the old one again. The swap moves to the new objective, for the same box, which the bot keeps if it
+-- already carries it. Returns true, or false and the reason.
+local function carry_over_swap(entry, turret_id, objective, t)
+    local box = entry.box
+    if box == nil or is_entity_removed(box) or (read_item_condition(box) or 0) <= 0 then
+        return false, "box gone or empty"
+    end
+    if is_ignored_by_ai(box, entry.bot) then
+        return false, "box ignored by the bot"
+    end
+    if is_in_other_living_character_inventory(box, entry.bot) then
+        return false, "box taken by someone else"
+    end
+    local loader_item, loader_container = find_loader(entry.turret_item, entry.bot)
+    if loader_item == nil or loader_container == nil then
+        return false, "no usable loader"
+    end
+    local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
+    local ok, move_obj = pcall(
+        new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil
+    )
+    if not ok then
+        return false, "could not build the move: " .. tostring(move_obj)
+    end
+    -- First, so the bot does not walk back to the gun before it goes on.
+    objective.AddSubObjective(move_obj, true)
+    -- Abandoning a move otherwise drops the carried box (AIObjectiveMoveItem.OnAbandon).
+    pcall(function()
+        entry.objective.DropIfFails = false
+        entry.objective.Abandon = true
+    end)
+    entry.objective = move_obj
+    entry.loader_item = loader_item
+    entry.parent_objective = objective
+    note_parent(entry)
+    log_event(t, "carried_over", string.format(
+        "swap goes on under a new order: %s (#%s) -> %s (bot %s)",
+        tostring(entry.turret_name), tostring(turret_id), tostring(entry.wanted), tostring(entry.bot_name)
+    ))
+    return true
+end
+
+-- The operate objective the bot runs now, when it is another one than the swap's and works the same turret.
+local function find_new_parent(entry, turret_id)
+    local ok, current, item_id = pcall(function()
+        local objective = entry.parent_objective.objectiveManager.CurrentObjective
+        return objective, objective.Component.Item.ID
+    end)
+    if ok and item_id == turret_id and current ~= entry.parent_objective then
+        return current
+    end
+    return nil
 end
 
 local function poll_turret_pending(turret_id, t)
@@ -1142,7 +1284,16 @@ local function poll_turret_pending(turret_id, t)
     elseif outcome == "externally_satisfied" then
         release_pending_swap(turret_id, t, "loader already satisfied", false, false)
     elseif outcome == "interrupted" then
-        release_pending_swap(turret_id, t, "interrupted", false, false)
+        local new_parent = entry.via == "gunner" and bot_alive and find_new_parent(entry, turret_id) or nil
+        local reason = "interrupted"
+        if new_parent ~= nil then
+            local carried, why = carry_over_swap(entry, turret_id, new_parent, t)
+            if carried then
+                return "pending"
+            end
+            reason = "new order, " .. why
+        end
+        release_pending_swap(turret_id, t, reason, false, false)
     elseif outcome == "abandoned" then
         release_pending_swap(turret_id, t, "objective abandoned", true, true)
     elseif outcome == "timeout" then
@@ -1191,6 +1342,46 @@ local function get_wall_clock()
     return get_real_clock()
 end
 
+local function read_real_clock_safe()
+    local ok, t = pcall(get_real_clock)
+    if ok and type(t) == "number" then
+        return t
+    end
+    return nil
+end
+
+-- L6: log calls of 15 ms or more, rate-limited per name; allocate no table or string below the limit.
+local function finish_slow_check(name, start_real)
+    if start_real == nil then
+        return
+    end
+    local end_real = read_real_clock_safe()
+    if end_real == nil then
+        return
+    end
+    local elapsed = end_real - start_real
+    if elapsed < SLOW_CALL_THRESHOLD then
+        return
+    end
+    local ok_w, wall_now = pcall(get_wall_clock)
+    local rate_t = (ok_w and type(wall_now) == "number") and wall_now or end_real
+    if logic.is_report_due(slow_times, name, rate_t, logic.ERROR_INTERVAL) then
+        log_line(string.format("slow %s: %.1f ms", name, elapsed * 1000))
+    end
+end
+
+-- L1: after a core scan error, fall back to direct search for 30 s; clock going backwards ends the window.
+local function is_core_scan_in_fallback(wall_now)
+    if core_scan_failed_at == nil then
+        return false
+    end
+    if wall_now < core_scan_failed_at or (wall_now - core_scan_failed_at) >= CORE_SCAN_FALLBACK_SECONDS then
+        core_scan_failed_at = nil
+        return false
+    end
+    return true
+end
+
 local function evaluate_turret(turret_item, character, t)
     local turret_id = turret_item.ID
     local bot_id = character.ID
@@ -1232,32 +1423,30 @@ local function evaluate_turret(turret_item, character, t)
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
     end
-    local box, used_loader_ids
+    local pool, loader_ids = nil, nil
     local main_sub = get_main_sub()
     local main_sub_id = read_entity_id(main_sub)
     local turret_sub = turret_item.Submarine
     if main_sub ~= nil and main_sub_id ~= nil and turret_sub ~= nil and is_same_submarine(turret_sub, main_sub) then
-        -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate.
-        local pub = scan.get_published(panel_scan, main_sub_id)
         local wall_now = get_wall_clock()
-        if pub == nil or type(pub.completed_at) ~= "number"
-            or wall_now < pub.completed_at
-            or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
-            gunner_scan_requested = true
-            scan.request_pass(panel_scan)
-            return { needs = false, reason = "searching" }
+        if not is_core_scan_in_fallback(wall_now) then
+            -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate unless core scan failed (L1).
+            local pub = scan.get_published(panel_scan, main_sub_id)
+            if pub == nil or type(pub.completed_at) ~= "number"
+                or wall_now < pub.completed_at
+                or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
+                gunner_scan_requested = true
+                scan.request_pass(panel_scan)
+                return { needs = false, reason = "searching" }
+            end
+            pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
+            local tc = scan.get_turret_cache(panel_scan, main_sub_id)
+            loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
         end
-        local pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
-        local tc = scan.get_turret_cache(panel_scan, main_sub_id)
-        local loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
-        box, used_loader_ids = find_candidate_box(
-            turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
-        )
-    else
-        box, used_loader_ids = find_candidate_box(
-            turret_item, loader_item, loader_container, wanted, character, nil, nil, t
-        )
     end
+    local box, used_loader_ids = find_candidate_box(
+        turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
+    )
     local needed, swap_reason = logic.is_swap_needed(wanted, loader_container.Capacity, contained, box)
     local decision = {
         needs = needed,
@@ -1272,8 +1461,97 @@ local function evaluate_turret(turret_item, character, t)
     return decision
 end
 
+local function speak_out_of_ammo(character, turret_item, old_name, new_name, t)
+    local template = nil
+    if TextManager ~= nil then
+        local ok, text = pcall(function() return TextManager.Get(CALLOUT_KEY).Value end)
+        if ok and type(text) == "string" and string.find(text, "[old]", 1, true) ~= nil then
+            template = text
+        end
+    end
+    character:Speak(
+        logic.callout_text(template or CALLOUT_FALLBACK, old_name, new_name),
+        nil, 0, CALLOUT_SPEECH_ID, CALLOUT_MIN_DURATION
+    )
+    log_event(t, "callout", string.format(
+        "out of %s: %s now uses %s", old_name, item_display_name(turret_item), new_name
+    ))
+end
+
+-- O1: the gunner says so when its turret went over to another ammo type because no box of the old type is left.
+-- Main sub only, because the count comes from the shared scan; the scan must have started after the change, or a
+-- box just taken out of the loader would be missing from it.
+local function check_ammo_callout(character, turret_item)
+    local turret_id = turret_item.ID
+    local t = now()
+    -- At most one look per turret and CALLOUT_INTERVAL, also when the look ends early.
+    if not logic.is_report_due(callout_checks, turret_id, t, logic.CALLOUT_INTERVAL) then
+        return
+    end
+    local main_sub = get_main_sub()
+    if main_sub == nil or not is_same_submarine(turret_item.Submarine, main_sub) then
+        return
+    end
+    local loader_item = find_loader(turret_item, character)
+    if loader_item == nil then
+        return
+    end
+    local wall_now = get_wall_clock()
+    local rec = logic.observe_loaded_ammo(
+        callout_memory, loader_item.ID, read_contained_descriptors(loader_item), t, wall_now
+    )
+    if rec == nil then
+        return
+    end
+    local pub = scan.get_published(panel_scan, read_entity_id(main_sub))
+    if pub ~= nil and type(pub.started_at) == "number" and pub.started_at >= rec.change.wall then
+        local boxes = pub.boxes_by_id[rec.id]
+        local old_name, new_name = rec.name or rec.id, rec.change.name or rec.change.id
+        logic.finish_ammo_change(rec)
+        if boxes == nil or #boxes == 0 then
+            speak_out_of_ammo(character, turret_item, old_name, new_name, t)
+        end
+    elseif t - rec.change.at > logic.CALLOUT_WAIT_SECONDS then
+        log_event(t, "callout", string.format(
+            "callout skipped on %s: no fresh box count (%s -> %s)",
+            item_display_name(turret_item), rec.name or rec.id, rec.change.name or rec.change.id
+        ))
+        logic.finish_ammo_change(rec)
+    elseif not is_core_scan_in_fallback(wall_now) then
+        -- L1: a scan that just failed is not asked for again until its 30 s are over.
+        gunner_scan_requested = true
+        scan.request_pass(panel_scan)
+    end
+end
+
+-- N5: the bot works a turret under another operate objective than its swap hangs on, so the old one is dead. This
+-- catches what the poll has not seen yet or cannot judge. Returns true when the swap goes on under this objective.
+local function follow_new_order(character, objective, turret_id, t)
+    for pending_id, entry in pairs(state.pending) do
+        if entry.via == "gunner" and entry.bot_id == character.ID and entry.parent_objective ~= objective then
+            -- A swap that just finished is logged as such; only one still open goes on or is cut off.
+            if poll_turret_pending(pending_id, t) ~= "pending" then
+                return false
+            end
+            if entry.parent_objective == objective then
+                return true
+            end
+            local carried, why = false, "another gun"
+            if pending_id == turret_id then
+                carried, why = carry_over_swap(entry, turret_id, objective, t)
+            end
+            if carried then
+                return true
+            end
+            release_pending_swap(pending_id, t, "new order, " .. why, false, false)
+            return false
+        end
+    end
+    return false
+end
+
 -- Behaviour 5: Before Turret.CrewAIOperate.
-local function before_crew_ai_operate(instance, ptable)
+local function before_crew_ai_operate_body(instance, ptable)
     if disabled_for_round or not is_ai_side() then
         return
     end
@@ -1290,10 +1568,20 @@ local function before_crew_ai_operate(instance, ptable)
     end
     local turret_item = instance.Item
     local turret_id = turret_item.ID
+    -- A failing callout is logged and never stops a swap.
+    local ok_callout, callout_err = pcall(check_ammo_callout, character, turret_item)
+    if not ok_callout then
+        report_error("callout", callout_err, false)
+    end
+    local t = now()
+    if follow_new_order(character, objective, turret_id, t) then
+        -- Skip vanilla CrewAIOperate for this tick so the swap runs next.
+        ptable.PreventExecution = true
+        return false
+    end
     if logic.has_pending_swap(state, turret_id) then
         return
     end
-    local t = now()
     if logic.is_backed_off(state, turret_id, t) then
         return
     end
@@ -1338,7 +1626,20 @@ local function before_crew_ai_operate(instance, ptable)
     return false
 end
 
-local function on_think()
+local function before_crew_ai_operate(instance, ptable)
+    local start_real = read_real_clock_safe()
+    local ret = before_crew_ai_operate_body(instance, ptable)
+    finish_slow_check("gunner", start_real)
+    if ret ~= nil then
+        return ret
+    end
+end
+
+local function on_think_body()
+    -- Also after the mod switched itself off, which releases all swaps.
+    if #late_releases > 0 then
+        finish_late_releases()
+    end
     if disabled_for_round or not is_ai_side() then
         return
     end
@@ -1365,15 +1666,28 @@ local function on_think()
     poll_all_pending(t)
 end
 
+local function on_think()
+    local start_real = read_real_clock_safe()
+    on_think_body()
+    finish_slow_check("think", start_real)
+end
+
 local function reset_runtime_state()
     state = logic.new_state()
+    callout_memory = {}
+    callout_checks = {}
+    order_changes = {}
+    late_releases = {}
+    event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
+    core_scan_failed_at = nil
     panel_stepping = false
     core_step_frame = nil
     core_step_result = nil
     panel_step_frame = nil
     error_times = {}
+    slow_times = {}
     last_poll_time = -1
     mod_clock = 0
     last_wall_time = nil
@@ -1548,6 +1862,19 @@ local function build_turret_list_entry(
     if turret_id ~= nil then
         backed_off, remaining = logic.is_backed_off(state, turret_id, t)
     end
+    local retry_seconds = backed_off and remaining or 0
+    -- While every spare box of the chosen type is skipped for this turret, no swap can start: count down to the first
+    -- one that may be tried again. Only the panel's scan passes the boxes (aboard_info from api_list_data has none).
+    if turret_id ~= nil and wanted ~= nil and aboard_info ~= nil and not logic.has_wanted_loaded(wanted, contained) then
+        for _, agg in ipairs(aboard_info.aboard) do
+            if agg.identifier == wanted then
+                retry_seconds = math.max(
+                    retry_seconds, logic.seconds_until_box_allowed(state, turret_id, agg.boxes, read_entity_id, t)
+                )
+                break
+            end
+        end
+    end
     return {
         index = index,
         turret_id = turret_id,
@@ -1565,7 +1892,7 @@ local function build_turret_list_entry(
         aboard_text = aboard_text,
         manned_by = detect_turret_gunner(turret_item, turret_comp, bots),
         pending_bot = pending_entry ~= nil and pending_entry.bot_name or nil,
-        backoff_seconds = backed_off and remaining or 0,
+        backoff_seconds = retry_seconds,
     }
 end
 
@@ -1708,6 +2035,48 @@ local function resolve_cached_turret_for_click(turret_id)
     return rec, cached_index, tc, nil
 end
 
+-- O3: remembers a panel click for the shout; the first click keeps the ammo wanted before.
+local function note_order_change(turret_id, before, after)
+    local change = order_changes[turret_id]
+    if change == nil then
+        order_changes[turret_id] = { before = before or false, after = after or false }
+    else
+        change.after = after or false
+    end
+end
+
+-- O3: the player's own character calls out new ammo orders, once for all clicks since the last call. Silent when the
+-- clicks cancelled each other out, when swaps are off, or when no character able to act is controlled.
+local function api_announce_orders()
+    local is_changed = false
+    for _, change in pairs(order_changes) do
+        is_changed = is_changed or change.before ~= change.after
+    end
+    order_changes = {}
+    if not is_changed or disabled_for_round then
+        return false
+    end
+    local ok, err = pcall(function()
+        local character = Character.Controlled
+        if character == nil or character.IsDead == true or character.IsIncapacitated == true then
+            return
+        end
+        local text = nil
+        if TextManager ~= nil then
+            local ok_text, value = pcall(function() return TextManager.Get(ORDER_KEY).Value end)
+            if ok_text and type(value) == "string" and value ~= "" and string.lower(value) ~= ORDER_KEY then
+                text = value
+            end
+        end
+        -- Minimum gap 0: with a gap the game silently drops the shout of a second menu visit a few seconds later.
+        character:Speak(text or ORDER_FALLBACK, nil, 0, ORDER_SPEECH_ID, 0)
+    end)
+    if not ok then
+        report_error("order shout", err, false)
+    end
+    return ok
+end
+
 local function api_set(index, raw_identifier, opts)
     local use_cached = type(opts) == "table" and opts.turret_id ~= nil
     if not use_cached and not is_turret_index(index) then
@@ -1756,7 +2125,8 @@ local function api_set(index, raw_identifier, opts)
                 if other_loader == nil or is_entity_removed(other_loader) then
                     other_loader = find_loader(other_turret, nil)
                 end
-                if other_loader ~= nil and is_same_entity(other_loader, loader_item) then
+                local is_in_group = type(opts.group) == "table" and opts.group[other_rec.id] == true
+                if not is_in_group and other_loader ~= nil and is_same_entity(other_loader, loader_item) then
                     local other_wanted = get_wanted_ammo(other_turret)
                     if other_wanted ~= nil and other_wanted ~= identifier then
                         return false, string.format(
@@ -1797,6 +2167,9 @@ local function api_set(index, raw_identifier, opts)
     logic.invalidate_cache(state, turret_id)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
+    if use_cached then
+        note_order_change(turret_id, prev, identifier)
+    end
     if state.pending[turret_id] ~= nil and state.pending[turret_id].wanted ~= identifier then
         release_pending_swap(turret_id, now(), "set", false, false)
     end
@@ -1877,6 +2250,9 @@ local function api_clear(index_or_all, opts)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
     release_pending_swap(turret_id, now(), "clear", false, false)
+    if use_cached then
+        note_order_change(turret_id, prev, nil)
+    end
     if prev == nil then
         return true, string.format(
             "turret [%d] %s had no wanted ammo", display_index, item_display_name(turret_item)
@@ -1892,8 +2268,74 @@ local function cmd_clear(parsed)
     log_line(message)
 end
 
+-- O2: the cached turrets of the clicked one's type (same item identifier) that have a single-slot loader accepting
+-- this ammo, as { id, index } in row order plus a set of their ids. The clicked turret comes first.
+local function find_type_group(clicked, clicked_index, turret_cache, ammo_prefab)
+    local group = { { id = clicked.id, index = clicked_index } }
+    local ids = { [clicked.id] = true }
+    local type_id = item_identifier(clicked.item)
+    for i = 1, turret_cache.count do
+        local rec = turret_cache.turrets[i]
+        if rec.id ~= nil and not ids[rec.id] and rec.item ~= nil and not is_entity_removed(rec.item)
+            and item_identifier(rec.item) == type_id and rec.capacity == 1 and rec.loader_container ~= nil
+            and can_loader_contain(rec.loader_container, ammo_prefab) then
+            group[#group + 1] = { id = rec.id, index = i }
+            ids[rec.id] = true
+        end
+    end
+    return group, ids
+end
+
+-- O2: one click for every turret of a type. Sets the type on all of them; when all already have it, clears it on all.
+-- Returns ok, message and the list of turret ids whose rows need a refresh.
+local function api_toggle_type(turret_id, raw_identifier)
+    local clicked, clicked_index, turret_cache, resolve_err = resolve_cached_turret_for_click(turret_id)
+    if clicked == nil then
+        return false, resolve_err
+    end
+    local identifier = logic.normalize_identifier(raw_identifier)
+    local prefab = identifier ~= nil and find_item_prefab(identifier) or nil
+    if prefab == nil then
+        return false, "unknown item identifier: " .. tostring(raw_identifier)
+    end
+    local type_name = item_display_name(clicked.item)
+    local group, ids = find_type_group(clicked, clicked_index, turret_cache, prefab)
+    local row_ids, is_set_on_all = {}, true
+    for i, member in ipairs(group) do
+        row_ids[i] = member.id
+        if get_wanted_ammo(turret_cache.turrets_by_id[member.id].record.item) ~= identifier then
+            is_set_on_all = false
+        end
+    end
+    local changed, failed_indexes, first_error = 0, {}, nil
+    for _, member in ipairs(group) do
+        local ok, message
+        if is_set_on_all then
+            ok, message = api_clear(member.index, { turret_id = member.id })
+        elseif get_wanted_ammo(turret_cache.turrets_by_id[member.id].record.item) ~= identifier then
+            ok, message = api_set(member.index, identifier, { turret_id = member.id, group = ids })
+        end
+        if ok then
+            changed = changed + 1
+        elseif ok == false then
+            failed_indexes[#failed_indexes + 1] = "[" .. tostring(member.index) .. "]"
+            first_error = first_error or message
+        end
+    end
+    local failed_note = ""
+    if first_error ~= nil then
+        failed_note = string.format("not changed: %s: %s", table.concat(failed_indexes, ", "), first_error)
+    end
+    if changed == 0 then
+        return false, failed_note, row_ids
+    end
+    local done = is_set_on_all and string.format("cleared %d x %s (was %s)", changed, type_name, identifier)
+        or string.format("set %d x %s -> %s", changed, type_name, identifier)
+    return true, done .. (failed_note ~= "" and ("; " .. failed_note) or ""), row_ids
+end
+
 -- Behaviour 6, Q8 & F5: turretammo send <bot name> <turret index> (panel passes exact character id + turret_id).
-local function api_send(bot_query, index, opts)
+local function api_send_body(bot_query, index, opts)
     if disabled_for_round then
         return false, "mod behaviour is disabled for this round"
     end
@@ -2029,6 +2471,13 @@ local function api_send(bot_query, index, opts)
     )
 end
 
+local function api_send(bot_query, index, opts)
+    local start_real = read_real_clock_safe()
+    local ok, message = api_send_body(bot_query, index, opts)
+    finish_slow_check("send", start_real)
+    return ok, message
+end
+
 local function cmd_send(bot_query, index)
     local _, message = api_send(bot_query, index)
     log_line(message)
@@ -2100,6 +2549,7 @@ local function api_status_data()
         pending = pending_list,
         backoffs = backoff_list,
         events = events_copy,
+        event_seq = event_seq,
     }
 end
 
@@ -2146,7 +2596,9 @@ local function handle_command_guarded(raw_args)
     end
 end
 
--- Registrations: a failure logs one line, switches behaviour off for the round and leaves vanilla behaviour.
+-- Registrations: a failure logs one line and switches swaps off until Lua restarts, leaving vanilla behaviour. After it
+-- the swap hooks (is_swap_hook) are skipped, but clean-up and the console command still register, so that
+-- `turretammo status` can show what failed.
 local registrations = {
     {
         name = "register_move_item",
@@ -2162,6 +2614,11 @@ local registrations = {
         name = "register_objective_manager",
         register = function()
             LuaUserData.RegisterType(OBJECTIVE_MANAGER_CLASS)
+            -- For Component (N5). Without it a swap cut off by a new order starts over instead of going on.
+            local ok, err = pcall(LuaUserData.RegisterType, OPERATE_ITEM_CLASS)
+            if not ok then
+                log_line("cannot read operate orders, so a swap starts over after a new order: " .. tostring(err))
+            end
         end,
     },
     {
@@ -2172,6 +2629,7 @@ local registrations = {
     },
     {
         name = "crew_ai_operate",
+        is_swap_hook = true,
         register = function()
             Hook.Patch(
                 "turretammo.crewaioperate.before",
@@ -2185,6 +2643,7 @@ local registrations = {
     },
     {
         name = "think",
+        is_swap_hook = true,
         register = function()
             Hook.Add("think", "turretammo.think", guarded("think", on_think, true))
         end,
@@ -2207,15 +2666,19 @@ local registrations = {
 }
 
 for _, reg in ipairs(registrations) do
-    local ok, err = pcall(reg.register)
-    if not ok then
-        patch_status[reg.name] = "FAILED: " .. tostring(err)
-        registration_failed = true
-        disabled_for_round = true
-        log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; mod is off")
-        return
+    if registration_failed and reg.is_swap_hook then
+        patch_status[reg.name] = "skipped"
+    else
+        local ok, err = pcall(reg.register)
+        if ok then
+            patch_status[reg.name] = "on"
+        else
+            patch_status[reg.name] = "FAILED: " .. tostring(err)
+            registration_failed = true
+            disabled_for_round = true
+            log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; bot swaps are off")
+        end
     end
-    patch_status[reg.name] = "on"
 end
 
 local function is_panel_round_started()
@@ -2289,8 +2752,9 @@ local scan_ops = {
     end,
 }
 
--- H7: core think steps the shared scan for gunner requests with no before-build callback and without
--- depending on Game.RoundStarted reading true on a server. Errors are caught, rate-limited, and drop the pass.
+-- H7, L1 & L2: core think steps the shared scan for gunner requests with no before-build callback and without
+-- depending on Game.RoundStarted reading true on a server. Caught errors are rate-limited, drop the pass,
+-- start the 30 s direct-search fallback (L1), and return state "error" so a same-frame panel step sees it (L2).
 step_core_scan = function()
     scan_ops.is_round_started = nil
     scan_ops.on_before_build_entries = nil
@@ -2298,8 +2762,12 @@ step_core_scan = function()
     if not ok then
         scan.pause(panel_scan)
         gunner_scan_requested = false
+        local ok_w, wall_t = pcall(get_wall_clock)
+        if ok_w and type(wall_t) == "number" then
+            core_scan_failed_at = wall_t
+        end
         report_error("core_scan", res, false)
-        return nil
+        return { state = "error", error = tostring(res) }
     end
     if type(res) == "table" and (res.completed == true or res.state == "error") then
         gunner_scan_requested = false
@@ -2421,6 +2889,8 @@ TurretAmmoOrders = {
     clock = os.clock,
     set = api_set,
     clear = api_clear,
+    toggle_type = api_toggle_type,
+    announce_orders = api_announce_orders,
     send = api_send,
     list_data = api_list_data,
     status_data = api_status_data,
@@ -2430,4 +2900,4 @@ TurretAmmoOrders = {
     panel_refresh_row = api_panel_refresh_row,
 }
 
-log_line("loaded (v" .. VERSION .. ")")
+log_line("loaded (v" .. VERSION .. ")" .. (registration_failed and ", bot swaps are off" or ""))
