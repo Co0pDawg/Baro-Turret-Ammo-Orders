@@ -1,4 +1,4 @@
-# In-game test script (v0.4.1 — icon-menu picker panel + bot swap)
+# In-game test script (v0.4.2 — icon-menu picker panel + bot swap)
 
 Agents cannot launch Barotrauma, so these checks are run in-game by a person. Every row is driven from the in-game **picker panel** (**F6** by default), with the equivalent F3 console command noted as the fallback per row. Mark each row **pass** or **fail** with notes from the panel footer or F3 console.
 
@@ -20,7 +20,7 @@ Agents cannot launch Barotrauma, so these checks are run in-game by a person. Ev
 
 | # | Focus | Do (picker panel) | Console fallback | Expect |
 |---|---|---|---|---|
-| 0 | Load & reload | Start a round, press **F6** to inspect rows, check F3 console, run `cl_reloadlua`, press **F6** again. | `turretammo status`, `cl_reloadlua`, `turretammo status` | `[TurretAmmoOrders] loaded (v0.4.1)` and `[TurretAmmoOrders] panel ready`, no `[LUA ERROR]`. After `cl_reloadlua`, old panel closes cleanly, **F6** rebuilds from scratch, no duplicate hooks/patches/commands. |
+| 0 | Load & reload | Start a round, press **F6** to inspect rows, check F3 console, run `cl_reloadlua`, press **F6** again. | `turretammo status`, `cl_reloadlua`, `turretammo status` | `[TurretAmmoOrders] loaded (v0.4.2)` and `[TurretAmmoOrders] panel ready`, no `[LUA ERROR]`. After `cl_reloadlua`, old panel closes cleanly, **F6** rebuilds from scratch, no duplicate hooks/patches/commands. |
 | 1 | MP client no-op | Join or host a multiplayer game, press **F6**, and check the **client** console. | `turretammo status` (client console) | No `[TurretAmmoOrders]` registration errors on the MP client; **F6** opens nothing; neither swap logic nor panel registers on MP clients. |
 | 2 | MoonSharp `AIObjectiveMoveItem` construction & properties | With a coilgun loaded with Coilgun Ammunition Box and a Physicorium Coilgun Ammunition Box in a rack, order Bot A to Operate Weapons on the coilgun. Open the panel (**F6**) and click the **Physicorium Coilgun Ammunition Box** icon tile (`x1`) on the coilgun row. | `turretammo set <coilgun> physicoriumammobox` | Footer shows `set [...] Coilgun -> physicoriumammobox`; tile gains orange border and tooltip adds `Click again to clear`; row status shows `Waiting for <Bot A>` then `<Bot A> is swapping to Physicorium Coilgun Ammunition Box`; F3 console shows `swap start: ... (via gunner)` with no `[LUA ERROR]`. |
 | 3 | Sub-objective surviving inside `CrewAIOperate` (A1) | Watch Bot A until finished (row status shows `<Bot A> is swapping to ...` in orange, then `Ready: Physicorium Coilgun Ammunition Box` in green with the green bar on the Physicorium tile), then spawn a creature in the coilgun's arc. | Watch `turretammo status` / `turretammo list` | Bot A fetches the physicorium box, swaps it into the coilgun loader, the single-line footer updates to `swap completed:`, and the coilgun fires physicorium bolts. |

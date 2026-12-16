@@ -21,8 +21,9 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.4.1"
+local VERSION = "0.4.2"
 local GUNNER_SCAN_MAX_AGE = 2.0
+local GUNNER_CHECK_INTERVAL = 0.25
 local CALLOUT_KEY = "turretammo.outofammo"
 local CALLOUT_FALLBACK = "That was our last [old]. Switching to [new]."
 local CALLOUT_SPEECH_ID = "turretammooutofammo"
@@ -68,6 +69,8 @@ local callout_checks = {}
 local order_changes = {}
 -- N5: released swaps whose move is abandoned once the bot has changed over to its new order.
 local late_releases = {}
+-- Turret id -> { at, objective } of the last full gunner check.
+local gunner_checks = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
 local panel_stepping = false
@@ -1626,7 +1629,29 @@ local function before_crew_ai_operate_body(instance, ptable)
     return false
 end
 
+-- The game calls CrewAIOperate every frame for every gunner, and each full check leaves about 35 KB for the garbage
+-- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5).
+local function is_gunner_check_due(instance, ptable)
+    if instance == nil or instance.Item == nil or ptable == nil then
+        return false
+    end
+    local turret_id, objective, wall = instance.Item.ID, ptable["objective"], Timer.GetTime()
+    local last = gunner_checks[turret_id]
+    if last == nil then
+        gunner_checks[turret_id] = { at = wall, objective = objective }
+        return true
+    end
+    if last.objective == objective and wall >= last.at and wall - last.at < GUNNER_CHECK_INTERVAL then
+        return false
+    end
+    last.at, last.objective = wall, objective
+    return true
+end
+
 local function before_crew_ai_operate(instance, ptable)
+    if not is_gunner_check_due(instance, ptable) then
+        return
+    end
     local start_real = read_real_clock_safe()
     local ret = before_crew_ai_operate_body(instance, ptable)
     finish_slow_check("gunner", start_real)
@@ -1678,6 +1703,7 @@ local function reset_runtime_state()
     callout_checks = {}
     order_changes = {}
     late_releases = {}
+    gunner_checks = {}
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
