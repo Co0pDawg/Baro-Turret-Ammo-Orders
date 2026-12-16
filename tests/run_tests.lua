@@ -934,7 +934,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.1)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.4.2)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -1190,6 +1190,7 @@ eq("H7: first gunner call performs 0 GetItems calls", get_items_calls, 0)
 think_hook()
 think_hook()
 eq("H7: core think completes scan once", get_items_calls, 1)
+clock = 10.25
 ret_count = select("#", crew_patch.callback(coil_comp, ptable))
 eq("non-empty SubObjectives: returns nothing", ret_count, 0)
 eq("non-empty SubObjectives: PreventExecution false", ptable.PreventExecution, false)
@@ -1608,6 +1609,7 @@ chain_turret.HasTag = function(tag)
     non_match_tag_calls = non_match_tag_calls + 1
     return orig_chain_has_tag(tag)
 end
+clock = 160.25
 eq("no_candidate returns 0 values", select("#", crew_patch.callback(coil_comp, pt_nocand)), 0)
 eq("no_candidate called GetItems 0 extra times", get_items_calls, 1)
 eq("no_candidate: zero GetComponentString calls on non-matching items", non_match_comp_calls, 0)
@@ -1617,7 +1619,7 @@ clock = 164.5
 crew_patch.callback(coil_comp, pt_nocand)
 think_hook()
 eq("no_candidate still cached at +4.5 s (GetItems still 1)", get_items_calls, 1)
-clock = 165.0
+clock = 165.25
 crew_patch.callback(coil_comp, pt_nocand)
 for _ = 1, 5 do think_hook() end
 eq("no_candidate cache expires at +5.0 s (GetItems now 2)", get_items_calls, 2)
@@ -1785,7 +1787,7 @@ do
     coil_loader.ContainedItems = { phys_box_near }
     phys_box_near.Container = coil_loader
     mv_pending.IsCompleted = true
-    clock = 190.2
+    clock = 190.25
     local pt_pending_frame = {
         character = gunner, objective = pt_pending_start.objective, PreventExecution = false,
     }
@@ -2392,6 +2394,56 @@ do
         check("N5: a finished swap is logged as completed", has_line(printed, "swap completed: Coilgun")
             and not has_line(printed, "abandoned") and not has_line(printed, "goes on"), table.concat(printed, "|"))
         coil_loader.ContainedItems = contained_before
+        round_end_hook()
+
+        -- The full check runs 4 times a second for each gun, not every frame. The first one here only asks for a
+        -- count of the boxes, which is ready one think later.
+        local function count_boxes()
+            for _ = 1, 5 do quietly(think_hook) end
+        end
+        local function first_check(at)
+            clock = at
+            local op = operate(coil_comp)
+            order = op
+            sort()
+            eq("rate: the boxes are counted first at " .. at, gunner_tick(coil_comp, op), nil)
+            count_boxes()
+            return op
+        end
+        local op_rate = first_check(820.0)
+        clock = 820.2
+        eq("rate: not looked at again after 0.2 s", gunner_tick(coil_comp, op_rate), nil)
+        clock = 820.25
+        eq("rate: but after 0.25 s", gunner_tick(coil_comp, op_rate), false)
+        round_end_hook()
+
+        first_check(825.0)
+        clock = 825.1
+        eq("rate: a new objective is looked at at once", gunner_tick(coil_comp, operate(coil_comp)), false)
+        round_end_hook()
+
+        op_rate = first_check(830.0)
+        clock = 830.1
+        run_cmd({ "set", "1", "physicoriumammobox" })
+        eq("rate: and so is a new ammo choice", gunner_tick(coil_comp, op_rate), false)
+        round_end_hook()
+
+        op_rate = first_check(835.0)
+        round_end_hook()
+        clock = 835.1
+        local counts_before = get_items_calls
+        gunner_tick(coil_comp, op_rate)
+        count_boxes()
+        eq("rate: a new round starts clean, so the boxes are counted again", get_items_calls, counts_before + 1)
+        round_end_hook()
+
+        op_rate = first_check(840.0)
+        clock = 839.9
+        eq("rate: guards against a clock that goes back", select("#", crew_patch.callback(coil_comp,
+            { character = gunner, objective = op_rate, PreventExecution = false })), 0)
+        count_boxes()
+        clock = 840.15
+        eq("rate: the check was done at the earlier time", gunner_tick(coil_comp, op_rate), false)
         rawset(mgr, "CurrentObjective", nil)
         end)()
         mgr.IsOrder, mgr.Objectives = saved_is_order, saved_objectives
@@ -3298,6 +3350,7 @@ do
     local pt_cf = { character = gunner, objective = make_operate_objective(gunner), PreventExecution = false }
     g_patch.callback(coil_comp, pt_cf)
     for _ = 1, 5 do g_think() end
+    clock = 10.25
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     local cf_n = select("#", g_patch.callback(coil_comp, pt_cf))
@@ -3345,6 +3398,7 @@ local pt_call = { character = gunner, objective = make_operate_objective(gunner)
 clock = 1.0
 patches["turretammo.crewaioperate.before"].callback(coil_comp, pt_call)
 for _ = 1, 5 do hook_adds["think/turretammo.think"]() end
+clock = 1.25
 printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
 eq("direct-call fallback constructs MoveItem",
@@ -3832,7 +3886,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.1")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.4.2")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -5020,6 +5074,7 @@ end
     clock = 50.0
     patches["turretammo.crewaioperate.before"].callback(p_coil_comp, g_pt)
     for _ = 1, 5 do hook_adds["think/turretammo.think"]() end
+    clock = 50.25
     printed = {}
     print = function(line) printed[#printed + 1] = tostring(line) end
     eq("U7: gunner CrewAIOperate swap still works after GUI failure",
@@ -5328,7 +5383,7 @@ end
         tostring(find_footer_text()))
     -- Disabled round suffix in footer.
     TurretAmmoOrders.status_data = function()
-        return true, { version = "0.4.1", mode = "disabled", disabled = true,
+        return true, { version = "0.4.2", mode = "disabled", disabled = true,
             patches = {}, pending = {}, backoffs = {}, events = {}, event_seq = 0 }
     end
     clock = 8.0
@@ -8703,6 +8758,7 @@ end)()
         eq("H5/H7: core step reused exact same ops table as panel_step", seen_ops[cb_idx_before_core + 1], seen_ops[1])
         eq("H7 server: core step passed nil on_before_build_entries", seen_cbs[cb_idx_before_core + 1], nil)
         local srv_moves_before = #constructed_moves
+        clock = clock + 0.25
         printed = {}
         print = function(line) printed[#printed + 1] = tostring(line) end
         eq("H7 server: gunner swap starts after core scan", srv_crew.callback(h_comp, srv_pt), false)

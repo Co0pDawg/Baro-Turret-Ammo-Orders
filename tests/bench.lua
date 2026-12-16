@@ -4,7 +4,7 @@
 -- Loads the mod through strict game/GUI stubs on a 3,800-item, 15-turret submarine and prints ms for:
 -- idle think, first scan (scan steps and draw steps apart), steady pass (scan steps and draw steps apart),
 -- opening the panel with data (worst single think + thinks), a click that shows Send on row 3,
--- building one row, an in-place update of all rows, Send, and a gunner decision.
+-- building one row, an in-place update of all rows, Send, a gunner decision, and a second of one gunner.
 -- Not part of tests/run_tests.lua.
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
@@ -913,6 +913,24 @@ for _ = 1, GUNNER_ITERS do
 end
 local gunner_ms = gunner_total_ms / GUNNER_ITERS
 
+-- 9. The same gunner at 60 frames a second under one order (most frames stop at the 0.25 s interval).
+local FRAME_SECONDS = 20
+local frame_pt = {
+    character = bot_alice,
+    objective = {
+        SubObjectives = { { _busy = true } },
+        objectiveManager = bot_alice.AIController.ObjectiveManager,
+        AddSubObjective = function() end,
+    },
+    PreventExecution = false,
+}
+local frames_t0 = os.clock()
+for _ = 1, FRAME_SECONDS * 60 do
+    clock = clock + 1 / 60
+    crew_patch(gunner_comp, frame_pt)
+end
+local gunner_second_ms = (os.clock() - frames_t0) * 1000 / FRAME_SECONDS
+
 assert(select(2, TurretAmmoOrders.status_data()).mode == "active", "swap logic was disabled during the benchmark")
 
 -- Close panel cleanly and print results.
@@ -938,3 +956,4 @@ print(string.format("  build one row:              %.3f ms", build_one_row_ms))
 print(string.format("  in-place update all rows:   %.3f ms", inplace_all_rows_ms))
 print(string.format("  Send:                       %.3f ms", send_ms))
 print(string.format("  gunner decision:            %.4f ms", gunner_ms))
+print(string.format("  one gunner, per second:     %.3f ms", gunner_second_ms))
