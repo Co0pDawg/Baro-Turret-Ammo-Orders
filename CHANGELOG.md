@@ -2,7 +2,7 @@
 
 ## 0.4.2 (Barotrauma 1.15.38.1)
 
-- **Lighter gunner check:** the game asks every gunner 60 times a second, and each answer left about 35 KB for the garbage collector. A gun is now checked 4 times a second, and at once when the gunner gets a new order. With 5 gunners the check takes about a quarter of the time and leaves a third of the garbage (offline measurement on MoonSharp), so it should cause and catch fewer short pauses (`slow gunner` in F3). A swap may start up to about half a second later than before.
+- **Lighter gunner check:** the game asks every gunner 60 times a second, and each answer left about 35 KB for the garbage collector. A gun is now checked 4 times a second, and at once when you choose another ammo type or the gunner gets a new order. With 5 gunners the check takes about a quarter of the time and leaves a third of the garbage (offline measurement on MoonSharp), so it should cause and catch fewer short pauses (`slow gunner` in F3). When the boxes aboard have to be counted first, a swap may start up to 0.25 s later than before.
 
 ## 0.4.1 (Barotrauma 1.15.38.1)
 

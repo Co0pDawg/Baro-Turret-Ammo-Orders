@@ -1630,12 +1630,14 @@ local function before_crew_ai_operate_body(instance, ptable)
 end
 
 -- The game calls CrewAIOperate every frame for every gunner, and each full check leaves about 35 KB for the garbage
--- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5).
+-- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5) or gets
+-- another ammo choice (api_set).
 local function is_gunner_check_due(instance, ptable)
-    if instance == nil or instance.Item == nil or ptable == nil then
+    local turret_item = instance ~= nil and instance.Item or nil
+    if turret_item == nil or ptable == nil then
         return false
     end
-    local turret_id, objective, wall = instance.Item.ID, ptable["objective"], Timer.GetTime()
+    local turret_id, objective, wall = turret_item.ID, ptable["objective"], Timer.GetTime()
     local last = gunner_checks[turret_id]
     if last == nil then
         gunner_checks[turret_id] = { at = wall, objective = objective }
@@ -2190,6 +2192,7 @@ local function api_set(index, raw_identifier, opts)
         return false, "could not set wanted ammo: " .. tostring(err)
     end
     local turret_id = turret_item.ID
+    gunner_checks[turret_id] = nil
     logic.invalidate_cache(state, turret_id)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)

@@ -1190,6 +1190,7 @@ eq("H7: first gunner call performs 0 GetItems calls", get_items_calls, 0)
 think_hook()
 think_hook()
 eq("H7: core think completes scan once", get_items_calls, 1)
+clock = 10.25
 ret_count = select("#", crew_patch.callback(coil_comp, ptable))
 eq("non-empty SubObjectives: returns nothing", ret_count, 0)
 eq("non-empty SubObjectives: PreventExecution false", ptable.PreventExecution, false)
@@ -1786,7 +1787,7 @@ do
     coil_loader.ContainedItems = { phys_box_near }
     phys_box_near.Container = coil_loader
     mv_pending.IsCompleted = true
-    clock = 190.2
+    clock = 190.25
     local pt_pending_frame = {
         character = gunner, objective = pt_pending_start.objective, PreventExecution = false,
     }
@@ -2395,38 +2396,54 @@ do
         coil_loader.ContainedItems = contained_before
         round_end_hook()
 
-        -- The full check runs 4 times a second for each gun, not every frame.
-        clock = 820.0
-        prime_gunner_scan(coil_comp)
-        clock = 820.5
-        coil_loader.ContainedItems = { phys_box_near }
-        local op_rate = operate(coil_comp)
-        order = op_rate
-        sort()
-        eq("rate: nothing to do at first", gunner_tick(coil_comp, op_rate), nil)
-        coil_loader.ContainedItems = contained_before
-        run_cmd({ "set", "1", "physicoriumammobox" })
-        clock = 820.7
+        -- The full check runs 4 times a second for each gun, not every frame. The first one here only asks for a
+        -- count of the boxes, which is ready one think later.
+        local function count_boxes()
+            for _ = 1, 5 do quietly(think_hook) end
+        end
+        local function first_check(at)
+            clock = at
+            local op = operate(coil_comp)
+            order = op
+            sort()
+            eq("rate: the boxes are counted first at " .. at, gunner_tick(coil_comp, op), nil)
+            count_boxes()
+            return op
+        end
+        local op_rate = first_check(820.0)
+        clock = 820.2
         eq("rate: not looked at again after 0.2 s", gunner_tick(coil_comp, op_rate), nil)
-        clock = 820.75
+        clock = 820.25
         eq("rate: but after 0.25 s", gunner_tick(coil_comp, op_rate), false)
         round_end_hook()
 
-        clock = 821.0
-        eq("rate: a new round starts clean", gunner_tick(coil_comp, op_rate), nil)
-        prime_gunner_scan(coil_comp)
-        clock = 821.1
+        first_check(825.0)
+        clock = 825.1
         eq("rate: a new objective is looked at at once", gunner_tick(coil_comp, operate(coil_comp)), false)
         round_end_hook()
 
-        -- The game clock can go back, for example after loading a save.
-        clock = 821.0
-        prime_gunner_scan(coil_comp)
-        local op_back = operate(coil_comp)
-        clock = 830.0
-        eq("rate: the count is too old at first", gunner_tick(coil_comp, op_back), nil)
-        clock = 821.1
-        eq("rate: a clock that goes back does not block the gun", gunner_tick(coil_comp, op_back), false)
+        op_rate = first_check(830.0)
+        clock = 830.1
+        run_cmd({ "set", "1", "physicoriumammobox" })
+        eq("rate: and so is a new ammo choice", gunner_tick(coil_comp, op_rate), false)
+        round_end_hook()
+
+        op_rate = first_check(835.0)
+        round_end_hook()
+        clock = 835.1
+        local counts_before = get_items_calls
+        gunner_tick(coil_comp, op_rate)
+        count_boxes()
+        eq("rate: a new round starts clean, so the boxes are counted again", get_items_calls, counts_before + 1)
+        round_end_hook()
+
+        op_rate = first_check(840.0)
+        clock = 839.9
+        eq("rate: guards against a clock that goes back", select("#", crew_patch.callback(coil_comp,
+            { character = gunner, objective = op_rate, PreventExecution = false })), 0)
+        count_boxes()
+        clock = 840.15
+        eq("rate: the check was done at the earlier time", gunner_tick(coil_comp, op_rate), false)
         rawset(mgr, "CurrentObjective", nil)
         end)()
         mgr.IsOrder, mgr.Objectives = saved_is_order, saved_objectives
