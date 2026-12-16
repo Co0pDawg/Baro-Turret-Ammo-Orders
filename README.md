@@ -4,6 +4,8 @@
 
 Drive choices, clears, and sends from the in-game **picker panel** (**F6** by default, singleplayer) or from the `turretammo` F3 console command.
 
+[Turret Ammo Orders on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3856929854). To install it from this repo instead, copy the `TurretAmmoOrders` folder into your Barotrauma `LocalMods` folder, then enable it in **Settings → Mods**.
+
 ## Requirements
 
 - Barotrauma **1.15.38.1**
