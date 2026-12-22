@@ -10675,6 +10675,7 @@ end)()
     local RAIL_TAGS = { "railgunequipment", "railgunammosource", "turretammosource", "railgunammoloader" }
     local count_reads = 0
     local patch, think
+    local got, last_shell, nuke_a
 
     local function start()
         setup_stubs({ client = true, is_multiplayer = false, main_sub = r_sub, characters = { bot, helper } })
@@ -10686,6 +10687,14 @@ end)()
         sub_item_reads = 0
         items = {}
         clock = 1000.0
+        -- The bots start each scenario with no objective of their own.
+        for _, one in ipairs({ bot, helper }) do
+            local manager = one.AIController.ObjectiveManager
+            manager.Objectives = {}
+            for i = #manager.added, 1, -1 do
+                manager.added[i] = nil
+            end
+        end
     end
 
     local function shell(prefab_id, container, condition)
@@ -10853,10 +10862,36 @@ end)()
     crew(gun, op)
     eq("S2: ... and checks again the next time it runs dry", gun.tag_reads, 2)
 
+    -- S2: the loader runs dry while a bot is already on its way with a shell (sent by hand): the check that comes in
+    -- that frame ends at the open swap, and the gun is not looked at again each frame.
+    start()
+    cabinet = new_cabinet()
+    last_shell = shell("railgunshell")
+    gun = new_gun("Railgun", { last_shell })
+    nuke_a = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
+    run_cmd({ "set", "1", "nuclearshell" })
+    op = operate()
+    crew(gun, op)
+    gun.loader.ContainedItems = {}
+    got = run_cmd({ "send", "Bob", "Loader", "1" })
+    check("S2: a bot is sent to the empty loader", has_line(got, "sent Bob Loader to [1] Railgun (nuclearshell)"),
+        table.concat(got, "|"))
+    clock = clock + 0.05
+    n, _, pt = crew(gun, op)
+    eq("S2: the check in the frame the loader ran dry leaves the open swap alone (no second move)",
+        result_of(n, pt), "0false1")
+    count_reads = 0
+    for _ = 1, 14 do
+        clock = clock + 0.016
+        crew(gun, op)
+    end
+    eq("S2: ... and the gun is not read again each frame while the swap is open", count_reads, 0)
+
     -- S3: an old count of the boxes aboard is good enough for a refill loader, and for a single-slot one it is not.
     start()
     cabinet = new_cabinet()
-    local last_shell = shell("railgunshell")
+    last_shell = shell("railgunshell")
     gun = new_gun("Railgun", { last_shell })
     local coil_box = make_ammo_box(new_id(), "coilgunammobox", 80, r_sub, 20, 0)
     local cg_loader = make_loader(
@@ -10868,7 +10903,7 @@ end)()
         new_id(), "Coilgun", "coilgun", { "turret", "smallturret" }, r_sub, { cg_loader }
     )
     local coil_gun = { turret = cg_turret, comp = cg_comp }
-    local nuke_a = shell("nuclearshell", cabinet)
+    nuke_a = shell("nuclearshell", cabinet)
     local phys_box = make_ammo_box(new_id(), "physicoriumammobox", 100, r_sub, 30, 0, { container = cabinet })
     items = { gun.turret, gun.loader, last_shell, cg_turret, cg_loader, coil_box, cabinet, nuke_a, phys_box }
     run_cmd({ "set", "1", "nuclearshell" })
@@ -11022,7 +11057,7 @@ end)()
     local in_cabinet = shell("nuclearshell", cabinet)
     items = { gun_a.turret, gun_a.loader, gun_b.turret, gun_b.loader, held_1, held_2, cabinet, in_cabinet }
     run_cmd({ "set", "1", "nuclearshell" })
-    local got = run_cmd({ "list" })
+    got = run_cmd({ "list" })
     eq("S1: spare shells do not count the ones in either loader", #got, 2)
     check("S1: ... first railgun", has_line(got, "[1] Railgun A | loader: Railgun A Loader (cap 6, choice loads at "
         .. "the next reload) | loaded: empty | wanted: nuclearshell | aboard: nuclearshell x 1"),
