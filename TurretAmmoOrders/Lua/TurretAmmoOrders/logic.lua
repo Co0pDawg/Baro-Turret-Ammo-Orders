@@ -163,8 +163,72 @@ function M.has_wanted_loaded(wanted_id, contained_items)
     return false
 end
 
--- Behaviour 3 (pre-search check): wanted set, capacity == 1, and usable contained item absent or different identifier.
-function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
+-- S1: the usable (Condition > 0) items of a loader grouped by type, in the order the types first appear, so the type
+-- the loader fires first comes first: { { identifier, name, count, condition_pct }, ... }. condition_pct is the best
+-- one of the type.
+function M.group_loaded_items(contained_items)
+    local groups = {}
+    local by_id = {}
+    local count = 0
+    if type(contained_items) ~= "table" then
+        return groups
+    end
+    for _, item in ipairs(contained_items) do
+        if type(item) == "table" and type(item.condition) == "number" and item.condition > 0 then
+            local id = M.normalize_identifier(item.identifier)
+            if id ~= nil then
+                local pct = type(item.condition_pct) == "number" and item.condition_pct or item.condition
+                local group = by_id[id]
+                if group == nil then
+                    count = count + 1
+                    group = { identifier = id, name = item.name, count = 0, condition_pct = pct }
+                    by_id[id] = group
+                    groups[count] = group
+                elseif pct > group.condition_pct then
+                    group.condition_pct = pct
+                end
+                group.count = group.count + 1
+            end
+        end
+    end
+    return groups
+end
+
+-- S1: how a loader takes the chosen ammo.
+--   "single": one slot; a box other than the chosen one is swapped out straight away.
+--   "refill": a multi-slot railgun loader. The shells in it stay; the choice is what a bot loads when the loader has
+--             no usable shell left (the game only reloads then, one shell per trip).
+--   "multi":  any other multi-slot loader; left alone.
+-- A loader is a railgun loader when it carries the tag railgunammosource (the caller reads it); every other vanilla
+-- loader has one slot.
+M.LOADER_SINGLE = "single"
+M.LOADER_REFILL = "refill"
+M.LOADER_MULTI = "multi"
+
+function M.loader_mode(loader_capacity, is_railgun_loader)
+    if type(loader_capacity) ~= "number" or loader_capacity < 1 then
+        return nil
+    end
+    if loader_capacity == 1 then
+        return M.LOADER_SINGLE
+    end
+    if is_railgun_loader == true then
+        return M.LOADER_REFILL
+    end
+    return M.LOADER_MULTI
+end
+
+-- S1: does the mod act on a loader of this mode? ("multi" loaders are left alone.)
+function M.is_loader_mode_acted_on(mode)
+    return mode == M.LOADER_SINGLE or mode == M.LOADER_REFILL
+end
+
+-- Behaviour 3 and S1 (pre-search check): wanted set, and
+--   single: no usable contained item of the wanted identifier;
+--   refill: no usable contained item at all (a loader that still holds shells waits for its next reload);
+--   multi:  never.
+-- loader_mode is optional: without it a loader with more than one slot counts as "multi".
+function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil then
         return false, "no_want"
@@ -172,8 +236,15 @@ function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
     if type(loader_capacity) ~= "number" or loader_capacity < 1 then
         return false, "invalid_capacity"
     end
-    if loader_capacity > 1 then
+    local mode = loader_mode or M.loader_mode(loader_capacity, false)
+    if mode == M.LOADER_MULTI then
         return false, "multi_slot"
+    end
+    if mode == M.LOADER_REFILL then
+        if M.first_usable_item(contained_items) ~= nil then
+            return false, "loader_has_shells"
+        end
+        return true, "mismatch"
     end
     if M.has_wanted_loaded(wanted, contained_items) then
         return false, "already_loaded"
@@ -264,8 +335,8 @@ function M.choose_candidate(candidates, wanted_id, loader_x, loader_y)
 end
 
 -- Behaviour 3: full needs-swap decision (pure logic).
-function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate)
-    local mismatched, reason = M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
+function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate, loader_mode)
+    local mismatched, reason = M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
     if not mismatched then
         return false, reason
     end
@@ -364,6 +435,7 @@ function M.set_cached_decision(state, turret_id, bot_id, now, decision)
         loader_item = decision.loader_item,
         loader_container = decision.loader_container,
         loader_ids = decision.loader_ids,
+        watch_container = decision.watch_container,
     }
 end
 
@@ -767,16 +839,26 @@ function M.count_ammo_aboard(boxes)
 end
 
 function M.format_list_entry(entry)
+    local is_refill = entry.loader_mode == M.LOADER_REFILL
     local loader_text
     if entry.loader_name == nil then
         loader_text = "none"
+    elseif is_refill then
+        loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", choice loads at the next reload)"
     elseif type(entry.capacity) == "number" and entry.capacity > 1 then
         loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", multi-slot: not yet)"
     else
         loader_text = entry.loader_name
     end
     local loaded_text
-    if entry.loaded_id == nil then
+    if is_refill then
+        -- A six-slot loader holds several shells: list every type with its count, first to fire first.
+        local parts = {}
+        for i, group in ipairs(M.group_loaded_items(entry.contained)) do
+            parts[i] = group.identifier .. " x" .. tostring(group.count)
+        end
+        loaded_text = #parts > 0 and table.concat(parts, ", ") or "empty"
+    elseif entry.loaded_id == nil then
         loaded_text = "empty"
     else
         local cond = type(entry.loaded_condition) == "number"

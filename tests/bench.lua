@@ -4,7 +4,8 @@
 -- Loads the mod through strict game/GUI stubs on a 3,800-item, 15-turret submarine and prints ms for:
 -- idle think, first scan (scan steps and draw steps apart), steady pass (scan steps and draw steps apart),
 -- opening the panel with data (worst single think + thinks), a click that shows Send on row 3,
--- building one row, an in-place update of all rows, Send, a gunner decision, and a second of one gunner.
+-- building one row, an in-place update of all rows, Send, a gunner decision, a second of one gunner, and the same two
+-- for a refill gunner (the six-slot railgun loader, S1 and S2).
 -- Not part of tests/run_tests.lua.
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
@@ -311,7 +312,8 @@ local function make_box(pid, cond, x)
     })
 end
 
-local function make_loader(name, pid, cap, accept_tag, x, contained)
+local shell_count_reads = 0
+local function make_loader(name, pid, cap, accept_tag, x, contained, tags)
     local cont = { Capacity = cap }
     cont.CanBeContained = function(item_or_prefab)
         if item_or_prefab == nil then return false end
@@ -320,8 +322,20 @@ local function make_loader(name, pid, cap, accept_tag, x, contained)
         return false
     end
     local loader = make_item({
-        name = name, prefab_id = pid, tags = { "turretammosource" },
+        name = name, prefab_id = pid, tags = tags or { "turretammosource" },
         components = { ItemContainer = cont }, contained = contained or {}, x = x,
+    })
+    -- The game keeps the number of usable items in a container; the mod reads it each frame for a watched loader (S2).
+    setmetatable(cont, {
+        __index = function(_, key)
+            if key ~= "ContainedNonBrokenItemCount" then return nil end
+            shell_count_reads = shell_count_reads + 1
+            local usable = 0
+            for _, held in ipairs(loader.ContainedItems) do
+                if held.Condition > 0 then usable = usable + 1 end
+            end
+            return usable
+        end,
     })
     for _, b in ipairs(contained or {}) do b.Container = loader end
     return loader, cont
@@ -404,9 +418,14 @@ for i = 12, 13 do
     local l = push_item(make_loader("Pulse Laser Loader", "pulselaserloader", 1, "pulselaserammo", i * 10, { b }))
     push_item(make_turret("Pulse Laser", "pulselaser", { l }))
 end
+-- The six-slot railgun loader carries the tags of the game's own (the mod acts on it as a refill loader, S1).
 local rail_b = push_item(make_box("railgunshell", 100, 140))
-local rail_l = push_item(make_loader("Railgun Loader", "railgunloadersmall", 6, "railgunammo", 140, { rail_b }))
-push_item(make_turret("Railgun", "railgun", { rail_l }))
+local rail_l = push_item(make_loader(
+    "Railgun Loader", "railgunloadersmall", 6, "railgunammo", 140, { rail_b },
+    { "railgunequipment", "railgunammosource", "turretammosource", "railgunammoloader" }
+))
+local rail_turret, rail_comp = make_turret("Railgun", "railgun", { rail_l })
+push_item(rail_turret)
 push_item(make_turret("Turret Hardpoint", "turrethardpoint", {}))
 
 -- Free ammo boxes aboard.
@@ -931,6 +950,48 @@ for _ = 1, FRAME_SECONDS * 60 do
 end
 local gunner_second_ms = (os.clock() - frames_t0) * 1000 / FRAME_SECONDS
 
+-- 10. A refill gun (S1): the six-slot railgun loader holds a shell and the gun has a choice. The full check, with the
+-- decision cache reset outside the timed region like in 8.
+local REFILL_ITERS = 200
+local refill_total_ms = 0
+for _ = 1, REFILL_ITERS do
+    TurretAmmoOrders.set(14, "nuclearshell", { turret_id = rail_turret.ID })
+    local pt = {
+        character = bot_alice,
+        objective = {
+            SubObjectives = { { _busy = true } },
+            objectiveManager = bot_alice.AIController.ObjectiveManager,
+            AddSubObjective = function() end,
+        },
+        PreventExecution = false,
+    }
+    local t0 = os.clock()
+    crew_patch(rail_comp, pt)
+    refill_total_ms = refill_total_ms + (os.clock() - t0) * 1000
+end
+local refill_ms = refill_total_ms / REFILL_ITERS
+
+-- 11. The same refill gun at 60 frames a second under one order: between its 4 checks a second the loader is watched,
+-- so the shell count is read every frame (S2). The count of reads proves the watch was armed.
+local refill_frame_pt = {
+    character = bot_alice,
+    objective = {
+        SubObjectives = { { _busy = true } },
+        objectiveManager = bot_alice.AIController.ObjectiveManager,
+        AddSubObjective = function() end,
+    },
+    PreventExecution = false,
+}
+shell_count_reads = 0
+local refill_frames_t0 = os.clock()
+for _ = 1, FRAME_SECONDS * 60 do
+    clock = clock + 1 / 60
+    crew_patch(rail_comp, refill_frame_pt)
+end
+local refill_second_ms = (os.clock() - refill_frames_t0) * 1000 / FRAME_SECONDS
+local refill_count_reads = shell_count_reads
+assert(refill_count_reads >= FRAME_SECONDS * 60 * 0.8, "the refill loader was not watched between checks")
+
 assert(select(2, TurretAmmoOrders.status_data()).mode == "active", "swap logic was disabled during the benchmark")
 
 -- Close panel cleanly and print results.
@@ -957,3 +1018,6 @@ print(string.format("  in-place update all rows:   %.3f ms", inplace_all_rows_ms
 print(string.format("  Send:                       %.3f ms", send_ms))
 print(string.format("  gunner decision:            %.4f ms", gunner_ms))
 print(string.format("  one gunner, per second:     %.3f ms", gunner_second_ms))
+print(string.format("  refill gunner decision:     %.4f ms", refill_ms))
+print(string.format("  one refill gunner, per second: %.3f ms (%d shell count reads in %d s)",
+    refill_second_ms, refill_count_reads, FRAME_SECONDS))

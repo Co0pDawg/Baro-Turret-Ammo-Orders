@@ -13,6 +13,11 @@ M.NO_LOADERS_TEXT = "No turrets with an ammo loader on the main submarine."
 M.NO_TURRETS_TEXT = "No turrets found on main submarine."
 M.STATUS_NO_CHOICE = "No choice: bots reload as usual"
 M.CHOSEN_TOOLTIP_SUFFIX = "Click again to clear"
+-- S1: a refill loader (multi-slot railgun) keeps the shells it holds; the choice is loaded at its next reload.
+M.NEXT_RELOAD_PREFIX = "Next reload: "
+M.NEXT_RELOAD_NONE_ABOARD = " (none aboard)"
+M.CHOSEN_REFILL_TOOLTIP = "Loaded at the next reload"
+M.IN_LOADER_TOOLTIP = " in the loader"
 
 local function non_empty(value)
     return type(value) == "string" and value ~= ""
@@ -34,6 +39,19 @@ function M.has_usable_loader(entry)
         and entry.loader_name ~= nil
         and type(entry.capacity) == "number"
         and entry.capacity >= 1
+end
+
+-- S1: how the entry's loader takes the chosen ammo ("single", "refill" or "multi"), nil without a usable loader. An
+-- entry without loader_mode is read from its capacity: more than one slot counts as "multi".
+function M.get_loader_mode(entry)
+    if not M.has_usable_loader(entry) then
+        return nil
+    end
+    local mode = entry.loader_mode
+    if mode == logic.LOADER_SINGLE or mode == logic.LOADER_REFILL or mode == logic.LOADER_MULTI then
+        return mode
+    end
+    return logic.loader_mode(entry.capacity, false)
 end
 
 -- M3: who mans the turret (bot name, "You / a player", or "Unmanned") and kind ("bot"|"player"|"unmanned").
@@ -173,12 +191,16 @@ local function resolve_ammo_name(entry, target_id)
     return target_id
 end
 
--- M4, M6, M7: tiles for a single-slot loader = types aboard + chosen type + loaded type (even at x0 spare),
--- ordered by display name then identifier. Multi-slot and no-loader entries return {}.
+-- M4, M6, M7: tiles for a loader = types aboard + chosen type + loaded type (even at x0 spare), ordered by display
+-- name then identifier. S1: a refill loader has a loaded type for each type among its shells (the count on a tile
+-- stays the spare boxes outside every loader; its tooltip says how many are in this one). Other multi-slot and
+-- no-loader entries return {}.
 function M.build_tiles(entry)
-    if type(entry) ~= "table" or entry.loader_name == nil or entry.capacity ~= 1 then
+    local mode = M.get_loader_mode(entry)
+    if not logic.is_loader_mode_acted_on(mode) then
         return {}
     end
+    local is_refill = mode == logic.LOADER_REFILL
     local by_id = {}
     if type(entry.aboard) == "table" then
         for _, item in ipairs(entry.aboard) do
@@ -203,13 +225,29 @@ function M.build_tiles(entry)
             count = 0,
         }
     end
-    local loaded_id, loaded_name, loaded_pct = resolve_active_loaded(entry)
-    if loaded_id ~= nil and by_id[loaded_id] == nil then
-        by_id[loaded_id] = {
-            identifier = loaded_id,
-            name = loaded_name,
-            count = 0,
-        }
+    local loaded_id, loaded_pct = nil, 0
+    local in_loader = {}
+    if is_refill then
+        for _, group in ipairs(logic.group_loaded_items(entry.contained)) do
+            in_loader[group.identifier] = group
+            if by_id[group.identifier] == nil then
+                by_id[group.identifier] = {
+                    identifier = group.identifier,
+                    name = non_empty(group.name) and group.name or group.identifier,
+                    count = 0,
+                }
+            end
+        end
+    else
+        local loaded_name
+        loaded_id, loaded_name, loaded_pct = resolve_active_loaded(entry)
+        if loaded_id ~= nil and by_id[loaded_id] == nil then
+            by_id[loaded_id] = {
+                identifier = loaded_id,
+                name = loaded_name,
+                count = 0,
+            }
+        end
     end
     local list = {}
     local count = 0
@@ -229,9 +267,28 @@ function M.build_tiles(entry)
     for i = 1, count do
         local item = list[i]
         local is_chosen = (wanted ~= nil and item.identifier == wanted)
-        local is_loaded = (loaded_id ~= nil and item.identifier == loaded_id)
+        local held = in_loader[item.identifier]
+        local is_loaded, tile_pct, held_count
+        if is_refill then
+            is_loaded = held ~= nil
+            tile_pct = is_loaded and clamp(held.condition_pct, 0, 100) or 0
+            held_count = is_loaded and held.count or 0
+        else
+            is_loaded = (loaded_id ~= nil and item.identifier == loaded_id)
+            tile_pct = is_loaded and loaded_pct or 0
+            held_count = is_loaded and 1 or 0
+        end
         local is_dimmed = (item.count == 0 and not is_loaded)
-        local tooltip = is_chosen and (item.name .. "\n" .. M.CHOSEN_TOOLTIP_SUFFIX) or item.name
+        local tooltip = item.name
+        if is_refill and held_count > 0 then
+            tooltip = tooltip .. "\n" .. tostring(held_count) .. M.IN_LOADER_TOOLTIP
+        end
+        if is_chosen then
+            if is_refill then
+                tooltip = tooltip .. "\n" .. M.CHOSEN_REFILL_TOOLTIP
+            end
+            tooltip = tooltip .. "\n" .. M.CHOSEN_TOOLTIP_SUFFIX
+        end
         tiles[i] = {
             identifier = item.identifier,
             name = item.name,
@@ -239,7 +296,8 @@ function M.build_tiles(entry)
             count_text = "x" .. tostring(item.count),
             is_chosen = is_chosen,
             is_loaded = is_loaded,
-            loaded_pct = is_loaded and loaded_pct or 0,
+            loaded_pct = tile_pct,
+            loaded_count = held_count,
             is_dimmed = is_dimmed,
             tooltip = tooltip,
         }
@@ -247,10 +305,12 @@ function M.build_tiles(entry)
     return tiles
 end
 
--- U4 & M8: Send is offered for a single-slot turret with no bot gunner, a chosen type not currently held by
--- its loader, and at least one spare box of that type aboard.
+-- U4 & M8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
+-- its loader, and at least one spare box of that type aboard. S1: a refill loader takes a bot only while it has no
+-- usable shell, because the choice is loaded at the next reload and not before.
 function M.is_send_offered(entry, manned_kind)
-    if type(entry) ~= "table" or entry.loader_name == nil or entry.capacity ~= 1 then
+    local mode = M.get_loader_mode(entry)
+    if not logic.is_loader_mode_acted_on(mode) then
         return false
     end
     if manned_kind == "bot" then
@@ -260,10 +320,35 @@ function M.is_send_offered(entry, manned_kind)
     if wanted == nil then
         return false
     end
-    if logic.has_wanted_loaded(wanted, entry.contained or {}) then
+    if mode == logic.LOADER_REFILL then
+        if logic.first_usable_item(entry.contained) ~= nil then
+            return false
+        end
+    elseif logic.has_wanted_loaded(wanted, entry.contained or {}) then
         return false
     end
     return spare_count_for(entry, wanted) > 0
+end
+
+-- S1: the status of a refill loader whose gun has a choice and no swap or back-off going on.
+local function format_refill_status(entry, wanted, ammo_name, manned_text, manned_kind)
+    local spare = spare_count_for(entry, wanted)
+    if logic.first_usable_item(entry.contained) ~= nil then
+        if spare > 0 then
+            return M.NEXT_RELOAD_PREFIX .. ammo_name, "green"
+        end
+        if logic.has_wanted_loaded(wanted, entry.contained) then
+            return "Ready: " .. ammo_name, "green"
+        end
+        return M.NEXT_RELOAD_PREFIX .. ammo_name .. M.NEXT_RELOAD_NONE_ABOARD, "red"
+    end
+    if spare <= 0 then
+        return "None left: " .. ammo_name, "red"
+    end
+    if manned_kind == "bot" then
+        return "Waiting for " .. tostring(manned_text or "bot"), "orange"
+    end
+    return "Send a bot: " .. ammo_name, "orange"
 end
 
 -- M1 & M8: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
@@ -271,20 +356,25 @@ function M.format_status(entry, manned_text, manned_kind)
     if not M.has_usable_loader(entry) then
         return "", "grey"
     end
-    if entry.capacity > 1 then
+    local mode = M.get_loader_mode(entry)
+    if mode == logic.LOADER_MULTI then
         return M.MULTI_SLOT_TEXT, "grey"
     end
     local wanted = logic.normalize_identifier(entry.wanted)
     if wanted == nil then
         return M.STATUS_NO_CHOICE, "grey"
     end
+    local is_refill = mode == logic.LOADER_REFILL
     local ammo_name = resolve_ammo_name(entry, wanted)
     if non_empty(entry.pending_bot) then
-        return entry.pending_bot .. " is swapping to " .. ammo_name, "orange"
+        return entry.pending_bot .. (is_refill and " is loading " or " is swapping to ") .. ammo_name, "orange"
     end
     if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
         local secs = math.max(1, math.ceil(entry.backoff_seconds))
         return string.format("Retrying in %d s", secs), "orange"
+    end
+    if is_refill then
+        return format_refill_status(entry, wanted, ammo_name, manned_text, manned_kind)
     end
     if logic.has_wanted_loaded(wanted, entry.contained or {}) then
         return "Ready: " .. ammo_name, "green"
@@ -307,8 +397,9 @@ function M.build_row(entry, sorted_bots, display_name)
     local name_tooltip = "console index " .. tostring(index or 0)
     local crew_text, manned_kind = M.format_manned(entry.manned_by)
     local wanted = logic.normalize_identifier(entry.wanted)
-    local is_multi_slot = entry.loader_name ~= nil and type(entry.capacity) == "number" and entry.capacity > 1
-    local show_tiles = entry.loader_name ~= nil and entry.capacity == 1
+    local loader_mode = M.get_loader_mode(entry)
+    local is_multi_slot = loader_mode == logic.LOADER_MULTI
+    local show_tiles = logic.is_loader_mode_acted_on(loader_mode)
     local tiles = M.build_tiles(entry)
     local tile_layout = M.compute_tile_layout(#tiles)
     local status_text, status_color = M.format_status(entry, crew_text, manned_kind)
@@ -330,6 +421,7 @@ function M.build_row(entry, sorted_bots, display_name)
         crew_text = crew_text,
         manned_kind = manned_kind,
         wanted = wanted,
+        loader_mode = loader_mode,
         is_multi_slot = is_multi_slot,
         show_tiles = show_tiles,
         tiles = tiles,
