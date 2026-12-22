@@ -11534,15 +11534,20 @@ end)()
     -- R2: the gun has another loader when the order is given again (the bot ignores the first one now). A swap built
     -- for a single-slot loader is not carried into a railgun loader, where the game may take a shell out to make
     -- room, and one built for a railgun loader is not carried into a single-slot loader, which it could not make room
-    -- in: it is released with no back-off, and the gun's next check starts from the loader it has now.
+    -- in, nor into a loader the mod does not act on: it is released with no back-off, and the gun's next check starts
+    -- from the loader it has now.
     for _, case in ipairs({
         { label = "a single-slot loader first, then a railgun loader", single_first = true },
         { label = "a railgun loader first, then a single-slot loader", single_first = false },
+        {
+            label = "a single-slot loader first, then a loader the mod leaves alone", single_first = true,
+            other = { capacity = 3, loader_tags = { "turretammosource" } },
+        },
     }) do
         start()
         cabinet = new_cabinet()
         local held_shell = shell("railgunshell")
-        gun = new_gun("Railgun", case.single_first and { held_shell } or {})
+        gun = new_gun("Railgun", case.single_first and { held_shell } or {}, case.other)
         local side_loader, side_container = make_loader(
             new_id(), "Side Loader", "pulselaserloader", { "turretammosource" }, 1, "railgunammo", r_sub, 10, 0, {}
         )
