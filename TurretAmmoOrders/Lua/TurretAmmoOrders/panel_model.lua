@@ -297,7 +297,6 @@ function M.build_tiles(entry)
             is_chosen = is_chosen,
             is_loaded = is_loaded,
             loaded_pct = tile_pct,
-            loaded_count = held_count,
             is_dimmed = is_dimmed,
             tooltip = tooltip,
         }

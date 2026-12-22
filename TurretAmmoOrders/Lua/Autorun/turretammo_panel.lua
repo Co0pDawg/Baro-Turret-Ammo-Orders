@@ -845,7 +845,8 @@ local function populate_row_frame(row_frame, row)
     crew_tb.CanBeFocused = false
     crew_tb.OverflowClip = true
 
-    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for multi-slot).
+    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for a multi-slot loader the mod leaves
+    -- alone).
     local tile_row = nil
     local ammo_widgets = {}
     local ammo_widget_count = 0
@@ -881,7 +882,7 @@ local function populate_row_frame(row_frame, row)
             none_tb.OverflowClip = true
         end
     else
-        -- Multi-slot row: keep middle column as blank spacer (no icons, M1).
+        -- Row for a multi-slot loader the mod leaves alone (not a railgun loader): blank spacer, no icons (M1).
         local spacer = GUI.Frame(
             GUI.RectTransform(Vector2(0.49, 1.0), row_layout.RectTransform),
             nil,

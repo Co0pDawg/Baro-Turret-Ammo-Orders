@@ -130,18 +130,27 @@ local function log_event(t, kind, message)
     logic.record_event(state, t, kind, message)
 end
 
+-- Named readers, so a call allocates no closure (the gun's hook reads these flags while a refill swap is pending).
+local function read_abandon_flag(obj)
+    return obj.Abandon
+end
+
+local function read_completed_flag(obj)
+    return obj.IsCompleted
+end
+
 local function read_objective_flags(obj)
     if obj == nil then
         return false, false
     end
     local completed = false
     local abandoned = false
-    local ok_a, a = pcall(function() return obj.Abandon end)
+    local ok_a, a = pcall(read_abandon_flag, obj)
     if ok_a and a == true then
         abandoned = true
     end
     if not abandoned then
-        local ok_c, c = pcall(function() return obj.IsCompleted end)
+        local ok_c, c = pcall(read_completed_flag, obj)
         if ok_c and c == true then
             completed = true
         end
@@ -150,6 +159,21 @@ local function read_objective_flags(obj)
 end
 
 local is_parent_replaced -- set below, next to is_parent_current
+
+-- Takes a swap out of the pending table. A swap into a refill loader that ends somewhere other than the gun's own
+-- check (a poll of the think hook, the panel or a console command settled or released it) leaves the loader unwatched
+-- until the gun's next scheduled check, which can be 0.25 s away: the shell that was put in may be fired by then, and
+-- the game reloads in the frame the loader runs dry. So the gun is looked at in its next call (is_gunner_check_due).
+-- Before its first call there is no check record and the first call is a check anyway.
+local function clear_pending(turret_id, entry)
+    logic.clear_pending_swap(state, turret_id)
+    if entry ~= nil and entry.is_refill == true then
+        local last = gunner_checks[turret_id]
+        if last ~= nil then
+            last.recheck = true
+        end
+    end
+end
 
 local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude_box)
     local entry = state.pending[turret_id]
@@ -166,7 +190,7 @@ local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude
             end)
         end
     end
-    logic.clear_pending_swap(state, turret_id)
+    clear_pending(turret_id, entry)
     logic.invalidate_cache(state, turret_id)
     if exclude_box == true and entry.box_id ~= nil then
         logic.exclude_box(state, turret_id, entry.box_id, t, logic.BOX_EXCLUSION_SECONDS)
@@ -1253,7 +1277,7 @@ local function carry_over_swap(entry, turret_id, objective, t)
     end
     local contained = read_contained_descriptors(loader_item)
     local store_removed = logic.has_usable_item_to_store(contained)
-    local remove_existing = logic.may_remove_existing(entry.is_refill, contained, loader_container.Capacity)
+    local remove_existing = logic.may_remove_existing(entry.is_refill)
     local ok, move_obj = pcall(
         new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil,
         remove_existing
@@ -1311,14 +1335,14 @@ local function poll_turret_pending(turret_id, t)
         entry, t, loader_has_wanted, obj_completed, obj_abandoned, attached, bot_alive, loader_refilled
     )
     if outcome == "completed" then
-        logic.clear_pending_swap(state, turret_id)
+        clear_pending(turret_id, entry)
         logic.invalidate_cache(state, turret_id)
         log_event(t, "completed", string.format(
             "swap completed: %s (#%s) loaded %s",
             tostring(entry.turret_name), tostring(turret_id), tostring(entry.wanted)
         ))
     elseif outcome == "completed_lost" then
-        logic.clear_pending_swap(state, turret_id)
+        clear_pending(turret_id, entry)
         logic.invalidate_cache(state, turret_id)
         log_event(t, "completed", string.format(
             "swap completed, box no longer loaded: %s (#%s) wanted %s",
@@ -1433,6 +1457,17 @@ local function read_shell_count(container)
     return container.ContainedNonBrokenItemCount
 end
 
+-- S2: the usable shells of a loader by the game's own count, or nil when it cannot be read (reported, at most once per
+-- ERROR_INTERVAL).
+local function read_usable_count(container)
+    local ok, count = pcall(read_shell_count, container)
+    if ok and type(count) == "number" then
+        return count
+    end
+    report_error("shell count", ok and "not a number" or count, false)
+    return nil
+end
+
 -- S2: the loader to watch after a check: the refill loader of the decision while it holds a usable shell right now
 -- (read live, since the decision may be up to 5 s old), else nil. The second value is true when the count could not
 -- be read: nothing is watched then, and the caller drops the decision, so each of the 4 checks a second looks at the
@@ -1441,12 +1476,18 @@ local function get_loader_to_watch(container)
     if container == nil then
         return nil, false
     end
-    local ok, count = pcall(read_shell_count, container)
-    if not ok or type(count) ~= "number" then
-        report_error("shell count", ok and "not a number" or count, false)
+    local count = read_usable_count(container)
+    if count == nil then
         return nil, true
     end
     return count > 0 and container or nil, false
+end
+
+-- S3: is the published count of the boxes aboard missing, dated in the future (the clock went back), or older than
+-- max_age?
+local function is_pool_older_than(pub, wall_now, max_age)
+    return pub == nil or type(pub.completed_at) ~= "number" or wall_now < pub.completed_at
+        or (wall_now - pub.completed_at) > max_age
 end
 
 -- S3: while a refill loader still holds shells, asks for a new count of the boxes aboard once the last one is
@@ -1462,9 +1503,7 @@ local function keep_refill_pool_fresh(turret_item)
     if is_core_scan_in_fallback(wall_now) then
         return
     end
-    local pub = scan.get_published(panel_scan, main_sub_id)
-    if pub == nil or type(pub.completed_at) ~= "number" or wall_now < pub.completed_at
-        or (wall_now - pub.completed_at) > REFILL_POOL_REFRESH_AGE then
+    if is_pool_older_than(scan.get_published(panel_scan, main_sub_id), wall_now, REFILL_POOL_REFRESH_AGE) then
         gunner_scan_requested = true
         scan.request_pass(panel_scan)
     end
@@ -1528,14 +1567,12 @@ local function evaluate_turret(turret_item, character, t)
             -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate unless core scan failed (L1).
             -- S3: a refill loader makes do with an older count of the boxes aboard than a single-slot one.
             local pub = scan.get_published(panel_scan, main_sub_id)
-            if pub == nil or type(pub.completed_at) ~= "number"
-                or wall_now < pub.completed_at
-                or (wall_now - pub.completed_at) > (is_refill and REFILL_POOL_MAX_AGE or GUNNER_SCAN_MAX_AGE) then
+            if is_pool_older_than(pub, wall_now, is_refill and REFILL_POOL_MAX_AGE or GUNNER_SCAN_MAX_AGE) then
                 gunner_scan_requested = true
                 scan.request_pass(panel_scan)
                 return { needs = false, reason = "searching" }
             end
-            if is_refill and (wall_now - pub.completed_at) > REFILL_POOL_REFRESH_AGE then
+            if is_refill and is_pool_older_than(pub, wall_now, REFILL_POOL_REFRESH_AGE) then
                 gunner_scan_requested = true
                 scan.request_pass(panel_scan)
             end
@@ -1651,13 +1688,18 @@ local function follow_new_order(character, objective, turret_id, t)
     return false
 end
 
--- R3: has the bot's move into a refill loader finished? The bot is back at the gun then and may fire the shell it just
--- put in, and the loader has to be watched again before that (the game reloads in the frame the loader runs dry), so
--- such a swap is settled in the first call of the gun's hook after the move, not at the next 1 s poll. Swaps into
--- single-slot loaders keep the poll: nothing there depends on the frame.
-local function has_finished_refill_swap(turret_id)
+-- Has the bot's move into a refill loader ended, with the shell put in (completed) or without (abandoned: the put
+-- failed because the loader filled meanwhile, the box was gone, ...)? The bot is back at the gun then and may fire the
+-- shell that got in, and the loader has to be watched again before that (the game reloads in the frame the loader runs
+-- dry), so such a swap is settled in the first call of the gun's hook after the move, not at the next 1 s poll. Swaps
+-- into single-slot loaders keep the poll: nothing there depends on the frame.
+local function has_ended_refill_swap(turret_id)
     local entry = state.pending[turret_id]
-    return entry ~= nil and entry.is_refill == true and (read_objective_flags(entry.objective))
+    if entry == nil or entry.is_refill ~= true then
+        return false
+    end
+    local completed, abandoned = read_objective_flags(entry.objective)
+    return completed or abandoned
 end
 
 -- Behaviour 5: Before Turret.CrewAIOperate.
@@ -1689,7 +1731,7 @@ local function before_crew_ai_operate_body(instance, ptable)
         ptable.PreventExecution = true
         return false
     end
-    if has_finished_refill_swap(turret_id) then
+    if has_ended_refill_swap(turret_id) then
         poll_turret_pending(turret_id, t)
     end
     if logic.has_pending_swap(state, turret_id) then
@@ -1700,9 +1742,11 @@ local function before_crew_ai_operate_body(instance, ptable)
     end
     local decision = evaluate_turret(turret_item, character, t)
     -- S2: a refill loader that holds shells is watched from now on (and one that does not, or whose gun lost its
-    -- choice, is not), so the next full check runs the moment the loader has none left.
+    -- choice, is not), so the next full check runs the moment the loader has none left. This call is also the check
+    -- that a swap which ended in it, or since the last one, asked for (clear_pending).
     local checks = gunner_checks[turret_id]
     if checks ~= nil then
+        checks.recheck = nil
         local is_unreadable
         checks.watch, is_unreadable = get_loader_to_watch(decision.watch_container)
         if is_unreadable then
@@ -1710,6 +1754,12 @@ local function before_crew_ai_operate_body(instance, ptable)
         end
     end
     if not decision.needs then
+        return
+    end
+    -- S1: the game's own count says the loader holds a usable shell, whatever its contents read as (a failed read shows
+    -- as an empty loader): that shell stays, and the choice waits for the next reload.
+    if checks ~= nil and checks.watch ~= nil then
+        logic.invalidate_cache(state, turret_id)
         return
     end
     -- S1: the game's own reload is in this objective already (the loader ran dry before it was watched, or the count
@@ -1737,7 +1787,7 @@ local function before_crew_ai_operate_body(instance, ptable)
     local ok_obj, move_obj = pcall(
         new_move_item_objective,
         character, decision.box, objective.objectiveManager, loader_container, store_removed, nil,
-        logic.may_remove_existing(is_refill, contained, loader_container.Capacity)
+        logic.may_remove_existing(is_refill)
     )
     if not ok_obj then
         logic.invalidate_cache(state, turret_id)
@@ -1765,10 +1815,9 @@ end
 -- (a bot is on its way with a shell, or none is aboard) costs one extra check and no more, until a later check finds
 -- shells again.
 local function has_watched_loader_run_dry(last, turret_id)
-    local ok, count = pcall(read_shell_count, last.watch)
-    if not ok or type(count) ~= "number" then
+    local count = read_usable_count(last.watch)
+    if count == nil then
         last.watch = nil
-        report_error("shell count", ok and "not a number" or count, false)
         logic.invalidate_cache(state, turret_id)
         return false
     end
@@ -1782,8 +1831,9 @@ end
 -- The game calls CrewAIOperate every frame for every gunner, and each full check leaves about 35 KB for the garbage
 -- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5), gets
 -- another ammo choice (api_set), or (S2) its refill loader runs dry: the game reloads in the frame it sees that, with
--- its own choice, so the check has to come first. (R3) The move of a swap into a refill loader has finished: the swap
--- is settled and the loader watched again before the gun can fire the shell that was just put in.
+-- its own choice, so the check has to come first. The same goes for a swap into a refill loader that has ended: its
+-- move is over (has_ended_refill_swap) or something else settled or released it (clear_pending), so the swap is
+-- settled and the loader watched again before the gun can fire the shell that was just put in.
 local function is_gunner_check_due(instance, ptable)
     local turret_item = instance ~= nil and instance.Item or nil
     if turret_item == nil or ptable == nil then
@@ -1795,21 +1845,21 @@ local function is_gunner_check_due(instance, ptable)
         gunner_checks[turret_id] = { at = wall, objective = objective }
         return true
     end
-    local due = last.objective ~= objective or wall < last.at or wall - last.at >= GUNNER_CHECK_INTERVAL
+    local due = last.recheck == true or last.objective ~= objective or wall < last.at
+        or wall - last.at >= GUNNER_CHECK_INTERVAL
     -- A watched loader is read on every call, also on the frame of a scheduled check: the decision from the last look
     -- may still say the loader holds shells, and it must not be used for a loader that has just run dry.
     if last.watch ~= nil and has_watched_loader_run_dry(last, turret_id) then
         logic.invalidate_cache(state, turret_id)
         due = true
     end
-    -- R3: a finished swap into a refill loader is settled in the first call after the move (the check comes with it).
-    if not due and has_finished_refill_swap(turret_id) then
+    if not due and has_ended_refill_swap(turret_id) then
         due = true
     end
     if not due then
         return false
     end
-    last.at, last.objective = wall, objective
+    last.at, last.objective, last.recheck = wall, objective, nil
     return true
 end
 
@@ -2625,6 +2675,10 @@ local function api_send_body(bot_query, index, opts)
             return false, "no swap needed for [" .. tostring(display_index) .. "]: its loader still holds shells, and "
                 .. wanted .. " is loaded when it has none left"
         end
+        if reason == "loader_full" then
+            return false, "no swap needed for [" .. tostring(display_index) .. "]: its loader is full of unusable "
+                .. "shells, which the game takes out when it reloads"
+        end
         return false, "no swap needed for [" .. tostring(display_index) .. "] (" .. tostring(reason) .. ")"
     end
     local loader_ids
@@ -2662,7 +2716,7 @@ local function api_send_body(bot_query, index, opts)
     local store_removed = logic.has_usable_item_to_store(contained)
     local ok_obj, move_obj = pcall(
         new_move_item_objective, bot, box, obj_mgr, loader_container, store_removed, SEND_BASE_PRIORITY,
-        logic.may_remove_existing(loader_mode == logic.LOADER_REFILL, contained, loader_container.Capacity)
+        logic.may_remove_existing(loader_mode == logic.LOADER_REFILL)
     )
     if not ok_obj then
         return false, "could not build swap objective: " .. tostring(move_obj)

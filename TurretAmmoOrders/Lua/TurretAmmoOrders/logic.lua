@@ -149,16 +149,12 @@ function M.has_usable_item_to_store(contained_items)
     return M.first_usable_item(contained_items) ~= nil
 end
 
--- S1 (R2): may the game take an item out of the loader to make room for the box it is brought? Always for a loader
--- whose box is swapped out, as before. Never for a refill loader that has room: it holds no usable shell when its
--- swap starts, and a shell that gets in on the way (the game's reload, a player, another order) stays, so the one thing
--- that needs room made is a loader already full of unusable items.
-function M.may_remove_existing(is_refill, contained_items, loader_capacity)
-    if is_refill ~= true then
-        return true
-    end
-    local held = type(contained_items) == "table" and #contained_items or 0
-    return type(loader_capacity) == "number" and held >= loader_capacity
+-- S1: may the game take an item out of the loader to make room for the box it is brought? Always for a loader whose
+-- box is swapped out, as before. Never for a refill loader: it holds no usable shell when its swap starts, and a shell
+-- that gets in on the way (the game's reload, a player, another order) has to stay. The game takes an item out
+-- without asking which, so a loader with no free slot gets no swap at all (M.is_loader_mismatched).
+function M.may_remove_existing(is_refill)
+    return is_refill ~= true
 end
 
 function M.has_wanted_loaded(wanted_id, contained_items)
@@ -237,7 +233,9 @@ end
 
 -- Behaviour 3 and S1 (pre-search check): wanted set, and
 --   single: no usable contained item of the wanted identifier;
---   refill: no usable contained item at all (a loader that still holds shells waits for its next reload);
+--   refill: no usable contained item at all (a loader that still holds shells waits for its next reload), and a free
+--           slot (nothing is taken out of it: one that is full of unusable items is left to the game's own reload,
+--           which clears them first);
 --   multi:  never.
 -- loader_mode is optional: without it a loader with more than one slot counts as "multi".
 function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
@@ -255,6 +253,9 @@ function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loa
     if mode == M.LOADER_REFILL then
         if M.first_usable_item(contained_items) ~= nil then
             return false, "loader_has_shells"
+        end
+        if type(contained_items) == "table" and #contained_items >= loader_capacity then
+            return false, "loader_full"
         end
         return true, "mismatch"
     end
