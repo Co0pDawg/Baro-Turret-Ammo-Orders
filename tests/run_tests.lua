@@ -11531,6 +11531,60 @@ end)()
     rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
     round_end_hook()
 
+    -- R2: the gun has another loader when the order is given again (the bot ignores the first one now). A swap built
+    -- for a single-slot loader is not carried into a railgun loader, where the game may take a shell out to make
+    -- room, and one built for a railgun loader is not carried into a single-slot loader, which it could not make room
+    -- in: it is released with no back-off, and the gun's next check starts from the loader it has now.
+    for _, case in ipairs({
+        { label = "a single-slot loader first, then a railgun loader", single_first = true },
+        { label = "a railgun loader first, then a single-slot loader", single_first = false },
+    }) do
+        start()
+        cabinet = new_cabinet()
+        local held_shell = shell("railgunshell")
+        gun = new_gun("Railgun", case.single_first and { held_shell } or {})
+        local side_loader, side_container = make_loader(
+            new_id(), "Side Loader", "pulselaserloader", { "turretammosource" }, 1, "railgunammo", r_sub, 10, 0, {}
+        )
+        local first_loader, next_loader = side_loader, gun.loader
+        if not case.single_first then
+            first_loader, next_loader = gun.loader, side_loader
+        end
+        gun.turret.linkedTo = { first_loader, next_loader }
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, side_loader, cabinet, nuke_a }
+        if case.single_first then
+            items[#items + 1] = held_shell
+        end
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        n, first_value, pt = crew(gun, op)
+        eq("R2: " .. case.label .. ": the bot is sent to the first loader",
+            tostring(first_value) .. result_of(n, pt), "false1true1")
+        eq("R2: ... into that loader", constructed_moves[1] and constructed_moves[1].targetContainer,
+            case.single_first and side_container or gun.container)
+        first_move = constructed_moves[1]
+        bot.AIController.IgnoredItems = { first_loader }
+        op_new = operate()
+        op_new.Component = gun.comp
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", op_new)
+        op.SubObjectives = {}
+        clock = clock + 2.0
+        run_thinks(1)
+        check("R2: ... a new order for the gun releases the swap, as the loader changed",
+            has_line(printed, "swap abandoned (new order, loader changed): Railgun"), table.concat(printed, "|"))
+        eq("R2: ... the first move is abandoned", first_move and first_move.Abandon, true)
+        eq("R2: ... and no second move is built", #constructed_moves, 1)
+        eq("R2: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+        check("R2: ... and no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
+        bot.AIController.IgnoredItems = {}
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
+        round_end_hook()
+    end
+
     -- S2: the shell count stops being readable while the loader is watched: the watch ends, the decision from the last
     -- check is dropped, and the next check looks at the loader itself.
     start()
@@ -11824,6 +11878,60 @@ end)()
         clock = clock + 0.05
         n, first_value, pt = crew(gun, op)
         eq("S1: ... until the count says it is empty", tostring(first_value) .. result_of(n, pt), "false1true1")
+        round_end_hook()
+    end
+
+    do
+        -- S1: Send takes the same count into account: while the game counts a usable shell in the loader, whatever its
+        -- items read as, Send refuses like it does for a loader whose items show a shell; it sends once the count says
+        -- the loader is empty, and also when the count cannot be read (the items are the only evidence then).
+        start()
+        cabinet = new_cabinet()
+        local send_options = { fake_count = 1 }
+        gun = new_gun("Railgun", {}, send_options)
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        got = run_cmd({ "send", "Bob", "Loader", "1" })
+        check("S1: Send refuses while the game counts a shell in a loader that reads empty",
+            has_line(got, "its loader still holds shells, and nuclearshell is loaded when it has none left"),
+            table.concat(got, "|"))
+        eq("S1: ... and builds nothing", #constructed_moves, 0)
+        send_options.broken_count = true
+        got = run_cmd({ "send", "Bob", "Loader", "1" })
+        check("S1: ... a count that cannot be read does not stop Send", has_line(got, "sent Bob Loader to [1] Railgun"),
+            table.concat(got, "|"))
+        eq("S1: ... it builds one move", #constructed_moves, 1)
+        round_end_hook()
+
+        start()
+        cabinet = new_cabinet()
+        send_options = { fake_count = 0 }
+        gun = new_gun("Railgun", {}, send_options)
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        got = run_cmd({ "send", "Bob", "Loader", "1" })
+        check("S1: ... and Send sends when the count says the loader is empty",
+            has_line(got, "sent Bob Loader to [1] Railgun"), table.concat(got, "|"))
+        eq("S1: ... without taking anything out",
+            constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, false)
+        round_end_hook()
+
+        -- The count only vetoes a swap into a railgun loader: a single-slot loader that holds a usable box is swapped
+        -- as before, its box taken out to make room.
+        start()
+        cabinet = new_cabinet()
+        local held_box = shell("railgunshell")
+        gun = new_gun("Railgun", { held_box }, { capacity = 1, loader_tags = { "turretammosource" } })
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, held_box, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        got = run_cmd({ "send", "Bob", "Loader", "1" })
+        check("S1: Send still swaps a single-slot loader that holds a usable box", has_line(got,
+            "sent Bob Loader to [1] Railgun"), table.concat(got, "|"))
+        eq("S1: ... taking the box out to make room",
+            constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, true)
         round_end_hook()
     end
 

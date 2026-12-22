@@ -1275,9 +1275,18 @@ local function carry_over_swap(entry, turret_id, objective, t)
     if loader_item == nil or loader_container == nil then
         return false, "no usable loader"
     end
+    -- S1: the gun may have another loader now (the first became unusable for the bot, or it ignores it). A swap built
+    -- for a single-slot loader must not go on into a railgun loader, where the game may take a shell out to make room,
+    -- and one built for a railgun loader (which takes nothing out) cannot make room in a single-slot one. Such a swap
+    -- is released, and the gun's next check starts from the loader it has now.
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    local is_refill = loader_mode == logic.LOADER_REFILL
+    if not logic.is_loader_mode_acted_on(loader_mode) or is_refill ~= (entry.is_refill == true) then
+        return false, "loader changed"
+    end
     local contained = read_contained_descriptors(loader_item)
     local store_removed = logic.has_usable_item_to_store(contained)
-    local remove_existing = logic.may_remove_existing(entry.is_refill)
+    local remove_existing = logic.may_remove_existing(is_refill)
     local ok, move_obj = pcall(
         new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil,
         remove_existing
@@ -2670,6 +2679,14 @@ local function api_send_body(bot_query, index, opts)
     local contained = read_contained_descriptors(loader_item)
     local loader_mode = get_loader_mode(loader_item, loader_container)
     local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained, loader_mode)
+    if mismatched and loader_mode == logic.LOADER_REFILL then
+        -- S1: as for the gunner, the game's own count says the loader holds a usable shell, whatever its contents read
+        -- as (a failed read shows as an empty loader): that shell stays.
+        local usable = read_usable_count(loader_container)
+        if usable ~= nil and usable > 0 then
+            mismatched, reason = false, "loader_has_shells"
+        end
+    end
     if not mismatched then
         if reason == "loader_has_shells" then
             return false, "no swap needed for [" .. tostring(display_index) .. "]: its loader still holds shells, and "
