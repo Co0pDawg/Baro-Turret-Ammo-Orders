@@ -613,13 +613,17 @@ local function find_loader(turret_item, character)
     return nil, nil
 end
 
+local function read_loader_capacity(container)
+    return container.Capacity
+end
+
 -- S1: how this loader takes the chosen ammo (logic.loader_mode); nil when its capacity cannot be read. Only a loader
 -- with more than one slot has its tags read.
 local function get_loader_mode(loader_item, loader_container)
     if loader_item == nil or loader_container == nil then
         return nil
     end
-    local ok, capacity = pcall(function() return loader_container.Capacity end)
+    local ok, capacity = pcall(read_loader_capacity, loader_container)
     if not ok or type(capacity) ~= "number" then
         return nil
     end
