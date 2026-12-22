@@ -1651,6 +1651,15 @@ local function follow_new_order(character, objective, turret_id, t)
     return false
 end
 
+-- R3: has the bot's move into a refill loader finished? The bot is back at the gun then and may fire the shell it just
+-- put in, and the loader has to be watched again before that (the game reloads in the frame the loader runs dry), so
+-- such a swap is settled in the first call of the gun's hook after the move, not at the next 1 s poll. Swaps into
+-- single-slot loaders keep the poll: nothing there depends on the frame.
+local function has_finished_refill_swap(turret_id)
+    local entry = state.pending[turret_id]
+    return entry ~= nil and entry.is_refill == true and (read_objective_flags(entry.objective))
+end
+
 -- Behaviour 5: Before Turret.CrewAIOperate.
 local function before_crew_ai_operate_body(instance, ptable)
     if disabled_for_round or not is_ai_side() then
@@ -1679,6 +1688,9 @@ local function before_crew_ai_operate_body(instance, ptable)
         -- Skip vanilla CrewAIOperate for this tick so the swap runs next.
         ptable.PreventExecution = true
         return false
+    end
+    if has_finished_refill_swap(turret_id) then
+        poll_turret_pending(turret_id, t)
     end
     if logic.has_pending_swap(state, turret_id) then
         return
@@ -1770,7 +1782,8 @@ end
 -- The game calls CrewAIOperate every frame for every gunner, and each full check leaves about 35 KB for the garbage
 -- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5), gets
 -- another ammo choice (api_set), or (S2) its refill loader runs dry: the game reloads in the frame it sees that, with
--- its own choice, so the check has to come first.
+-- its own choice, so the check has to come first. (R3) The move of a swap into a refill loader has finished: the swap
+-- is settled and the loader watched again before the gun can fire the shell that was just put in.
 local function is_gunner_check_due(instance, ptable)
     local turret_item = instance ~= nil and instance.Item or nil
     if turret_item == nil or ptable == nil then
@@ -1787,6 +1800,10 @@ local function is_gunner_check_due(instance, ptable)
     -- may still say the loader holds shells, and it must not be used for a loader that has just run dry.
     if last.watch ~= nil and has_watched_loader_run_dry(last, turret_id) then
         logic.invalidate_cache(state, turret_id)
+        due = true
+    end
+    -- R3: a finished swap into a refill loader is settled in the first call after the move (the check comes with it).
+    if not due and has_finished_refill_swap(turret_id) then
         due = true
     end
     if not due then

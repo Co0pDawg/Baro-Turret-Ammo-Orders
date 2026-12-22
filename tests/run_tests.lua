@@ -457,6 +457,17 @@ do
     eq("loader_refilled sets no back-off", logic.is_backed_off(st, 100, 77.0), false)
     eq("loader_refilled does not exclude the box", logic.is_box_excluded(st, 100, 403, 77.0), false)
     eq("loader_refilled clears the pending swap", logic.has_pending_swap(st, 100), false)
+    -- The loader filled while the bot was on its way: the put fails, the game drops the shell and abandons the move.
+    -- Both flags are set at one poll, and the loader's shell decides: no back-off, no exclusion.
+    logic.start_pending_swap(st, 100, 76.0, {
+        wanted = "nuclearshell", bot_name = "Bob", turret_name = "Railgun", box_id = 404, is_refill = true,
+    })
+    eq("an abandoned move into a loader that filled meanwhile is still loader_refilled",
+        logic.classify_pending_swap(st.pending[100], 77.0, false, false, true, false, true, true), "loader_refilled")
+    eq("... the same when polled", logic.poll_pending_swap(st, 100, 77.0, false, false, true, false, true, true),
+        "loader_refilled")
+    eq("... sets no back-off", logic.is_backed_off(st, 100, 77.0), false)
+    eq("... and does not exclude the box", logic.is_box_excluded(st, 100, 404, 77.0), false)
     logic.start_pending_swap(st, 100, 78.0, { wanted = "nuclearshell", bot_name = "Bob", turret_name = "Coilgun" })
     eq("a swap without the refill field is not a refill swap", st.pending[100].is_refill, false)
     eq("... and an empty loader state never calls it off",
@@ -11437,6 +11448,111 @@ end)()
         run_thinks(5)
         eq("S3: a count " .. age .. " s old: a new one is asked for only from 15 s", sub_item_reads > reads_then,
             age > 15.0)
+        round_end_hook()
+    end
+
+    do
+        -- R2: a broken shell (Condition 0) that gets into the loader on the way is no shell: the bot is not called off.
+        start()
+        cabinet = new_cabinet()
+        gun = new_gun("Railgun", {})
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        n, first_value, pt = crew(gun, op)
+        eq("R2: the bot is sent to the empty loader (broken shell case)",
+            tostring(first_value) .. result_of(n, pt), "false1true1")
+        local broken_one = shell("railgunshell", gun.loader, 0)
+        load_into(gun, { broken_one })
+        items[#items + 1] = broken_one
+        clock = clock + 2.0
+        run_thinks(1)
+        check("R2: ... a broken shell that got in meanwhile does not call the bot off",
+            not has_line(printed, "swap abandoned"), table.concat(printed, "|"))
+        eq("R2: ... the swap goes on", #select(2, TurretAmmoOrders.status_data()).pending, 1)
+        round_end_hook()
+    end
+
+    do
+        -- R2: a swap that goes on under a new order for the same gun may take a broken shell out to make room, as its
+        -- first move could, when the loader is full of broken shells.
+        start()
+        cabinet = new_cabinet()
+        local dead_shells = {}
+        for i = 1, 6 do
+            dead_shells[i] = shell("railgunshell", nil, 0)
+        end
+        gun = new_gun("Railgun", dead_shells)
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a }
+        for _, one in ipairs(dead_shells) do
+            items[#items + 1] = one
+        end
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        crew(gun, op)
+        eq("R2: the first move into a loader full of broken shells may take one out",
+            constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, true)
+        local op_taken_over = operate()
+        op_taken_over.Component = gun.comp
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", op_taken_over)
+        op.SubObjectives = {}
+        clock = clock + 2.0
+        run_thinks(1)
+        check("R2: the swap goes on under the new order (broken shells)",
+            has_line(printed, "swap goes on under a new order: Railgun"), table.concat(printed, "|"))
+        eq("R2: ... and its new move may take a broken shell out too",
+            constructed_moves[2] and constructed_moves[2].RemoveExistingWhenNecessary, true)
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
+        round_end_hook()
+    end
+
+    do
+        -- R3: the bot's move is done and it is back at the gun. The finished swap is settled in the first call after
+        -- it, not at the next 1 s poll, so the loader is watched again before the gun fires that shell, and the choice
+        -- goes in again in the frame the loader runs dry (the game would reload with its own pick in that frame).
+        start()
+        cabinet = new_cabinet()
+        gun = new_gun("Railgun", {})
+        nuke_a = shell("nuclearshell", cabinet)
+        local nuke_b = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a, nuke_b }
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        n, first_value, pt = crew(gun, op)
+        eq("R3: the bot is sent to the empty loader", tostring(first_value) .. result_of(n, pt), "false1true1")
+        local done_move = constructed_moves[1]
+        done_move.IsCompleted = true
+        load_into(gun, { done_move.box })
+        op.SubObjectives = {}
+        clock = clock + 0.1
+        n, _, pt = crew(gun, op)
+        eq("R3: the first call after the move leaves the game's reload alone", result_of(n, pt), "0false1")
+        check("R3: ... and settles the finished swap in that call", has_line(printed, "swap completed: Railgun"),
+            table.concat(printed, "|"))
+        eq("R3: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+        count_reads = 0
+        clock = clock + 0.05
+        crew(gun, op)
+        eq("R3: ... and the loader is watched from then on: its shell count is read", count_reads, 1)
+        gun.loader.ContainedItems = {}
+        clock = clock + 0.05
+        n, first_value, pt = crew(gun, op)
+        eq("R3: the gun fires that shell: the choice goes in again in that frame",
+            tostring(first_value) .. result_of(n, pt), "false1true2")
+        check("R3: ... with the other shell",
+            constructed_moves[2] ~= nil and constructed_moves[2].box ~= done_move.box, "second move: "
+            .. tostring(constructed_moves[2] and constructed_moves[2].box))
         round_end_hook()
     end
 end)()
