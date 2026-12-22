@@ -11159,6 +11159,30 @@ end)()
     local list_ok, list_data = TurretAmmoOrders.list_data()
     eq("S1: ... it is listed as a multi loader", list_ok and list_data.turrets[1].loader_mode, "multi")
 
+    -- A railgun linked to two loaders (a community submarine): only the first loader is read, as the README says, so
+    -- the choice goes into it while the second still holds a shell (the game reloads only when both are empty).
+    start()
+    cabinet = new_cabinet()
+    gun = new_gun("Railgun", {})
+    local second_shell = shell("railgunshell")
+    local second_loader = make_loader(
+        new_id(), "Second Railgun Loader", "railgunloadersmall", RAIL_TAGS, 6, "railgunammo", r_sub, 10, 0,
+        { second_shell }
+    )
+    second_shell.Container = second_loader
+    gun.turret.linkedTo = { gun.loader, second_loader }
+    nuke_a = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, second_loader, second_shell, cabinet, nuke_a }
+    run_cmd({ "set", "1", "nuclearshell" })
+    crew(gun, operate())
+    run_thinks(5)
+    clock = clock + 0.3
+    n, first_value, pt = crew(gun, operate())
+    eq("S1: a gun linked to two loaders is read by its first loader only: the choice goes in while the second "
+        .. "holds a shell", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("S1: ... into the first loader", constructed_moves[1] and constructed_moves[1].targetContainer, gun.container)
+    round_end_hook()
+
     -- S1: a refill loader that already holds the choice is left alone like any other that holds shells.
     start()
     cabinet = new_cabinet()
