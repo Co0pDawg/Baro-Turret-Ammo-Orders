@@ -149,6 +149,18 @@ function M.has_usable_item_to_store(contained_items)
     return M.first_usable_item(contained_items) ~= nil
 end
 
+-- S1 (R2): may the game take an item out of the loader to make room for the box it is brought? Always for a loader
+-- whose box is swapped out, as before. Never for a refill loader that has room: it holds no usable shell when its
+-- swap starts, and a shell that gets in on the way (the game's reload, a player, another order) stays, so the one thing
+-- that needs room made is a loader already full of unusable items.
+function M.may_remove_existing(is_refill, contained_items, loader_capacity)
+    if is_refill ~= true then
+        return true
+    end
+    local held = type(contained_items) == "table" and #contained_items or 0
+    return type(loader_capacity) == "number" and held >= loader_capacity
+end
+
 function M.has_wanted_loaded(wanted_id, contained_items)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil or type(contained_items) ~= "table" then
@@ -472,6 +484,7 @@ function M.start_pending_swap(state, turret_id, now, info)
         objective_manager = info.objective_manager,
         turret_item = info.turret_item,
         loader_item = info.loader_item,
+        is_refill = info.is_refill == true,
     }
 end
 
@@ -600,8 +613,12 @@ function M.clear_box_exclusions(state, turret_id)
 end
 
 -- Classifies one pending swap without mutating state.
--- Returns: "none"|"completed"|"completed_lost"|"externally_satisfied"|"interrupted"|"abandoned"|"timeout"|"pending".
-function M.classify_pending_swap(entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive)
+-- Returns: "none"|"completed"|"completed_lost"|"externally_satisfied"|"loader_refilled"|"interrupted"|"abandoned"|
+-- "timeout"|"pending".
+-- loader_refilled (S1): a refill loader holds a usable shell the swap did not bring; the swap ends without a wait.
+function M.classify_pending_swap(
+    entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
+)
     if entry == nil then
         return "none"
     end
@@ -613,6 +630,9 @@ function M.classify_pending_swap(entry, now, loader_has_wanted, obj_completed, o
     end
     if loader_has_wanted == true then
         return "externally_satisfied"
+    end
+    if loader_refilled == true then
+        return "loader_refilled"
     end
     if bot_alive == false then
         return "interrupted"
@@ -631,11 +651,11 @@ end
 
 -- Polls one pending swap and updates state on completion, loss, satisfaction, interrupt, abandon, or 60 s timeout.
 function M.poll_pending_swap(
-    state, turret_id, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive
+    state, turret_id, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
 )
     local entry = state.pending[turret_id]
     local outcome = M.classify_pending_swap(
-        entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive
+        entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
     )
     if outcome == "none" or outcome == "pending" then
         return outcome, entry

@@ -934,8 +934,10 @@ local function find_candidate_box(
     return best and best.item or nil, ids
 end
 
+-- remove_existing: may the game take an item out of the loader when the box does not fit (logic.may_remove_existing).
+-- Left out it is true, as it always was.
 local function new_move_item_objective(
-    character, box, objective_manager, loader_container, store_removed, base_priority
+    character, box, objective_manager, loader_container, store_removed, base_priority, remove_existing
 )
     if move_item_ctor == nil then
         error("AIObjectiveMoveItem type is not registered")
@@ -956,7 +958,7 @@ local function new_move_item_objective(
         obj = obj_call
     end
     obj.Equip = true
-    obj.RemoveExistingWhenNecessary = true
+    obj.RemoveExistingWhenNecessary = remove_existing ~= false
     obj.RemoveExistingMax = 1
     obj.StoreRemovedItems = store_removed == true
     if base_priority ~= nil then
@@ -1203,6 +1205,8 @@ local function begin_swap(
     local turret_id = turret_item.ID
     local turret_name = item_display_name(turret_item)
     local bot_name = tostring(bot.Name or "bot")
+    -- S1: a swap into a refill loader ends the moment that loader holds a shell the swap did not bring (the poll).
+    local loader_mode = get_loader_mode(loader_item, get_component(loader_item, "ItemContainer"))
     logic.start_pending_swap(state, turret_id, t, {
         turret_name = turret_name,
         wanted = wanted,
@@ -1217,6 +1221,7 @@ local function begin_swap(
         objective_manager = obj_mgr,
         turret_item = turret_item,
         loader_item = loader_item,
+        is_refill = loader_mode == logic.LOADER_REFILL,
     })
     if parent_objective ~= nil and state.pending[turret_id] ~= nil then
         note_parent(state.pending[turret_id])
@@ -1246,9 +1251,12 @@ local function carry_over_swap(entry, turret_id, objective, t)
     if loader_item == nil or loader_container == nil then
         return false, "no usable loader"
     end
-    local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
+    local contained = read_contained_descriptors(loader_item)
+    local store_removed = logic.has_usable_item_to_store(contained)
+    local remove_existing = logic.may_remove_existing(entry.is_refill, contained, loader_container.Capacity)
     local ok, move_obj = pcall(
-        new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil
+        new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil,
+        remove_existing
     )
     if not ok then
         return false, "could not build the move: " .. tostring(move_obj)
@@ -1288,15 +1296,19 @@ local function poll_turret_pending(turret_id, t)
     if entry == nil then
         return "none"
     end
-    local loader_has_wanted = false
+    local loader_has_wanted, loader_refilled = false, false
     if entry.loader_item ~= nil and entry.loader_item.Removed ~= true then
-        loader_has_wanted = logic.has_wanted_loaded(entry.wanted, read_contained_descriptors(entry.loader_item))
+        local contained = read_contained_descriptors(entry.loader_item)
+        loader_has_wanted = logic.has_wanted_loaded(entry.wanted, contained)
+        -- S1: a refill loader that has a usable shell now got it from someone else (the game's reload, a player, the
+        -- Load Items order). That shell stays, so the bot is called off instead of loading a second one behind it.
+        loader_refilled = entry.is_refill == true and logic.first_usable_item(contained) ~= nil
     end
     local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
     local bot_alive = is_bot_alive(entry.bot)
     local attached = is_pending_attached(entry)
     local outcome = logic.classify_pending_swap(
-        entry, t, loader_has_wanted, obj_completed, obj_abandoned, attached, bot_alive
+        entry, t, loader_has_wanted, obj_completed, obj_abandoned, attached, bot_alive, loader_refilled
     )
     if outcome == "completed" then
         logic.clear_pending_swap(state, turret_id)
@@ -1314,6 +1326,8 @@ local function poll_turret_pending(turret_id, t)
         ))
     elseif outcome == "externally_satisfied" then
         release_pending_swap(turret_id, t, "loader already satisfied", false, false)
+    elseif outcome == "loader_refilled" then
+        release_pending_swap(turret_id, t, "loader has shells again", false, false)
     elseif outcome == "interrupted" then
         local new_parent = entry.via == "gunner" and bot_alive and find_new_parent(entry, turret_id) or nil
         local reason = "interrupted"
@@ -1413,7 +1427,8 @@ local function is_core_scan_in_fallback(wall_now)
     return true
 end
 
--- S2: how many usable shells a loader holds. The game keeps this count per container, so it is one cheap call.
+-- S2: how many usable shells a loader holds. The game counts them over the loader's slots on each call (six at most),
+-- so it is one cheap call.
 local function read_shell_count(container)
     return container.ContainedNonBrokenItemCount
 end
@@ -1698,8 +1713,10 @@ local function before_crew_ai_operate_body(instance, ptable)
             return
         end
     end
-    local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
-    if store_removed and decision.watch_container ~= nil then
+    local contained = read_contained_descriptors(loader_item)
+    local store_removed = logic.has_usable_item_to_store(contained)
+    local is_refill = decision.watch_container ~= nil
+    if store_removed and is_refill then
         -- S1: a refill loader got a shell after this decision was made (the game's own reload, or a player's hand):
         -- that shell stays, and the choice waits for the next reload.
         logic.invalidate_cache(state, turret_id)
@@ -1707,7 +1724,8 @@ local function before_crew_ai_operate_body(instance, ptable)
     end
     local ok_obj, move_obj = pcall(
         new_move_item_objective,
-        character, decision.box, objective.objectiveManager, loader_container, store_removed, nil
+        character, decision.box, objective.objectiveManager, loader_container, store_removed, nil,
+        logic.may_remove_existing(is_refill, contained, loader_container.Capacity)
     )
     if not ok_obj then
         logic.invalidate_cache(state, turret_id)
@@ -1730,9 +1748,10 @@ local function before_crew_ai_operate_body(instance, ptable)
     return false
 end
 
--- S2: has the watched loader just run dry? Called once per frame for a gun between its checks, and only while its
--- loader holds shells: it clears watch the moment the count reads 0, so a loader that stays empty (a bot is on its way
--- with a shell, or none is aboard) costs one extra check and no more, until a later check finds shells again.
+-- S2: has the watched loader just run dry? Called on every call for a gun, between its checks and on the frame of one,
+-- and only while its loader holds shells: it clears watch the moment the count reads 0, so a loader that stays empty
+-- (a bot is on its way with a shell, or none is aboard) costs one extra check and no more, until a later check finds
+-- shells again.
 local function has_watched_loader_run_dry(last, turret_id)
     local ok, count = pcall(read_shell_count, last.watch)
     if not ok or type(count) ~= "number" then
@@ -1763,12 +1782,15 @@ local function is_gunner_check_due(instance, ptable)
         gunner_checks[turret_id] = { at = wall, objective = objective }
         return true
     end
-    if last.objective == objective and wall >= last.at and wall - last.at < GUNNER_CHECK_INTERVAL then
-        if last.watch == nil or not has_watched_loader_run_dry(last, turret_id) then
-            return false
-        end
-        -- The decision from the last look still says the loader holds shells.
+    local due = last.objective ~= objective or wall < last.at or wall - last.at >= GUNNER_CHECK_INTERVAL
+    -- A watched loader is read on every call, also on the frame of a scheduled check: the decision from the last look
+    -- may still say the loader holds shells, and it must not be used for a loader that has just run dry.
+    if last.watch ~= nil and has_watched_loader_run_dry(last, turret_id) then
         logic.invalidate_cache(state, turret_id)
+        due = true
+    end
+    if not due then
+        return false
     end
     last.at, last.objective = wall, objective
     return true
@@ -2579,9 +2601,8 @@ local function api_send_body(bot_query, index, opts)
         return false, "turret [" .. tostring(display_index) .. "] has no loader"
     end
     local contained = read_contained_descriptors(loader_item)
-    local mismatched, reason = logic.is_loader_mismatched(
-        wanted, loader_container.Capacity, contained, get_loader_mode(loader_item, loader_container)
-    )
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained, loader_mode)
     if not mismatched then
         if reason == "loader_has_shells" then
             return false, "no swap needed for [" .. tostring(display_index) .. "]: its loader still holds shells, and "
@@ -2623,7 +2644,8 @@ local function api_send_body(bot_query, index, opts)
     end
     local store_removed = logic.has_usable_item_to_store(contained)
     local ok_obj, move_obj = pcall(
-        new_move_item_objective, bot, box, obj_mgr, loader_container, store_removed, SEND_BASE_PRIORITY
+        new_move_item_objective, bot, box, obj_mgr, loader_container, store_removed, SEND_BASE_PRIORITY,
+        logic.may_remove_existing(loader_mode == logic.LOADER_REFILL, contained, loader_container.Capacity)
     )
     if not ok_obj then
         return false, "could not build swap objective: " .. tostring(move_obj)
