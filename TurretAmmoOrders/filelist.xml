@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="Turret Ammo Orders" modversion="0.4.2" gameversion="1.15.38.1" corepackage="false" steamworkshopid="3856929854">
+<contentpackage name="Turret Ammo Orders" modversion="0.4.2" gameversion="1.15.41.0" corepackage="false" steamworkshopid="3856929854">
   <Text file="%ModDir%/Texts/English.xml" />
 </contentpackage>
