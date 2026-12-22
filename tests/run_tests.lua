@@ -11118,6 +11118,30 @@ end)()
     n, _, pt = crew(gun, op)
     eq("S1: a decision made before the game's reload landed does not add a second shell", result_of(n, pt), "0false0")
 
+    -- S1: the same when the count of shells cannot be read: the shell that the loader's items show keeps the choice
+    -- waiting.
+    start()
+    cabinet = new_cabinet()
+    local blind_options = {}
+    gun = new_gun("Railgun", {}, blind_options)
+    nuke_a = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, cabinet, nuke_a }
+    run_cmd({ "set", "1", "nuclearshell" })
+    crew(gun, operate())
+    run_thinks(5)
+    clock = clock + 1.0
+    op = operate()
+    op.SubObjectives = { { Identifier = { Value = "contain item" } } }
+    crew(gun, op)
+    vanilla_shell = shell("railgunshell", gun.loader)
+    load_into(gun, { vanilla_shell })
+    blind_options.broken_count = true
+    op.SubObjectives = {}
+    clock = clock + 0.3
+    n, _, pt = crew(gun, op)
+    eq("S1: a shell that the loader's items show is not loaded behind when its count cannot be read",
+        result_of(n, pt), "0false0")
+
     -- A multi-slot loader that is not a railgun loader is left alone, empty or not.
     start()
     cabinet = new_cabinet()
@@ -11276,6 +11300,27 @@ end)()
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
     eq("S2: ... and the shell goes in then", tostring(first_value) .. result_of(n, pt), "false1true1")
+
+    -- A count that is not a number is no count either.
+    start()
+    cabinet = new_cabinet()
+    last_shell = shell("railgunshell")
+    gun = new_gun("Railgun", { last_shell }, { fake_count = "many" })
+    nuke_a = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
+    run_cmd({ "set", "1", "nuclearshell" })
+    crew(gun, operate())
+    run_thinks(5)
+    clock = clock + 1.0
+    op = operate()
+    n, _, pt = crew(gun, op)
+    eq("S2: a count that is not a number does not stop the check", result_of(n, pt), "0false0")
+    check("S2: ... it is logged as such", has_line(printed, "error in shell count: not a number"),
+        table.concat(printed, "|"))
+    gun.loader.ContainedItems = {}
+    clock = clock + 0.3
+    n, first_value, pt = crew(gun, op)
+    eq("S2: ... and the shell goes in at the next check", tostring(first_value) .. result_of(n, pt), "false1true1")
 
     -- A loader that went away while it was watched ends in a check that finds no loader.
     start()
@@ -11697,6 +11742,37 @@ end)()
         n, first_value, pt = crew(gun, op)
         eq("R3 (" .. how .. "): the shell is fired: the choice goes in again in that frame",
             tostring(first_value) .. result_of(n, pt), "false1true2")
+        round_end_hook()
+    end
+
+    do
+        -- S2: a swap into a single-slot loader that the poll settles changes nothing about the gun's checks: the next
+        -- call, 0.1 s after the last check, is none.
+        start()
+        cabinet = new_cabinet()
+        gun = new_gun("Railgun", {}, { capacity = 1, loader_prefab = "railgunloadersinglevertical" })
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        n, first_value, pt = crew(gun, op)
+        eq("S2: the bot is sent to the empty single-slot loader", tostring(first_value) .. result_of(n, pt),
+            "false1true1")
+        local single_move = constructed_moves[1]
+        single_move.IsCompleted = true
+        load_into(gun, { single_move.box })
+        op.SubObjectives = {}
+        clock = clock + 0.05
+        run_thinks(1)
+        check("S2: ... the poll settles the swap", has_line(printed, "swap completed: Railgun"),
+            table.concat(printed, "|"))
+        gun.tag_reads = 0
+        clock = clock + 0.05
+        crew(gun, op)
+        eq("S2: ... and the gun's next call is no check", gun.tag_reads, 0)
         round_end_hook()
     end
 
