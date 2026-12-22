@@ -1277,11 +1277,16 @@ local function carry_over_swap(entry, turret_id, objective, t)
     end
     -- S1: the gun may have another loader now (the first became unusable for the bot, or it ignores it). A swap built
     -- for a single-slot loader must not go on into a railgun loader, where the game may take a shell out to make room,
-    -- and one built for a railgun loader (which takes nothing out) cannot make room in a single-slot one. Such a swap
-    -- is released, and the gun's next check starts from the loader it has now.
+    -- and one built for a railgun loader (which takes nothing out) cannot make room in a single-slot one. A swap
+    -- built for a railgun loader goes on only into that same loader: the poll and the gunner's dispatch look for
+    -- shells in a loader before a bot is sent to it, and another one has had neither. Such a swap is released, and
+    -- the gun's next check starts from the loader it has now.
     local loader_mode = get_loader_mode(loader_item, loader_container)
     local is_refill = loader_mode == logic.LOADER_REFILL
-    if not logic.is_loader_mode_acted_on(loader_mode) or is_refill ~= (entry.is_refill == true) then
+    local loader_id = read_entity_id(loader_item)
+    local is_same_loader = loader_id ~= nil and loader_id == read_entity_id(entry.loader_item)
+    if not logic.is_loader_mode_acted_on(loader_mode) or is_refill ~= (entry.is_refill == true)
+        or (is_refill and not is_same_loader) then
         return false, "loader changed"
     end
     local contained = read_contained_descriptors(loader_item)

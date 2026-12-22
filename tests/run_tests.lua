@@ -11533,23 +11533,35 @@ end)()
 
     -- R2: the gun has another loader when the order is given again (the bot ignores the first one now). A swap built
     -- for a single-slot loader is not carried into a railgun loader, where the game may take a shell out to make
-    -- room, and one built for a railgun loader is not carried into a single-slot loader, which it could not make room
-    -- in, nor into a loader the mod does not act on: it is released with no back-off, and the gun's next check starts
-    -- from the loader it has now.
+    -- room; one built for a railgun loader is not carried into a single-slot loader, which it could not make room in,
+    -- nor into a loader the mod does not act on, nor into another railgun loader, which neither the poll nor the
+    -- gunner's dispatch has looked at for shells. It is released with no back-off, and the gun's next check starts
+    -- from the loader it has now. The new order comes through the poll, or (via_hook) through the gunner's own call.
+    local SIDE_RAIL = { prefab = "railgunloadersmall", capacity = 6, tags = RAIL_TAGS, holds = true }
+    local SIDE_MULTI = { prefab = "modloader", capacity = 3, tags = { "turretammosource" } }
     for _, case in ipairs({
         { label = "a single-slot loader first, then a railgun loader", single_first = true },
+        { label = "a single-slot loader first, then a railgun loader, in the gunner's call", single_first = true,
+            via_hook = true },
         { label = "a railgun loader first, then a single-slot loader", single_first = false },
         {
             label = "a single-slot loader first, then a loader the mod leaves alone", single_first = true,
             other = { capacity = 3, loader_tags = { "turretammosource" } },
         },
+        { label = "a railgun loader first, then a loader the mod leaves alone", single_first = false,
+            side = SIDE_MULTI },
+        { label = "a railgun loader first, then another railgun loader that holds a shell", single_first = false,
+            side = SIDE_RAIL },
     }) do
         start()
         cabinet = new_cabinet()
         local held_shell = shell("railgunshell")
+        local side = case.side or { prefab = "pulselaserloader", capacity = 1, tags = { "turretammosource" } }
+        local side_shell = shell("railgunshell")
         gun = new_gun("Railgun", case.single_first and { held_shell } or {}, case.other)
         local side_loader, side_container = make_loader(
-            new_id(), "Side Loader", "pulselaserloader", { "turretammosource" }, 1, "railgunammo", r_sub, 10, 0, {}
+            new_id(), "Side Loader", side.prefab, side.tags, side.capacity, "railgunammo", r_sub, 10, 0,
+            side.holds and { side_shell } or {}
         )
         local first_loader, next_loader = side_loader, gun.loader
         if not case.single_first then
@@ -11560,6 +11572,9 @@ end)()
         items = { gun.turret, gun.loader, side_loader, cabinet, nuke_a }
         if case.single_first then
             items[#items + 1] = held_shell
+        end
+        if side.holds then
+            items[#items + 1] = side_shell
         end
         run_cmd({ "set", "1", "nuclearshell" })
         op = operate()
@@ -11575,16 +11590,62 @@ end)()
         bot.AIController.IgnoredItems = { first_loader }
         op_new = operate()
         op_new.Component = gun.comp
-        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", op_new)
-        op.SubObjectives = {}
-        clock = clock + 2.0
-        run_thinks(1)
+        if case.via_hook then
+            clock = clock + 0.3
+            crew(gun, op_new)
+        else
+            rawset(bot.AIController.ObjectiveManager, "CurrentObjective", op_new)
+            op.SubObjectives = {}
+            clock = clock + 2.0
+            run_thinks(1)
+        end
         check("R2: ... a new order for the gun releases the swap, as the loader changed",
             has_line(printed, "swap abandoned (new order, loader changed): Railgun"), table.concat(printed, "|"))
         eq("R2: ... the first move is abandoned", first_move and first_move.Abandon, true)
         eq("R2: ... and no second move is built", #constructed_moves, 1)
         eq("R2: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
         check("R2: ... and no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
+        bot.AIController.IgnoredItems = {}
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
+        round_end_hook()
+    end
+
+    do
+        -- A swap built for a single-slot loader still goes on into another single-slot loader of the gun, as it
+        -- always did, and the poll then watches that loader: the choice put into it ends the swap.
+        start()
+        cabinet = new_cabinet()
+        gun = new_gun("Railgun", {}, { capacity = 1, loader_tags = { "turretammosource" } })
+        local side_loader = make_loader(
+            new_id(), "Side Loader", "pulselaserloader", { "turretammosource" }, 1, "railgunammo", r_sub, 10, 0, {}
+        )
+        gun.turret.linkedTo = { side_loader, gun.loader }
+        nuke_a = shell("nuclearshell", cabinet)
+        items = { gun.turret, gun.loader, side_loader, cabinet, nuke_a }
+        run_cmd({ "set", "1", "nuclearshell" })
+        op = operate()
+        crew(gun, op)
+        run_thinks(5)
+        clock = clock + 0.3
+        n, first_value, pt = crew(gun, op)
+        eq("R2: two single-slot loaders: the bot is sent to the first", tostring(first_value) .. result_of(n, pt),
+            "false1true1")
+        bot.AIController.IgnoredItems = { side_loader }
+        op_new = operate()
+        op_new.Component = gun.comp
+        rawset(bot.AIController.ObjectiveManager, "CurrentObjective", op_new)
+        op.SubObjectives = {}
+        clock = clock + 2.0
+        run_thinks(1)
+        check("R2: ... a new order carries the swap over to the other loader",
+            has_line(printed, "swap goes on under a new order: Railgun"), table.concat(printed, "|"))
+        eq("R2: ... with a new move into it", constructed_moves[2] and constructed_moves[2].targetContainer,
+            gun.container)
+        load_into(gun, { nuke_a })
+        clock = clock + 2.0
+        run_thinks(1)
+        check("R2: ... and the poll watches that loader: the choice in it ends the swap",
+            has_line(printed, "swap abandoned (loader already satisfied): Railgun"), table.concat(printed, "|"))
         bot.AIController.IgnoredItems = {}
         rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
         round_end_hook()
