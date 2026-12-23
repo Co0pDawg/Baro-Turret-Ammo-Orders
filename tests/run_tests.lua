@@ -273,14 +273,18 @@ eq("multi-slot loader without a mode: reason is multi_slot", reason, "multi_slot
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6, {}, "multi")
 eq("a multi loader is left alone even when empty", tostring(mismatched) .. " " .. reason, "false multi_slot")
 
--- S1: a refill loader is mismatched only when it has no usable shell left, whatever it held before.
+-- R1 & R4: a refill loader needs a fetch whenever it holds no usable shell of the pick (even if other shells are in
+-- it or it is full). If a usable shell of the pick is in the loader, no fetch is needed (R2 reorders it if behind).
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
     { { identifier = "railgunshell", condition = 100 } }, "refill")
-eq("refill: shells still in the loader stay", tostring(mismatched) .. " " .. reason, "false loader_has_shells")
+eq("refill: other shells in the loader still trigger fetch", tostring(mismatched) .. " " .. reason, "true mismatch")
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
     { { identifier = "nuclearshell", condition = 100 }, { identifier = "railgunshell", condition = 100 } }, "refill")
-eq("refill: the same when the choice is among them", tostring(mismatched) .. " " .. reason,
-    "false loader_has_shells")
+eq("refill: pick already in loader needs no fetch", tostring(mismatched) .. " " .. reason, "false already_loaded")
+mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
+    { { identifier = "railgunshell", condition = 100 }, { identifier = "nuclearshell", condition = 100 } }, "refill")
+eq("refill: pick behind another shell needs no fetch (reordered in place)", tostring(mismatched) .. " " .. reason,
+    "false already_loaded")
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6, {}, "refill")
 eq("refill: an empty loader takes the choice", tostring(mismatched) .. " " .. reason, "true mismatch")
 mismatched = logic.is_loader_mismatched("nuclearshell", 6,
@@ -293,6 +297,32 @@ eq("refill: a loader without slots is invalid", tostring(mismatched) .. " " .. r
 mismatched = logic.is_loader_mismatched("physicoriumammobox", 1,
     { { identifier = "coilgunammobox", condition = 100 } }, "single")
 eq("single: an explicit mode changes nothing", mismatched, true)
+
+-- R1: next shell (lowest occupied slot, whatever its condition) determines satisfaction on a refill loader.
+eq("R1: is_next_shell_wanted true when slot 0 is usable pick",
+    logic.is_next_shell_wanted("nuclearshell", {
+        { identifier = "nuclearshell", condition = 100 },
+        { identifier = "railgunshell", condition = 100 },
+    }), true)
+eq("R1: is_next_shell_wanted false when pick is behind another shell",
+    logic.is_next_shell_wanted("nuclearshell", {
+        { identifier = "railgunshell", condition = 100 },
+        { identifier = "nuclearshell", condition = 100 },
+    }), false)
+eq("R1: is_next_shell_wanted false when first slot is broken pick",
+    logic.is_next_shell_wanted("nuclearshell", {
+        { identifier = "nuclearshell", condition = 0 },
+        { identifier = "nuclearshell", condition = 100 },
+    }), false)
+eq("R1: is_next_shell_wanted false when first slot is broken foreign shell",
+    logic.is_next_shell_wanted("nuclearshell", {
+        { identifier = "railgunshell", condition = 0 },
+        { identifier = "nuclearshell", condition = 100 },
+    }), false)
+eq("R1: is_next_shell_wanted false on empty loader", logic.is_next_shell_wanted("nuclearshell", {}), false)
+eq("R1: is_next_shell_wanted false without want", logic.is_next_shell_wanted(nil, {
+    { identifier = "nuclearshell", condition = 100 },
+}), false)
 
 mismatched, reason = logic.is_loader_mismatched(nil, 1, { { identifier = "coilgunammobox", condition = 100 } })
 eq("no want: false", mismatched, false)
@@ -315,12 +345,17 @@ eq("is_swap_needed multi-slot reason", need_reason, "multi_slot")
 
 need, need_reason = logic.is_swap_needed("nuclearshell", 6,
     { { identifier = "railgunshell", condition = 100 } }, box_desc("nuclearshell", 100), "refill")
-eq("S1: refill with shells in the loader: no swap even with a candidate",
-    tostring(need) .. " " .. need_reason, "false loader_has_shells")
+eq("R4: refill with other shells and a candidate: swap at once",
+    tostring(need) .. " " .. need_reason, "true needs_swap")
+need, need_reason = logic.is_swap_needed("nuclearshell", 6,
+    { { identifier = "railgunshell", condition = 100 }, { identifier = "nuclearshell", condition = 100 } },
+    box_desc("nuclearshell", 100), "refill")
+eq("R2/R4: refill already holding pick shell: no swap",
+    tostring(need) .. " " .. need_reason, "false already_loaded")
 need, need_reason = logic.is_swap_needed("nuclearshell", 6, {}, box_desc("nuclearshell", 100), "refill")
-eq("S1: refill with an empty loader and a candidate: swap", tostring(need) .. " " .. need_reason, "true needs_swap")
+eq("R4: refill with an empty loader and a candidate: swap", tostring(need) .. " " .. need_reason, "true needs_swap")
 need, need_reason = logic.is_swap_needed("nuclearshell", 6, {}, nil, "refill")
-eq("S1: refill with an empty loader and no candidate: no swap", tostring(need) .. " " .. need_reason,
+eq("R5: refill with an empty loader and no candidate: no swap", tostring(need) .. " " .. need_reason,
     "false no_candidate")
 
 -- S1: the usable items of a loader by type, first to fire first.
@@ -432,56 +467,37 @@ eq("externally satisfied outcome",
 eq("externally satisfied sets no back-off", logic.is_backed_off(st, 100, 75.0), false)
 
 do
-    -- S1: a swap into a refill loader that got a shell the swap did not bring is called off: no back-off, no
-    -- exclusion. The shell the swap brings itself still ends it as completed or satisfied, and a loader that is still
-    -- empty changes nothing.
+    -- R6: a pending fetch into a refill loader ends early ONLY when the loader gets a usable pick shell some other way
+    -- (externally_satisfied). Foreign shells do not call the bot off (loader_refilled is removed).
     logic.start_pending_swap(st, 100, 76.0, {
         wanted = "nuclearshell", bot_name = "Bob", turret_name = "Railgun", box_id = 403, is_refill = true,
     })
     eq("a pending swap remembers a refill loader", st.pending[100].is_refill, true)
     local refill_entry_pending = st.pending[100]
-    eq("a refill loader that holds a shell the swap did not bring: loader_refilled",
-        logic.classify_pending_swap(refill_entry_pending, 77.0, false, false, false, true, true, true),
-        "loader_refilled")
-    eq("... still empty: the swap goes on",
-        logic.classify_pending_swap(refill_entry_pending, 77.0, false, false, false, true, true, false), "pending")
-    eq("... the swap's own shell in the loader, objective done: completed",
-        logic.classify_pending_swap(refill_entry_pending, 77.0, true, true, false, true, true, true), "completed")
-    eq("... the wanted type in the loader before the bot is done: satisfied, as before",
-        logic.classify_pending_swap(refill_entry_pending, 77.0, true, false, false, true, true, true),
+    eq("R6: refill fetch stays pending when loader lacks pick",
+        logic.classify_pending_swap(refill_entry_pending, 77.0, false, false, false, true, true), "pending")
+    eq("R6: swap's own shell in loader, objective done: completed",
+        logic.classify_pending_swap(refill_entry_pending, 77.0, true, true, false, true, true), "completed")
+    eq("R6: wanted type in loader before bot is done: externally_satisfied",
+        logic.classify_pending_swap(refill_entry_pending, 77.0, true, false, false, true, true),
         "externally_satisfied")
-    eq("... an old swap whose loader is still empty times out as before",
-        logic.classify_pending_swap(refill_entry_pending, 140.0, false, false, false, true, true, false), "timeout")
-    eq("loader_refilled ends the swap", logic.poll_pending_swap(st, 100, 77.0, false, false, false, true, true, true),
-        "loader_refilled")
-    eq("loader_refilled sets no back-off", logic.is_backed_off(st, 100, 77.0), false)
-    eq("loader_refilled does not exclude the box", logic.is_box_excluded(st, 100, 403, 77.0), false)
-    eq("loader_refilled clears the pending swap", logic.has_pending_swap(st, 100), false)
-    -- The loader filled while the bot was on its way: the put fails, the game drops the shell and abandons the move.
-    -- Both flags are set at one poll, and the loader's shell decides: no back-off, no exclusion.
-    logic.start_pending_swap(st, 100, 76.0, {
-        wanted = "nuclearshell", bot_name = "Bob", turret_name = "Railgun", box_id = 404, is_refill = true,
-    })
-    eq("an abandoned move into a loader that filled meanwhile is still loader_refilled",
-        logic.classify_pending_swap(st.pending[100], 77.0, false, false, true, false, true, true), "loader_refilled")
-    eq("... the same when polled", logic.poll_pending_swap(st, 100, 77.0, false, false, true, false, true, true),
-        "loader_refilled")
-    eq("... sets no back-off", logic.is_backed_off(st, 100, 77.0), false)
-    eq("... and does not exclude the box", logic.is_box_excluded(st, 100, 404, 77.0), false)
+    eq("R6: old swap times out as before",
+        logic.classify_pending_swap(refill_entry_pending, 140.0, false, false, false, true, true), "timeout")
+    eq("R6: externally_satisfied ends the swap without back-off or exclusion",
+        logic.poll_pending_swap(st, 100, 77.0, true, false, false, true, true), "externally_satisfied")
+    eq("R6: externally_satisfied sets no back-off", logic.is_backed_off(st, 100, 77.0), false)
+    eq("R6: externally_satisfied does not exclude box", logic.is_box_excluded(st, 100, 403, 77.0), false)
+    eq("R6: externally_satisfied clears pending swap", logic.has_pending_swap(st, 100), false)
     logic.start_pending_swap(st, 100, 78.0, { wanted = "nuclearshell", bot_name = "Bob", turret_name = "Coilgun" })
     eq("a swap without the refill field is not a refill swap", st.pending[100].is_refill, false)
-    eq("... and an empty loader state never calls it off",
-        logic.poll_pending_swap(st, 100, 79.0, false, false, false, true, true), "pending")
     logic.clear_pending_swap(st, 100)
 
-    -- S1: the game may take an item out of a loader to make room only where the box inside is being replaced, never
-    -- out of a refill loader.
+    -- R4: the game may remove 1 existing item when full for both single-slot and refill loaders.
     eq("may_remove_existing: a single-slot loader, as before", logic.may_remove_existing(false), true)
     eq("may_remove_existing: without a loader mode, as before", logic.may_remove_existing(nil), true)
-    eq("may_remove_existing: a refill loader", logic.may_remove_existing(true), false)
+    eq("R4: may_remove_existing: a refill loader allows removing 1 when full", logic.may_remove_existing(true), true)
 
-    -- S1: a refill loader with no free slot gets no swap, whatever its items are: nothing is taken out of it, and the
-    -- game's own reload clears unusable items before it loads.
+    -- R4: a refill loader full of broken or foreign shells still triggers a fetch (RemoveExistingMax = 1 makes room).
     local dead_shell = { identifier = "railgunshell", condition = 0 }
     local live_shell = { identifier = "railgunshell", condition = 100 }
     local function dead_shells(count)
@@ -497,14 +513,14 @@ do
     end
     eq("is_loader_mismatched: an empty refill loader", refill_mismatch({}), "true mismatch")
     eq("is_loader_mismatched: ... with some broken shells and room", refill_mismatch(dead_shells(5)), "true mismatch")
-    eq("is_loader_mismatched: ... full of broken shells is left to the game", refill_mismatch(dead_shells(6)),
-        "false loader_full")
-    eq("is_loader_mismatched: ... a usable shell among the broken ones waits for the next reload",
+    eq("R4: is_loader_mismatched: full of broken shells still triggers fetch", refill_mismatch(dead_shells(6)),
+        "true mismatch")
+    eq("R4: is_loader_mismatched: usable foreign shell among broken ones still triggers fetch",
         refill_mismatch({ dead_shell, live_shell, dead_shell, dead_shell, dead_shell, dead_shell }),
-        "false loader_has_shells")
-    eq("is_loader_mismatched: ... an unreadable list counts as room", refill_mismatch(nil), "true mismatch")
-    eq("is_swap_needed: a loader full of broken shells needs none",
-        logic.is_swap_needed("nuclearshell", 6, dead_shells(6), { id = 1 }, logic.LOADER_REFILL), false)
+        "true mismatch")
+    eq("is_loader_mismatched: ... an unreadable list counts as mismatch", refill_mismatch(nil), "true mismatch")
+    eq("R4: is_swap_needed: a loader full of broken shells with candidate swaps",
+        logic.is_swap_needed("nuclearshell", 6, dead_shells(6), { id = 1 }, logic.LOADER_REFILL), true)
     eq("is_loader_mismatched: a single-slot loader holding a broken box is swapped as before",
         logic.is_loader_mismatched("nuclearshell", 1, dead_shells(1), logic.LOADER_SINGLE), true)
 end
@@ -664,8 +680,8 @@ local refill_line = logic.format_list_entry({
     wanted = "nuclearshell",
     aboard_text = "nuclearshell x 2",
 })
-eq("S1: refill list entry", refill_line,
-    "[5] Railgun | loader: Railgun Loader (cap 6, choice loads at the next reload) | "
+eq("R9: refill list entry", refill_line,
+    "[5] Railgun | loader: Railgun Loader (cap 6, choice is swapped in as the next shot) | "
     .. "loaded: railgunshell x2, nuclearshell x1 | wanted: nuclearshell | aboard: nuclearshell x 2")
 check("S1: refill list entry is not marked multi-slot", string.find(refill_line, "multi-slot", 1, true) == nil)
 eq("S1: an empty refill loader lists as empty",
@@ -827,9 +843,155 @@ local function make_loader(id, name, prefab_id, tags, capacity, accept_tag, sub,
         contained = contained or {},
         components = { ItemContainer = container },
     })
-    for _, c in ipairs(loader_item.ContainedItems) do
-        c.Container = loader_item
+    -- Slot-based Inventory stub mirroring Inventory.cs (0-based slots, TryPutItem swaps inside one inventory).
+    local slots = {}
+    local inv = {
+        AllowSwappingContainedItems = true,
+        _slots = slots,
+        _synced_contained = nil,
+    }
+    local function rebuild_contained()
+        local list = {}
+        local n = 0
+        for i = 0, capacity - 1 do
+            local it = slots[i]
+            if it ~= nil then
+                n = n + 1
+                list[n] = it
+            end
+        end
+        loader_item.ContainedItems = list
+        inv._synced_contained = list
     end
+    local function sync_if_overwritten()
+        if loader_item.ContainedItems == inv._synced_contained then
+            return
+        end
+        for i = 0, capacity - 1 do
+            slots[i] = nil
+        end
+        for idx, it in ipairs(loader_item.ContainedItems or {}) do
+            if idx - 1 < capacity then
+                slots[idx - 1] = it
+                it.Container = loader_item
+                it.ParentInventory = inv
+            end
+        end
+        inv._synced_contained = loader_item.ContainedItems
+    end
+    function inv.set_slots(slot_map)
+        for i = 0, capacity - 1 do
+            slots[i] = nil
+        end
+        for slot, it in pairs(slot_map or {}) do
+            if type(slot) == "number" and slot >= 0 and slot < capacity and it ~= nil then
+                slots[slot] = it
+                it.Container = loader_item
+                it.ParentInventory = inv
+            end
+        end
+        rebuild_contained()
+    end
+    function inv.GetItemAt(slot)
+        sync_if_overwritten()
+        if type(slot) ~= "number" or slot < 0 or slot >= capacity then
+            return nil
+        end
+        return slots[slot]
+    end
+    function inv.FindIndex(target)
+        sync_if_overwritten()
+        for i = 0, capacity - 1 do
+            if slots[i] == target then
+                return i
+            end
+        end
+        return -1
+    end
+    function inv._remove_item(target)
+        sync_if_overwritten()
+        for i = 0, capacity - 1 do
+            if slots[i] == target then
+                slots[i] = nil
+                rebuild_contained()
+                return true
+            end
+        end
+        return false
+    end
+    function inv._set_slot(slot, item)
+        sync_if_overwritten()
+        slots[slot] = item
+        if item ~= nil then
+            item.Container = loader_item
+            item.ParentInventory = inv
+        end
+        rebuild_contained()
+    end
+    function inv.TryPutItem(item, slot, allow_swapping, _allow_combine, user)
+        sync_if_overwritten()
+        if type(slot) ~= "number" or slot < 0 or slot >= capacity or item == nil then
+            return false
+        end
+        if not container.CanBeContained(item) then
+            return false
+        end
+        local occupant = slots[slot]
+        if occupant == nil then
+            local prev_inv = item.ParentInventory
+            if prev_inv == inv then
+                for i = 0, capacity - 1 do
+                    if slots[i] == item then
+                        slots[i] = nil
+                        break
+                    end
+                end
+            elseif prev_inv ~= nil and prev_inv._remove_item ~= nil then
+                prev_inv._remove_item(item)
+            end
+            slots[slot] = item
+            item.Container = loader_item
+            item.ParentInventory = inv
+            rebuild_contained()
+            return true
+        end
+        if occupant == item then
+            return true
+        end
+        if allow_swapping ~= true or inv.AllowSwappingContainedItems == false or item.ParentInventory == nil then
+            return false
+        end
+        if occupant.IsInteractable ~= nil and occupant.IsInteractable(user) ~= true then
+            return false
+        end
+        local other_inv = item.ParentInventory
+        local other_idx = other_inv.FindIndex(item)
+        if other_idx < 0 then
+            return false
+        end
+        if other_inv == inv then
+            slots[slot] = item
+            slots[other_idx] = occupant
+            rebuild_contained()
+            return true
+        end
+        slots[slot] = item
+        item.Container = loader_item
+        item.ParentInventory = inv
+        other_inv._set_slot(other_idx, occupant)
+        rebuild_contained()
+        return true
+    end
+    container.Inventory = inv
+    loader_item.OwnInventory = inv
+    for idx, c in ipairs(loader_item.ContainedItems) do
+        c.Container = loader_item
+        c.ParentInventory = inv
+        if idx - 1 < capacity then
+            slots[idx - 1] = c
+        end
+    end
+    inv._synced_contained = loader_item.ContainedItems
     return loader_item, container
 end
 
@@ -1007,7 +1169,8 @@ local function setup_stubs(opts)
         HookMethodType = { Before = "Before", After = "After" },
         Patch = function(identifier, class_name, method_name, parameter_types, callback, hook_type)
             registration_order[#registration_order + 1] = "patch:" .. identifier
-            if opts.fail_patch then
+            if opts.fail_patch or (opts.fail_load_item == "patch"
+                and identifier == "turretammo.loaditem.isvalidcontainable.after") then
                 error("patch boom")
             end
             patches[identifier] = {
@@ -1027,11 +1190,39 @@ local function setup_stubs(opts)
     LuaUserData = {
         RegisterType = function(type_name)
             registration_order[#registration_order + 1] = "reg:" .. type_name
+            if opts.fail_load_item == "register" and type_name == "Barotrauma.AIObjectiveLoadItem" then
+                error("register load_item boom")
+            end
             registered_types[type_name] = true
             return { type_name = type_name }
         end,
         UnregisterType = function(type_name)
             registered_types[type_name] = nil
+        end,
+        MakePropertyAccessible = function(desc, member)
+            if opts.fail_load_item == "member" then
+                error("unlock property boom: " .. tostring(member))
+            end
+            if type(desc) == "table" then
+                desc._props = desc._props or {}
+                desc._props[member] = true
+            end
+        end,
+        MakeMethodAccessible = function(desc, member)
+            if type(desc) == "table" then
+                desc._methods = desc._methods or {}
+                desc._methods[member] = true
+            end
+        end,
+        MakeFieldAccessible = function(desc, member)
+            if opts.fail_load_item == "field_derived" and type(desc) == "table"
+                and desc.type_name == "Barotrauma.AIObjectiveLoadItem" then
+                error("field only on base")
+            end
+            if type(desc) == "table" then
+                desc._fields = desc._fields or {}
+                desc._fields[member] = true
+            end
         end,
         CreateStatic = function(type_name)
             created_statics[type_name] = true
@@ -1287,8 +1478,8 @@ check("list [1] shows coilgun loaded and aboard counts (excluding loader & other
     table.concat(lines, "\n"))
 check("list [1] excludes box inside loader (4 non-loader physicorium boxes aboard on sub)",
     has_line(lines, "physicoriumammobox x 4"), lines[1])
-check("list [5] says the railgun loader loads the choice at the next reload and lists its shells",
-    has_line(lines, "[5] Railgun | loader: Railgun Loader (cap 6, choice loads at the next reload) "
+check("list [5] says the railgun loader swaps the choice in as the next shot and lists its shells",
+    has_line(lines, "[5] Railgun | loader: Railgun Loader (cap 6, choice is swapped in as the next shot) "
         .. "| loaded: railgunshell x1"), lines[5])
 check("list [7] shows hardpoint with loader: none",
     has_line(lines, "[7] Hardpoint | loader: none | loaded: empty | wanted: none | aboard: none"), lines[7])
@@ -1436,20 +1627,26 @@ eq("pulse laser gunner swap returns false", crew_patch.callback(laser_comp, lase
 print = real_print
 eq("pulse laser picked EMP box", constructed_moves[4].box, laser_emp_box)
 
--- Railgun (capacity 6, refill loader): set writes the R1 tag and says the choice is loaded once the loader has no shell
--- left; while the loader still holds a shell CrewAIOperate leaves it alone (S1).
+-- Railgun (capacity 6, refill loader): set writes the R1 tag and says the choice is swapped in as the next shot;
+-- when the loader holds other shells and a spare of the pick is aboard, CrewAIOperate fetches one at once (R4).
 lines = run_cmd({ "set", "5", "nuclearshell" })
-check("railgun set says when the choice is loaded",
-    has_line(lines, "set [5] Railgun -> nuclearshell (a bot loads it when the loader has no shell left; "
-        .. "shells already in it stay)"), table.concat(lines, "|"))
+check("railgun set says choice is swapped in as the next shot",
+    has_line(lines, "set [5] Railgun -> nuclearshell (choice is swapped in as the next shot)"),
+    table.concat(lines, "|"))
 local rail_op = make_operate_objective(gunner)
 local rail_pt = { character = gunner.clone(9005), objective = rail_op, PreventExecution = false }
 clock = 15.0
-get_items_calls = 0
-eq("railgun holding a shell: returns 0 values", select("#", crew_patch.callback(rail_comp, rail_pt)), 0)
-eq("railgun holding a shell: PreventExecution false", rail_pt.PreventExecution, false)
-eq("railgun holding a shell: no candidate search run", get_items_calls, 0)
-eq("railgun holding a shell: no MoveItem built", #constructed_moves, 4)
+printed = {}
+print = function(line) printed[#printed + 1] = tostring(line) end
+eq("R4: railgun holding other shell fetches pick at once", crew_patch.callback(rail_comp, rail_pt), false)
+print = real_print
+eq("R4: railgun PreventExecution true", rail_pt.PreventExecution, true)
+eq("R4: railgun MoveItem built", #constructed_moves, 5)
+eq("R4: railgun MoveItem RemoveExistingWhenNecessary true", constructed_moves[5].RemoveExistingWhenNecessary, true)
+eq("R4: railgun MoveItem RemoveExistingMax 1", constructed_moves[5].RemoveExistingMax, 1)
+eq("R4: railgun MoveItem StoreRemovedItems true", constructed_moves[5].StoreRemovedItems, true)
+-- Release the railgun swap so later tests on turret 6 / coilgun / chaingun stay clean.
+run_cmd({ "clear", "5" })
 
 -- Self-loading turret (Behaviour 2: turretammosource + ItemContainer on turret itself).
 run_cmd({ "set", "6", "physicoriumammobox" })
@@ -1461,15 +1658,15 @@ printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
 eq("self-loading turret swaps", crew_patch.callback(self_comp, self_pt), false)
 print = real_print
-eq("self-loading turret targetContainer is self_container", constructed_moves[5].targetContainer, self_container)
-eq("self-loading turret skips box #403 reserved by coilgun and picks #402", constructed_moves[5].box, phys_box_far)
+eq("self-loading turret targetContainer is self_container", constructed_moves[6].targetContainer, self_container)
+eq("self-loading turret skips box #403 reserved by coilgun and picks #402", constructed_moves[6].box, phys_box_far)
 
 -- Behaviour 7: one swap objective per turret at a time.
 local pt_dup = { character = gunner, objective = coil_op, PreventExecution = false }
 clock = 16.5
 eq("pending swap blocks second objective on coilgun",
     select("#", crew_patch.callback(coil_comp, pt_dup)), 0)
-eq("still 5 total MoveItems", #constructed_moves, 5)
+eq("still 6 total MoveItems", #constructed_moves, 6)
 
 -- Completion logged via think when loader now holds wanted box (Condition > 0).
 coil_loader.ContainedItems = { phys_box_near }
@@ -1505,7 +1702,7 @@ check("back-off logged", has_line(printed, "[TurretAmmoOrders] back-off: Chaingu
 clock = 40.0
 local pt_bo = { character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false }
 eq("during back-off: returns 0 values", select("#", crew_patch.callback(chain_comp, pt_bo)), 0)
-eq("during back-off: still 5 MoveItems", #constructed_moves, 5)
+eq("during back-off: still 6 MoveItems", #constructed_moves, 6)
 -- After 30 s back-off expires (at 51.0), chaingun swaps again and skips excluded shred_box (#407) for shred_box_2.
 clock = 51.0
 prime_gunner_scan(chain_comp)
@@ -1516,9 +1713,9 @@ printed = {}
 print = function(line) printed[#printed + 1] = tostring(line) end
 eq("after back-off expires: swaps again", crew_patch.callback(chain_comp, pt_after_bo), false)
 print = real_print
-eq("6th MoveItem built after back-off", #constructed_moves, 6)
+eq("7th MoveItem built after back-off", #constructed_moves, 7)
 eq("after back-off, abandoned box #407 excluded and shred_box_2 (#411) picked",
-    constructed_moves[6].box, shred_box_2)
+    constructed_moves[7].box, shred_box_2)
 
 -- 60 s timeout on flak (started at 13.0 -> times out at 73.0) triggers abandon (Abandon = true) + back-off.
 clock = 73.0
@@ -1589,13 +1786,13 @@ check("clear [1] logs swap abandoned (clear)",
     has_line(lines, "swap abandoned (clear): Coilgun"), table.concat(lines, "|"))
 eq("clear [1] abandons pending objective", sent_mv2.Abandon, true)
 eq("coilgun R1 tag cleared", coil_turret.HasTag("ammowant:physicoriumammobox"), false)
--- chaingun still has pending move #6; clear all must abandon and log it too.
-eq("chaingun move #6 not yet abandoned before clear all", constructed_moves[6].Abandon, false)
+-- chaingun still has pending move #7; clear all must abandon and log it too.
+eq("chaingun move #7 not yet abandoned before clear all", constructed_moves[7].Abandon, false)
 lines = run_cmd({ "clear", "all" })
 check("clear all confirmed", has_line(lines, "cleared wanted ammo on"), table.concat(lines, "|"))
 check("clear all logs swap abandoned (clear all)",
     has_line(lines, "swap abandoned (clear all): Chaingun"), table.concat(lines, "|"))
-eq("clear all abandons pending chaingun objective", constructed_moves[6].Abandon, true)
+eq("clear all abandons pending chaingun objective", constructed_moves[7].Abandon, true)
 eq("chaingun R1 tag cleared", chain_turret.HasTag("ammowant:chaingunammoboxshredder"), false)
 
 -- Behaviour 8: runtime failure logs one rate-limited line, disables mod for the round, roundEnd re-enables.
@@ -3924,8 +4121,9 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("Q7: swapping unmanned row still shows Send", swapping_row.show_send, true)
     eq("Q7: swapping unmanned row disables Send", swapping_row.send_enabled, false)
 
-    -- S1: a refill loader (multi-slot railgun) keeps the shells it holds. Its row has tiles, and its status says
-    -- when the choice is loaded.
+    -- R1, R8 & R9: a refill loader (multi-slot railgun) uses the next-shot rule: Ready when next shell is the pick,
+    -- <bot> is swapping to <ammo> while fetching, otherwise single-slot texts; Send offered when unmanned, no usable
+    -- pick shell in loader, and spare aboard (whether or not other shells are in it). Per-type loader counts stay.
     local function refill_entry(changes)
         local entry = {
             index = 5, turret_id = 105, turret_name = "Railgun", loader_name = "Railgun Loader",
@@ -3963,24 +4161,24 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     end
 
     local refill_row = panel_model.build_row(refill_entry(), bob_list)
-    eq("S1: refill row mode", refill_row.loader_mode, "refill")
-    eq("S1: refill row shows tiles and is not multi-slot",
+    eq("R9: refill row mode", refill_row.loader_mode, "refill")
+    eq("R9: refill row shows tiles and is not multi-slot",
         tostring(refill_row.show_tiles) .. " " .. tostring(refill_row.is_multi_slot), "true false")
-    eq("S1: refill row, shells in the loader and the choice aboard", refill_row.status_text .. " | "
-        .. refill_row.status_color, "Next reload: Nuclear Railgun Shell | green")
-    eq("S1: refill row has a tile for the choice and one for the shells in the loader", #refill_row.tiles, 2)
+    eq("R8/R9: refill row with other shells and spare aboard offers Send a bot",
+        refill_row.status_text .. " | " .. refill_row.status_color, "Send a bot: Nuclear Railgun Shell | orange")
+    eq("R9: refill row has a tile for the choice and one for the shells in the loader", #refill_row.tiles, 2)
     local nuke_tile, shell_tile = refill_row.tiles[1], refill_row.tiles[2]
-    eq("S1: tiles are in name order", nuke_tile.identifier .. "," .. shell_tile.identifier, "nuclearshell,railgunshell")
-    eq("S1: the choice tile is chosen, not loaded, and counts the spare boxes",
+    eq("R9: tiles are in name order", nuke_tile.identifier .. "," .. shell_tile.identifier, "nuclearshell,railgunshell")
+    eq("R9: the choice tile is chosen, not loaded, and counts the spare boxes",
         tostring(nuke_tile.is_chosen) .. tostring(nuke_tile.is_loaded) .. nuke_tile.count_text, "truefalsex2")
-    eq("S1: the choice tile says when it is loaded",
-        nuke_tile.tooltip, "Nuclear Railgun Shell\nLoaded at the next reload\nClick again to clear")
-    eq("S1: the shell tile is loaded and counts the spare shells",
+    eq("R9: the choice tile has no Loaded at the next reload suffix",
+        nuke_tile.tooltip, "Nuclear Railgun Shell\nClick again to clear")
+    eq("R9: the shell tile is loaded and counts the spare shells",
         tostring(shell_tile.is_loaded) .. shell_tile.count_text .. shell_tile.loaded_pct, "truex3100")
-    eq("S1: the shell tile says how many are in the loader", shell_tile.tooltip, "Railgun Shell\n2 in the loader")
-    eq("S1: the shell tile is not dimmed and not chosen",
+    eq("R9: the shell tile keeps per-type count in the loader", shell_tile.tooltip, "Railgun Shell\n2 in the loader")
+    eq("R9: the shell tile is not dimmed and not chosen",
         tostring(shell_tile.is_dimmed) .. tostring(shell_tile.is_chosen), "falsefalse")
-    eq("S1: no Send while the loader holds shells", refill_row.show_send, false)
+    eq("R8: Send IS offered while loader holds other shells without pick", refill_row.show_send, true)
 
     local mixed_row = panel_model.build_row(refill_entry({
         contained = {
@@ -3989,53 +4187,67 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
             { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100, condition_pct = 100 },
         },
     }), bob_list)
-    eq("S1: the choice can be among the shells in the loader", mixed_row.tiles[1].tooltip,
-        "Nuclear Railgun Shell\n2 in the loader\nLoaded at the next reload\nClick again to clear")
-    eq("S1: ... and then its tile is loaded", mixed_row.tiles[1].is_loaded, true)
+    eq("R9: mixed loader keeps per-type count without next-reload suffix", mixed_row.tiles[1].tooltip,
+        "Nuclear Railgun Shell\n2 in the loader\nClick again to clear")
+    eq("R9: ... and then its tile is loaded", mixed_row.tiles[1].is_loaded, true)
+    eq("R8: Send is NOT offered when loader already holds a usable pick shell", mixed_row.show_send, false)
+    eq("R1/R9: pick behind another shell is NOT Ready yet",
+        mixed_row.status_text .. " | " .. mixed_row.status_color, "Moving to the front: Nuclear Railgun Shell | orange")
 
-    eq("S1: shells in the loader and none of the choice aboard",
+    eq("R9: other shells in loader and none of the choice aboard -> None left",
         status_of(refill_entry({ aboard = { { identifier = "railgunshell", name = "Railgun Shell", count = 3 } } })),
-        "Next reload: Nuclear Railgun Shell (none aboard) | red")
+        "None left: Nuclear Railgun Shell | red")
     local no_spare_row = panel_model.build_row(
         refill_entry({ aboard = { { identifier = "railgunshell", name = "Railgun Shell", count = 3 } } }), bob_list)
-    eq("S1: a choice with none aboard still has its tile, dimmed and at x0",
+    eq("R9: a choice with none aboard still has its tile, dimmed and at x0",
         no_spare_row.tiles[1].count_text .. tostring(no_spare_row.tiles[1].is_dimmed), "x0true")
-    eq("S1: the loader already holds the choice and none is left aboard",
+    eq("R1/R9: next shell is usable pick with none left aboard -> Ready",
         status_of(refill_entry({
             aboard = {},
             contained = { { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 } },
         })), "Ready: Nuclear Railgun Shell | green")
-    eq("S1: the loader holds the choice and more of it is aboard: the next reload, not Ready",
+    eq("R1/R9: next shell is usable pick with more aboard -> Ready",
         status_of(refill_entry({
-            contained = { { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 } },
-        })), "Next reload: Nuclear Railgun Shell | green")
+            contained = {
+                { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 },
+                { identifier = "railgunshell", name = "Railgun Shell", condition = 100 },
+            },
+        })), "Ready: Nuclear Railgun Shell | green")
+    eq("R1/R9: broken pick in slot 0 with usable pick behind -> NOT Ready",
+        status_of(refill_entry({
+            contained = {
+                { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 0 },
+                { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 },
+            },
+        })), "Moving to the front: Nuclear Railgun Shell | orange")
     local worn_row = panel_model.build_row(refill_entry({
         contained = {
             { identifier = "railgunshell", name = "Railgun Shell", condition = 60, condition_pct = 60 },
             { identifier = "railgunshell", name = "Railgun Shell", condition = 80, condition_pct = 80 },
         },
     }), bob_list)
-    eq("S1: the bar on a shell tile is the best of its type in the loader",
+    eq("R9: the bar on a shell tile is the best of its type in the loader",
         worn_row.tiles[2].identifier .. worn_row.tiles[2].loaded_pct, "railgunshell80")
-    check("S1: ... and its tooltip says how many of the type are in the loader",
+    check("R9: ... and its tooltip says how many of the type are in the loader",
         string.find(worn_row.tiles[2].tooltip, "2 in the loader", 1, true) ~= nil, worn_row.tiles[2].tooltip)
-    eq("S1: an empty loader and the choice aboard: send a bot", status_of(empty_refill_entry()),
+    eq("R9: an empty loader and the choice aboard: send a bot", status_of(empty_refill_entry()),
         "Send a bot: Nuclear Railgun Shell | orange")
     local empty_row = panel_model.build_row(empty_refill_entry(), bob_list)
-    eq("S1: an empty loader offers Send", tostring(empty_row.show_send) .. tostring(empty_row.send_enabled), "truetrue")
-    eq("S1: an empty loader without bots offers Send, disabled",
+    eq("R8: an empty loader offers Send", tostring(empty_row.show_send) .. tostring(empty_row.send_enabled), "truetrue")
+    eq("R8: an empty loader without bots offers Send, disabled",
         panel_model.build_row(empty_refill_entry(), {}).send_enabled, false)
-    eq("S1: an empty loader with a bot gunner waits for it",
+    eq("R9: an empty loader with a bot gunner waits for it",
         status_of(empty_refill_entry({ manned_by = { kind = "bot", name = "Bob" } })), "Waiting for Bob | orange")
-    eq("S1: ... and offers no Send",
+    eq("R8: ... and offers no Send",
         panel_model.build_row(empty_refill_entry({ manned_by = { kind = "bot", name = "Bob" } }), bob_list).show_send,
         false)
-    eq("S1: an empty loader with none of the choice aboard",
+    eq("R9: an empty loader with none of the choice aboard",
         status_of(empty_refill_entry({ aboard = {} })), "None left: Nuclear Railgun Shell | red")
-    eq("S1: a bot on its way with the shell", status_of(empty_refill_entry({ pending_bot = "Bob" })),
-        "Bob is loading Nuclear Railgun Shell | orange")
-    eq("S1: a back-off counts down", status_of(refill_entry({ backoff_seconds = 12.4 })), "Retrying in 13 s | orange")
-    eq("S1: without a choice bots reload as usual", status_of(refill_entry({ wanted = false, wanted_name = false })),
+    eq("R9: a bot on its way with the shell uses is swapping to",
+        status_of(empty_refill_entry({ pending_bot = "Bob" })),
+        "Bob is swapping to Nuclear Railgun Shell | orange")
+    eq("R9: a back-off counts down", status_of(refill_entry({ backoff_seconds = 12.4 })), "Retrying in 13 s | orange")
+    eq("R9: without a choice bots reload as usual", status_of(refill_entry({ wanted = false, wanted_name = false })),
         "No choice: bots reload as usual | grey")
     local no_choice_row = panel_model.build_row(refill_entry({ wanted = false, wanted_name = false }), bob_list)
     eq("S1: ... and the row still shows what the loader holds",
@@ -9297,6 +9509,12 @@ end)()
             not has_line(printed, "slow gunner:"), table.concat(printed, "|"))
         gunner_delay = 0.0
 
+        -- The round's first scan runs in these thinks: finish it before timing any.
+        send_delay = 0.0
+        for _ = 1, 5 do
+            t_think()
+        end
+
         -- Think below limit (14 ms): logs nothing.
         think_delay = 0.014
         printed = {}
@@ -10817,6 +11035,7 @@ end)()
         local turret, comp = make_turret(
             new_id(), name, "railgun", { "turret", "slowturret", "largeturret" }, r_sub, { loader }
         )
+        loader.linkedTo = { turret }
         setmetatable(container, {
             __index = function(_, key)
                 if key ~= "ContainedNonBrokenItemCount" then
@@ -10879,50 +11098,49 @@ end)()
         return tostring(n) .. tostring(pt.PreventExecution) .. tostring(#constructed_moves)
     end
 
-    -- S2: the loader runs dry between two checks of the gun. The check comes in that very frame, before the game's own
-    -- reload, and the shell of the choice goes in.
+    -- R7 / S2: dry-loader watch stays. With the pick loaded in slot 0, the loader is watched; when that last shell
+    -- is fired and the loader runs dry between checks, the check runs in that exact frame before vanilla reloads.
     start()
     local cabinet = new_cabinet()
-    local old_a, old_b = shell("railgunshell"), shell("railgunshell")
-    local gun = new_gun("Railgun", { old_a, old_b })
+    local loaded_nuke = shell("nuclearshell")
+    local gun = new_gun("Railgun", { loaded_nuke })
     local spare = shell("nuclearshell", cabinet)
-    items = { gun.turret, gun.loader, old_a, old_b, cabinet, spare }
+    items = { gun.turret, gun.loader, loaded_nuke, cabinet, spare }
     run_cmd({ "set", "1", "nuclearshell" })
     local op = operate()
     local n, _, pt = crew(gun, op)
-    eq("S1: a refill loader that holds shells is left alone", result_of(n, pt), "0false0")
+    eq("R1/R4: a refill loader already holding the pick starts no fetch", result_of(n, pt), "0false0")
     run_thinks(5)
     clock = clock + 1.0
     op = operate()
     n, _, pt = crew(gun, op)
-    eq("S1: ... also with a count of the boxes aboard and the choice among them", result_of(n, pt), "0false0")
+    eq("R1/R4: ... also with a fresh box count and another spare aboard", result_of(n, pt), "0false0")
     local reads_before = count_reads
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: between two checks the gun's shell count is read, once per frame", count_reads - reads_before, 1)
-    eq("S2: ... and nothing else happens while shells are left", result_of(n, pt), "0false0")
+    eq("R7: between two checks the gun's shell count is read, once per frame", count_reads - reads_before, 1)
+    eq("R7: ... and nothing else happens while the pick is loaded", result_of(n, pt), "0false0")
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     local first_value
     n, first_value, pt = crew(gun, op)
-    eq("S2: the loader runs dry 0.1 s after the last check: the check comes in that frame",
+    eq("R7: the loader runs dry 0.1 s after the last check: the check comes in that frame",
         tostring(first_value) .. result_of(n, pt), "false1true1")
     local move = constructed_moves[1]
-    eq("S2: it sends the shell of the choice from the cabinet", move and move.box, spare)
-    eq("S2: ... into the gun's loader", move and move.targetContainer, gun.container)
-    eq("S2: ... as a sub-objective of the gunner's operate objective", op.added_subs[1], move)
-    eq("S2: ... with nothing to store and an existing shell never replaced",
-        tostring(move and move.StoreRemovedItems) .. tostring(move and move.RemoveExistingMax), "false1")
-    eq("R2: ... and no shell that gets in on the way taken out to make room",
-        move and move.RemoveExistingWhenNecessary, false)
-    check("S2: the swap is logged", has_line(printed, "swap start: Railgun"), table.concat(printed, "|"))
+    eq("R4: it sends the shell of the choice from the cabinet", move and move.box, spare)
+    eq("R4: ... into the gun's loader", move and move.targetContainer, gun.container)
+    eq("R4: ... as a sub-objective of the gunner's operate objective", op.added_subs[1], move)
+    eq("R4: ... a shell pushed out later is stored, RemoveExistingWhenNecessary true, RemoveExistingMax 1",
+        tostring(move and move.StoreRemovedItems) .. tostring(move and move.RemoveExistingWhenNecessary)
+            .. tostring(move and move.RemoveExistingMax), "truetrue1")
+    check("R4: the swap is logged", has_line(printed, "swap start: Railgun"), table.concat(printed, "|"))
     reads_before = count_reads
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: afterwards the gun is not read between checks", count_reads - reads_before, 0)
-    eq("S2: ... and no second objective is added", result_of(n, pt), "0false1")
+    eq("R7: afterwards the gun is not read between checks while swap is pending", count_reads - reads_before, 0)
+    eq("R4: ... and no second objective is added", result_of(n, pt), "0false1")
 
-    -- S2: once per emptying. Nothing of the choice is aboard, so no swap starts and the loader stays empty.
+    -- R5 / R7: once per emptying. Nothing of the choice is aboard, so no swap starts and vanilla fires/reloads.
     start()
     local lone = shell("railgunshell")
     gun = new_gun("Railgun", { lone })
@@ -10938,15 +11156,15 @@ end)()
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: with none of the choice aboard nothing is injected and the game reloads", result_of(n, pt), "0false0")
-    eq("S2: ... the full check ran once, in the frame the loader ran dry", gun.tag_reads, 1)
+    eq("R5: with none of the choice aboard nothing is injected and the game reloads", result_of(n, pt), "0false0")
+    eq("R7: ... the full check ran once, in the frame the loader ran dry", gun.tag_reads, 1)
     count_reads = 0
     for _ = 1, 40 do
         clock = clock + 0.05
         crew(gun, op)
     end
-    eq("S2: ... and not again in the 40 frames after it", gun.tag_reads, 1)
-    check("S2: ... the shell count is read at the 4 checks a second only, not each frame",
+    eq("R7: ... and not again in the 40 frames after it", gun.tag_reads, 1)
+    check("R7: ... the shell count is read at the 4 checks a second only, not each frame",
         count_reads >= 1 and count_reads <= 9, tostring(count_reads))
     local refilled = shell("railgunshell")
     load_into(gun, { refilled })
@@ -10958,17 +11176,17 @@ end)()
         clock = clock + 0.05
         crew(gun, op)
     end
-    eq("S2: a check that finds shells again watches the loader again, one read per frame", count_reads, 4)
+    eq("R7: a check that finds shells again watches the loader again, one read per frame", count_reads, 4)
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     crew(gun, op)
-    eq("S2: ... and checks again the next time it runs dry", gun.tag_reads, 2)
+    eq("R7: ... and checks again the next time it runs dry", gun.tag_reads, 2)
 
-    -- S2: the loader runs dry while a bot is already on its way with a shell (sent by hand): the check that comes in
+    -- R7: the loader runs dry while a bot is already on its way with a shell (sent by hand): the check that comes in
     -- that frame ends at the open swap, and the gun is not looked at again each frame.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
@@ -10977,23 +11195,23 @@ end)()
     crew(gun, op)
     gun.loader.ContainedItems = {}
     got = run_cmd({ "send", "Bob", "Loader", "1" })
-    check("S2: a bot is sent to the empty loader", has_line(got, "sent Bob Loader to [1] Railgun (nuclearshell)"),
+    check("R8: a bot is sent to the empty loader", has_line(got, "sent Bob Loader to [1] Railgun (nuclearshell)"),
         table.concat(got, "|"))
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: the check in the frame the loader ran dry leaves the open swap alone (no second move)",
+    eq("R7: the check in the frame the loader ran dry leaves the open swap alone (no second move)",
         result_of(n, pt), "0false1")
     count_reads = 0
     for _ = 1, 14 do
         clock = clock + 0.016
         crew(gun, op)
     end
-    eq("S2: ... and the gun is not read again each frame while the swap is open", count_reads, 0)
+    eq("R7: ... and the gun is not read again each frame while the swap is open", count_reads, 0)
 
     -- S3: an old count of the boxes aboard is good enough for a refill loader, and for a single-slot one it is not.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell })
     local coil_box = make_ammo_box(new_id(), "coilgunammobox", 80, r_sub, 20, 0)
     local cg_loader = make_loader(
@@ -11049,7 +11267,7 @@ end)()
     round_end_hook()
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
@@ -11068,8 +11286,8 @@ end)()
     n, first_value, pt = crew(gun, op)
     eq("S3: ... then the choice goes in", tostring(first_value) .. result_of(n, pt), "false1true1")
 
-    -- S1: the game's own reload won the race: it is in the objective already, so nothing is added beside it (a second
-    -- shell would land behind its choice), and its shell stays. The next time the loader runs dry the choice goes in.
+    -- R7 / R4: if operate already has a sub-objective, do not start a fetch; once that sub-objective finishes and
+    -- leaves only a foreign shell in the loader, the next check immediately fetches the pick.
     start()
     cabinet = new_cabinet()
     gun = new_gun("Railgun", {})
@@ -11082,23 +11300,22 @@ end)()
     op = operate()
     op.SubObjectives = { { Identifier = { Value = "contain item" } } }
     n, _, pt = crew(gun, op)
-    eq("S1: with the game's reload in the objective already nothing is added", result_of(n, pt) .. #op.added_subs,
-        "0false00")
-    eq("S1: ... and no swap is started", select(2, TurretAmmoOrders.status_data()).pending[1], nil)
+    eq("R7: with a sub-objective already in operate nothing is added", result_of(n, pt) .. #op.added_subs, "0false00")
+    eq("R7: ... and no swap is started", select(2, TurretAmmoOrders.status_data()).pending[1], nil)
     local vanilla_shell = shell("railgunshell", gun.loader)
     load_into(gun, { vanilla_shell })
     items[#items + 1] = vanilla_shell
     op.SubObjectives = {}
     clock = clock + 0.3
-    n, _, pt = crew(gun, op)
-    eq("S1: the shell the game chose stays", result_of(n, pt), "0false0")
-    gun.loader.ContainedItems = {}
-    clock = clock + 0.05
     n, first_value, pt = crew(gun, op)
-    eq("S1: the next time the loader runs dry the choice goes in",
+    eq("R4: once sub-objective clears with foreign shell in loader, pick is fetched at once",
         tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R4: ... storing removed shell if full", constructed_moves[1] and constructed_moves[1].StoreRemovedItems, true)
+    eq("R4: ... allowing RemoveExistingWhenNecessary",
+        constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, true)
 
-    -- S1: the same when the game's reload has put its shell in within a second of the check that wanted to inject.
+    -- R2/R4: if a usable pick shell lands in the loader after a cached mismatch decision, no duplicate fetch starts and
+    -- the pick shell is reordered first instead.
     start()
     cabinet = new_cabinet()
     gun = new_gun("Railgun", {})
@@ -11111,36 +11328,17 @@ end)()
     op = operate()
     op.SubObjectives = { { Identifier = { Value = "contain item" } } }
     crew(gun, op)
-    vanilla_shell = shell("railgunshell", gun.loader)
-    load_into(gun, { vanilla_shell })
+    local foreign_first = shell("railgunshell", gun.loader)
+    local arrived_pick = shell("nuclearshell", gun.loader)
+    load_into(gun, { foreign_first, arrived_pick })
+    items[#items + 1] = foreign_first
+    items[#items + 1] = arrived_pick
     op.SubObjectives = {}
     clock = clock + 0.3
     n, _, pt = crew(gun, op)
-    eq("S1: a decision made before the game's reload landed does not add a second shell", result_of(n, pt), "0false0")
-
-    -- S1: the same when the count of shells cannot be read: the shell that the loader's items show keeps the choice
-    -- waiting.
-    start()
-    cabinet = new_cabinet()
-    local blind_options = {}
-    gun = new_gun("Railgun", {}, blind_options)
-    nuke_a = shell("nuclearshell", cabinet)
-    items = { gun.turret, gun.loader, cabinet, nuke_a }
-    run_cmd({ "set", "1", "nuclearshell" })
-    crew(gun, operate())
-    run_thinks(5)
-    clock = clock + 1.0
-    op = operate()
-    op.SubObjectives = { { Identifier = { Value = "contain item" } } }
-    crew(gun, op)
-    vanilla_shell = shell("railgunshell", gun.loader)
-    load_into(gun, { vanilla_shell })
-    blind_options.broken_count = true
-    op.SubObjectives = {}
-    clock = clock + 0.3
-    n, _, pt = crew(gun, op)
-    eq("S1: a shell that the loader's items show is not loaded behind when its count cannot be read",
-        result_of(n, pt), "0false0")
+    eq("R2/R4: pick arrived in slot 1 after cached decision: no fetch starts", result_of(n, pt), "0false0")
+    eq("R2: ... and pick is swapped into slot 0", gun.container.Inventory.GetItemAt(0), arrived_pick)
+    eq("R2: ... keeping foreign shell in slot 1", gun.container.Inventory.GetItemAt(1), foreign_first)
 
     -- A multi-slot loader that is not a railgun loader is left alone, empty or not.
     start()
@@ -11149,18 +11347,17 @@ end)()
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, cabinet, nuke_a }
     got = run_cmd({ "set", "1", "nuclearshell" })
-    check("S1: Set says that a multi-slot loader of another kind is not acted on",
+    check("R14: Set says that a multi-slot loader of another kind is not acted on",
         has_line(got, "set [1] Railgun -> nuclearshell (multi-slot loader: not acted on yet)"), table.concat(got, "|"))
     crew(gun, operate())
     run_thinks(5)
     clock = clock + 1.0
     n, _, pt = crew(gun, operate())
-    eq("S1: an empty multi-slot loader without the railgun tag is left alone", result_of(n, pt), "0false0")
+    eq("R14: an empty multi-slot loader without the railgun tag is left alone", result_of(n, pt), "0false0")
     local list_ok, list_data = TurretAmmoOrders.list_data()
-    eq("S1: ... it is listed as a multi loader", list_ok and list_data.turrets[1].loader_mode, "multi")
+    eq("R14: ... it is listed as a multi loader", list_ok and list_data.turrets[1].loader_mode, "multi")
 
-    -- A railgun linked to two loaders (a community submarine): only the first loader is read, as the README says, so
-    -- the choice goes into it while the second still holds a shell (the game reloads only when both are empty).
+    -- A railgun linked to two loaders (a community submarine): only the first loader is read.
     start()
     cabinet = new_cabinet()
     gun = new_gun("Railgun", {})
@@ -11178,12 +11375,12 @@ end)()
     run_thinks(5)
     clock = clock + 0.3
     n, first_value, pt = crew(gun, operate())
-    eq("S1: a gun linked to two loaders is read by its first loader only: the choice goes in while the second "
-        .. "holds a shell", tostring(first_value) .. result_of(n, pt), "false1true1")
-    eq("S1: ... into the first loader", constructed_moves[1] and constructed_moves[1].targetContainer, gun.container)
+    eq("two loaders: read by first loader only", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("two loaders: ... into first loader", constructed_moves[1] and constructed_moves[1].targetContainer,
+        gun.container)
     round_end_hook()
 
-    -- S1: a refill loader that already holds the choice is left alone like any other that holds shells.
+    -- R1/R4: a refill loader that already holds the pick in slot 0 starts no fetch (one shell per trip).
     start()
     cabinet = new_cabinet()
     local held_nuke = shell("nuclearshell")
@@ -11194,13 +11391,13 @@ end)()
     run_thinks(5)
     clock = clock + 1.0
     n, _, pt = crew(gun, operate())
-    eq("S1: a loader that holds the choice is left alone", result_of(n, pt), "0false0")
+    eq("R4: a loader that holds the pick starts no second trip", result_of(n, pt), "0false0")
     list_ok, list_data = TurretAmmoOrders.list_data()
-    eq("S1: ... it is listed as a refill loader", list_ok and list_data.turrets[1].loader_mode, "refill")
-    eq("S1: ... with the shells it holds", list_ok and #list_data.turrets[1].contained, 1)
+    eq("R4: ... it is listed as a refill loader", list_ok and list_data.turrets[1].loader_mode, "refill")
+    eq("R4: ... with the shells it holds", list_ok and #list_data.turrets[1].contained, 1)
 
-    -- S1 and the counts: shells inside any turret's loader, including another six-slot railgun loader, are neither
-    -- spare shells nor candidates.
+    -- Counts: shells inside any turret's loader, including another six-slot railgun loader, are neither spare nor
+    -- candidates.
     start()
     cabinet = new_cabinet()
     local held_1, held_2 = shell("nuclearshell"), shell("nuclearshell")
@@ -11210,20 +11407,20 @@ end)()
     items = { gun_a.turret, gun_a.loader, gun_b.turret, gun_b.loader, held_1, held_2, cabinet, in_cabinet }
     run_cmd({ "set", "1", "nuclearshell" })
     got = run_cmd({ "list" })
-    eq("S1: spare shells do not count the ones in either loader", #got, 2)
-    check("S1: ... first railgun", has_line(got, "[1] Railgun A | loader: Railgun A Loader (cap 6, choice loads at "
-        .. "the next reload) | loaded: empty | wanted: nuclearshell | aboard: nuclearshell x 1"),
+    eq("R9: spare shells do not count the ones in either loader", #got, 2)
+    check("R9: ... first railgun", has_line(got, "[1] Railgun A | loader: Railgun A Loader (cap 6, choice is swapped "
+        .. "in as the next shot) | loaded: empty | wanted: nuclearshell | aboard: nuclearshell x 1"),
         table.concat(got, "\n"))
-    check("S1: ... second railgun", has_line(got, "[2] Railgun B | loader: Railgun B Loader (cap 6, choice loads at "
-        .. "the next reload) | loaded: nuclearshell x2 | wanted: none | aboard: nuclearshell x 1"),
+    check("R9: ... second railgun", has_line(got, "[2] Railgun B | loader: Railgun B Loader (cap 6, choice is swapped "
+        .. "in as the next shot) | loaded: nuclearshell x2 | wanted: none | aboard: nuclearshell x 1"),
         table.concat(got, "\n"))
     op = operate()
     crew(gun_a, op)
     run_thinks(5)
     clock = clock + 0.3
     n, first_value, pt = crew(gun_a, op)
-    eq("S1: the empty loader gets the shell from the cabinet", tostring(first_value) .. result_of(n, pt), "false1true1")
-    eq("S1: ... and not one of the shells in the other loader", constructed_moves[1] and constructed_moves[1].box,
+    eq("R4: the empty loader gets the shell from the cabinet", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R4: ... and not one of the shells in the other loader", constructed_moves[1] and constructed_moves[1].box,
         in_cabinet)
     in_cabinet.Container = nil
     round_end_hook()
@@ -11231,16 +11428,18 @@ end)()
     items = { gun_a.turret, gun_a.loader, gun_b.turret, gun_b.loader, held_1, held_2, cabinet }
     run_cmd({ "set", "1", "nuclearshell" })
     got = run_cmd({ "list" })
-    check("S1: with only the other loader's shells left none is spare", has_line(got, "| aboard: none"),
+    check("R5: with only the other loader's shells left none is spare", has_line(got, "| aboard: none"),
         table.concat(got, "\n"))
     op = operate()
     crew(gun_a, op)
     run_thinks(5)
     clock = clock + 0.3
     n, _, pt = crew(gun_a, op)
-    eq("S1: ... and no shell is sent", result_of(n, pt), "0false0")
+    eq("R5: ... and no shell is sent", result_of(n, pt), "0false0")
 
-    -- S1: Send (panel and console) to a refill loader: only while it holds no usable shell.
+    -- R8: Send to a refill loader fetches even while other shells are in it; after Send completes into a loader with
+    -- room, R2 puts the new pick shell first; if the pick is already in the loader behind others, Send reorders and
+    -- says so without sending a bot.
     start()
     cabinet = new_cabinet()
     last_shell = shell("railgunshell")
@@ -11249,33 +11448,44 @@ end)()
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
     run_cmd({ "set", "1", "nuclearshell" })
     got = run_cmd({ "send", "Bob", "Loader", "1" })
-    check("S1: Send is refused while the loader holds shells", has_line(got, "its loader still holds shells, and "
-        .. "nuclearshell is loaded when it has none left"), table.concat(got, "|"))
-    eq("S1: ... and builds nothing", #constructed_moves, 0)
-    gun.loader.ContainedItems = {}
-    got = run_cmd({ "send", "Bob", "Loader", "1" })
-    check("S1: Send to the empty loader is accepted",
+    check("R8: Send is accepted while loader holds other shells",
         has_line(got, "sent Bob Loader to [1] Railgun (nuclearshell)"), table.concat(got, "|"))
-    eq("S1: ... with the box from the cabinet", constructed_moves[1] and constructed_moves[1].box, nuke_a)
-    eq("S1: ... as a top-level objective of the bot", helper.AIController.ObjectiveManager.added[1],
+    eq("R8: ... with the box from the cabinet", constructed_moves[1] and constructed_moves[1].box, nuke_a)
+    eq("R8: ... as a top-level objective of the bot", helper.AIController.ObjectiveManager.added[1],
         constructed_moves[1])
-    eq("R2: ... taking nothing out of a loader that gets a shell on the way",
-        constructed_moves[1].RemoveExistingWhenNecessary, false)
-    nuke_a.Container = gun.loader
-    gun.loader.ContainedItems = { nuke_a }
+    eq("R4: ... RemoveExistingWhenNecessary true, RemoveExistingMax 1, StoreRemovedItems true",
+        tostring(constructed_moves[1].RemoveExistingWhenNecessary) .. tostring(constructed_moves[1].RemoveExistingMax)
+            .. tostring(constructed_moves[1].StoreRemovedItems), "true1true")
+    -- Simulate Send putting nuke_a into slot 1 (room available, nothing removed from slot 0).
+    load_into(gun, { last_shell, nuke_a })
     constructed_moves[1].IsCompleted = true
-    clock = clock + 2.0
+    clock = clock + 0.1
     run_thinks(1)
-    check("S1: the delivery is logged as completed", has_line(printed, "swap completed: Railgun"),
+    check("R3/R8: Send completion settles immediately and logs completed", has_line(printed, "swap completed: Railgun"),
         table.concat(printed, "|"))
-    eq("S1: ... and no swap is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+    eq("R3/R8: ... and R2 reorders the newly loaded pick into slot 0", gun.container.Inventory.GetItemAt(0), nuke_a)
+    eq("R3/R8: ... keeping the other shell in slot 1", gun.container.Inventory.GetItemAt(1), last_shell)
+    eq("R8: ... and no swap is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+    -- Swap shells back so pick is behind again, then call Send: it reorders and says so without sending a bot.
+    load_into(gun, { last_shell, nuke_a })
+    got = run_cmd({ "send", "Bob", "Loader", "1" })
+    check("R8: Send when pick is already behind another shell reorders and says so",
+        has_line(got, "reordered [1] Railgun: nuclearshell is now the next shot"), table.concat(got, "|"))
+    eq("R8: ... without building a MoveItem", #constructed_moves, 1)
+    eq("R8: ... putting pick in slot 0", gun.container.Inventory.GetItemAt(0), nuke_a)
+    eq("R8: ... keeping other shell in slot 1", gun.container.Inventory.GetItemAt(1), last_shell)
+    -- Calling Send again when pick is already in slot 0 says already_loaded.
+    got = run_cmd({ "send", "Bob", "Loader", "1" })
+    check("R8: Send when pick is already first refuses with already_loaded",
+        has_line(got, "already_loaded"), table.concat(got, "|"))
+    eq("R8: ... still no second MoveItem", #constructed_moves, 1)
 
-    -- S1: the per-type click acts on every railgun whose loader the mod acts on (refill or single-slot) and leaves
-    -- another multi-slot loader out.
+    -- R3: per-type click acts on every railgun the mod acts on, skips other multi-slot loaders, and reorders both
+    -- newly set and already-set railgun loaders immediately.
     start()
     local rails = {
-        new_gun("Railgun A", {}),
-        new_gun("Railgun B", {}),
+        new_gun("Railgun A", { shell("railgunshell"), shell("nuclearshell") }),
+        new_gun("Railgun B", { shell("railgunshell"), shell("nuclearshell") }),
         new_gun("Railgun C", {}, { loader_tags = { "turretammosource" } }),
         new_gun("Railgun D", {}, { capacity = 1, loader_prefab = "railgunloadersinglevertical" }),
     }
@@ -11283,29 +11493,37 @@ end)()
     for _, one in ipairs(rails) do
         items[#items + 1] = one.turret
         items[#items + 1] = one.loader
+        for _, held in ipairs(one.loader.ContainedItems) do
+            items[#items + 1] = held
+        end
     end
-    -- The click works from the turrets the shared scan has found: a gun with a choice and an empty loader asks for it.
     run_cmd({ "set", "1", "nuclearshell" })
     crew(rails[1], operate())
     run_thinks(5)
-    run_cmd({ "clear", "1" })
+    -- Put Railgun A's pick back behind another shell while it ALREADY has the pick, so toggle_type covers both
+    -- already-set (Railgun A) and newly-set (Railgun B) refill loaders.
+    local a_reg, a_nuke = rails[1].loader.ContainedItems[2], rails[1].loader.ContainedItems[1]
+    load_into(rails[1], { a_reg, a_nuke })
+    local b_nuke = rails[2].loader.ContainedItems[2]
     local ok_type, message_type = TurretAmmoOrders.toggle_type(rails[1].turret.ID, "nuclearshell")
-    eq("S1: a click on a type sets the choice on the railguns the mod acts on",
-        tostring(ok_type) .. " " .. message_type, "true set 3 x Railgun A -> nuclearshell")
+    eq("R3: toggle_type sets the remaining acted-on railguns",
+        tostring(ok_type) .. " " .. message_type, "true set 2 x Railgun A -> nuclearshell")
+    eq("R3: toggle_type reordered already-set Railgun A", rails[1].container.Inventory.GetItemAt(0), a_nuke)
+    eq("R3: toggle_type reordered newly-set Railgun B", rails[2].container.Inventory.GetItemAt(0), b_nuke)
     local wants = {}
     for i, one in ipairs(rails) do
         wants[i] = tostring(one.turret.HasTag("ammowant:nuclearshell"))
     end
-    eq("S1: ... A and B (refill) and D (single-slot) have it, C (other multi-slot loader) does not",
+    eq("R14: A, B (refill) and D (single-slot) have pick; C (other multi-slot) does not",
         table.concat(wants, ","), "true,true,false,true")
     ok_type, message_type = TurretAmmoOrders.toggle_type(rails[1].turret.ID, "nuclearshell")
-    eq("S1: a second click clears it on the same three", tostring(ok_type) .. " " .. message_type,
+    eq("R3: second toggle_type clears all three", tostring(ok_type) .. " " .. message_type,
         "true cleared 3 x Railgun A (was nuclearshell)")
 
-    -- A gun whose shell count cannot be read is checked 4 times a second as before, and says so once.
+    -- A gun whose shell count cannot be read is checked 4 times a second as before, and logs once.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell }, { broken_count = true })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
@@ -11315,20 +11533,20 @@ end)()
     clock = clock + 1.0
     op = operate()
     n, _, pt = crew(gun, op)
-    eq("S2: a count that cannot be read does not stop the check", result_of(n, pt), "0false0")
-    check("S2: ... it is logged", has_line(printed, "error in shell count: "), table.concat(printed, "|"))
+    eq("R7: a count that cannot be read does not stop the check", result_of(n, pt), "0false0")
+    check("R7: ... it is logged", has_line(printed, "error in shell count: "), table.concat(printed, "|"))
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: ... the check just waits for its turn", result_of(n, pt), "0false0")
+    eq("R7: ... the check just waits for its turn", result_of(n, pt), "0false0")
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("S2: ... and the shell goes in then", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R7: ... and the shell goes in then", tostring(first_value) .. result_of(n, pt), "false1true1")
 
     -- A count that is not a number is no count either.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell }, { fake_count = "many" })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
@@ -11338,18 +11556,18 @@ end)()
     clock = clock + 1.0
     op = operate()
     n, _, pt = crew(gun, op)
-    eq("S2: a count that is not a number does not stop the check", result_of(n, pt), "0false0")
-    check("S2: ... it is logged as such", has_line(printed, "error in shell count: not a number"),
+    eq("R7: a count that is not a number does not stop the check", result_of(n, pt), "0false0")
+    check("R7: ... it is logged as such", has_line(printed, "error in shell count: not a number"),
         table.concat(printed, "|"))
     gun.loader.ContainedItems = {}
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("S2: ... and the shell goes in at the next check", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R7: ... and the shell goes in at the next check", tostring(first_value) .. result_of(n, pt), "false1true1")
 
     -- A loader that went away while it was watched ends in a check that finds no loader.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     gun = new_gun("Railgun", { last_shell })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
@@ -11364,15 +11582,14 @@ end)()
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: a loader that is gone is not an error and starts nothing", result_of(n, pt), "0false0")
-    check("S2: ... and nothing is logged", not has_line(printed, "error"), table.concat(printed, "|"))
+    eq("R7: a loader that is gone is not an error and starts nothing", result_of(n, pt), "0false0")
+    check("R7: ... and nothing is logged", not has_line(printed, "error"), table.concat(printed, "|"))
     round_end_hook()
 
-    -- R1: the loader runs dry on a frame that is also a scheduled check. The decision from the last check still says
-    -- the loader holds shells, and it must not be used: the choice goes in before the game's own reload.
+    -- R7: the loader runs dry on a frame that is also a scheduled check (after firing its pick shell).
     start()
     cabinet = new_cabinet()
-    local dry_a, dry_b = shell("railgunshell"), shell("railgunshell")
+    local dry_a, dry_b = shell("nuclearshell"), shell("nuclearshell")
     gun = new_gun("Railgun", { dry_a, dry_b })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, dry_a, dry_b, cabinet, nuke_a }
@@ -11384,19 +11601,19 @@ end)()
     crew(gun, op)
     clock = clock + 0.3
     n, _, pt = crew(gun, op)
-    eq("R1: a scheduled check with shells left changes nothing", result_of(n, pt), "0false0")
+    eq("R7: a scheduled check with pick left changes nothing", result_of(n, pt), "0false0")
     gun.loader.ContainedItems = {}
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("R1: dry on the frame of a scheduled check: the choice goes in",
+    eq("R7: dry on the frame of a scheduled check: the choice goes in",
         tostring(first_value) .. result_of(n, pt), "false1true1")
-    eq("R1: ... the shell of the choice", constructed_moves[1] and constructed_moves[1].box, nuke_a)
+    eq("R7: ... the shell of the choice", constructed_moves[1] and constructed_moves[1].box, nuke_a)
     round_end_hook()
 
-    -- R1: the same when the gunner works the gun under another objective in the frame the loader runs dry.
+    -- R7: the same when the gunner works the gun under another objective in the frame the loader runs dry.
     start()
     cabinet = new_cabinet()
-    dry_a, dry_b = shell("railgunshell"), shell("railgunshell")
+    dry_a, dry_b = shell("nuclearshell"), shell("nuclearshell")
     gun = new_gun("Railgun", { dry_a, dry_b })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, dry_a, dry_b, cabinet, nuke_a }
@@ -11409,13 +11626,49 @@ end)()
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     n, first_value, pt = crew(gun, operate())
-    eq("R1: dry in the frame the gun gets another objective: the choice goes in",
+    eq("R7: dry in the frame the gun gets another objective: the choice goes in",
         tostring(first_value) .. result_of(n, pt), "false1true1")
     round_end_hook()
 
-    -- R2: nothing is ever taken out of a railgun loader. A loader full of broken shells (Condition 0; only a console
-    -- spawn or another mod gets there, as a fired shell leaves the loader) has no free slot, so no shell is sent: the
-    -- game's own reload takes the broken ones out before it loads. A loader with room is sent the choice as before.
+    -- R4: full loader of 6 usable foreign shells fetches 1 pick shell with RemoveExistingWhenNecessary = true,
+    -- RemoveExistingMax = 1, StoreRemovedItems = true. Full loader of 6 broken shells fetches with StoreRemovedItems
+    -- = false (drops the broken shell).
+    start()
+    cabinet = new_cabinet()
+    local six_usable = {}
+    for i = 1, 6 do
+        six_usable[i] = shell("railgunshell")
+    end
+    gun = new_gun("Railgun", six_usable)
+    nuke_a = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, cabinet, nuke_a }
+    for _, one in ipairs(six_usable) do
+        items[#items + 1] = one
+    end
+    run_cmd({ "set", "1", "nuclearshell" })
+    op = operate()
+    crew(gun, op)
+    run_thinks(5)
+    clock = clock + 0.3
+    n, first_value, pt = crew(gun, op)
+    eq("R4: full loader of 6 usable foreign shells fetches at once",
+        tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R4: ... RemoveExistingWhenNecessary true, RemoveExistingMax 1, StoreRemovedItems true",
+        tostring(constructed_moves[1].RemoveExistingWhenNecessary)
+            .. tostring(constructed_moves[1].RemoveExistingMax)
+            .. tostring(constructed_moves[1].StoreRemovedItems), "true1true")
+    -- Simulate game removing exactly 1 shell from slot 0 and placing nuke_a in slot 0: 6 shells remain, 5 old + 1 pick.
+    local remaining_after_full = { nuke_a, six_usable[2], six_usable[3], six_usable[4], six_usable[5], six_usable[6] }
+    six_usable[1].Container = nil
+    load_into(gun, remaining_after_full)
+    constructed_moves[1].IsCompleted = true
+    op.SubObjectives = {}
+    clock = clock + 0.1
+    crew(gun, op)
+    eq("R4: full loader loses exactly one shell and holds 6", #gun.loader.ContainedItems, 6)
+    eq("R4: ... with pick in slot 0", gun.container.Inventory.GetItemAt(0), nuke_a)
+    round_end_hook()
+
     start()
     cabinet = new_cabinet()
     local broken = {}
@@ -11433,77 +11686,53 @@ end)()
     crew(gun, op)
     run_thinks(5)
     clock = clock + 0.3
-    n, _, pt = crew(gun, op)
-    eq("R2: a loader full of broken shells is left to the game's own reload", result_of(n, pt), "0false0")
-    got = run_cmd({ "send", "Bob", "Loader", "1" })
-    check("R2: ... and Send says why", has_line(got, "its loader is full of unusable shells, which the game takes out "
-        .. "when it reloads"), table.concat(got, "|"))
-    eq("R2: ... and builds nothing", #constructed_moves, 0)
-    round_end_hook()
-
-    start()
-    cabinet = new_cabinet()
-    broken = {}
-    for i = 1, 5 do
-        broken[i] = shell("railgunshell", nil, 0)
-    end
-    gun = new_gun("Railgun", broken)
-    nuke_a = shell("nuclearshell", cabinet)
-    items = { gun.turret, gun.loader, cabinet, nuke_a }
-    for _, one in ipairs(broken) do
-        items[#items + 1] = one
-    end
-    run_cmd({ "set", "1", "nuclearshell" })
-    op = operate()
-    crew(gun, op)
-    run_thinks(5)
-    clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("R2: five broken shells in a loader of six leave room: the choice goes in",
-        tostring(first_value) .. result_of(n, pt), "false1true1")
-    eq("R2: ... and the game may take nothing out to make room",
-        constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, false)
+    eq("R4: full loader of 6 broken shells fetches pick", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R4: ... RemoveExistingWhenNecessary true, RemoveExistingMax 1, StoreRemovedItems true",
+        tostring(constructed_moves[1].RemoveExistingWhenNecessary)
+            .. tostring(constructed_moves[1].RemoveExistingMax)
+            .. tostring(constructed_moves[1].StoreRemovedItems), "true1true")
     round_end_hook()
 
-    -- R2: the loader gets a shell from someone else (the game's reload, a player, the Load Items order) while the bot
-    -- is on its way. That shell stays, the bot is called off with no wait, and the choice goes in the next time the
-    -- loader runs dry.
+    -- R6: a foreign shell put into the loader while a fetch is pending does NOT call the bot off; only a usable pick
+    -- shell ends the fetch early (externally_satisfied), and R2 reorders it first.
     start()
     cabinet = new_cabinet()
     gun = new_gun("Railgun", {})
     nuke_a = shell("nuclearshell", cabinet)
-    items = { gun.turret, gun.loader, cabinet, nuke_a }
+    local nuke_b_ext = shell("nuclearshell", cabinet)
+    items = { gun.turret, gun.loader, cabinet, nuke_a, nuke_b_ext }
     run_cmd({ "set", "1", "nuclearshell" })
     op = operate()
     crew(gun, op)
     run_thinks(5)
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("R2: the bot is sent to the empty loader", tostring(first_value) .. result_of(n, pt), "false1true1")
+    eq("R6: bot is sent to empty loader", tostring(first_value) .. result_of(n, pt), "false1true1")
     local sent_move = constructed_moves[1]
     local other_shell = shell("railgunshell", gun.loader)
     load_into(gun, { other_shell })
     items[#items + 1] = other_shell
     clock = clock + 2.0
     run_thinks(1)
-    check("R2: a shell that got in meanwhile calls the bot off",
-        has_line(printed, "swap abandoned (loader has shells again): Railgun"), table.concat(printed, "|"))
-    eq("R2: ... the bot's move is abandoned", sent_move.Abandon, true)
-    eq("R2: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
-    check("R2: ... and no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
-    eq("R2: ... the shell that got in stays", gun.loader.ContainedItems[1], other_shell)
-    clock = clock + 0.3
-    n, _, pt = crew(gun, op)
-    eq("R2: ... and the choice waits for the next reload", result_of(n, pt), "0false1")
-    -- The game drops an abandoned sub-objective from the operate objective on its next update.
-    op.SubObjectives = {}
-    gun.loader.ContainedItems = {}
-    clock = clock + 0.05
-    n, first_value, pt = crew(gun, op)
-    eq("R2: ... then it goes in at once", tostring(first_value) .. result_of(n, pt), "false1true2")
+    check("R6: a foreign shell put in meanwhile does NOT call the bot off",
+        not has_line(printed, "swap abandoned"), table.concat(printed, "|"))
+    eq("R6: ... the bot's move is still active", sent_move.Abandon, false)
+    eq("R6: ... swap stays pending", #select(2, TurretAmmoOrders.status_data()).pending, 1)
+    -- Now a usable pick shell arrives in slot 1 (behind the foreign shell): ends as externally_satisfied and reorders.
+    load_into(gun, { other_shell, nuke_b_ext })
+    clock = clock + 2.0
+    run_thinks(1)
+    check("R6: a usable pick shell ends the fetch early (loader already satisfied)",
+        has_line(printed, "swap abandoned (loader already satisfied): Railgun"), table.concat(printed, "|"))
+    eq("R6: ... move is abandoned with no back-off", sent_move.Abandon, true)
+    check("R6: ... no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
+    eq("R3/R6: ... and the arrived pick shell is reordered into slot 0",
+        gun.container.Inventory.GetItemAt(0), nuke_b_ext)
+    eq("R3/R6: ... keeping the foreign shell in slot 1", gun.container.Inventory.GetItemAt(1), other_shell)
     round_end_hook()
 
-    -- R2: a swap that goes on under a new order for the same gun still takes nothing out of the loader.
+    -- Carry over swap under a new order for the same gun keeps RemoveExistingWhenNecessary = true.
     start()
     cabinet = new_cabinet()
     gun = new_gun("Railgun", {})
@@ -11522,21 +11751,18 @@ end)()
     op.SubObjectives = {}
     clock = clock + 2.0
     run_thinks(1)
-    check("R2: the swap goes on under the new order", has_line(printed, "swap goes on under a new order: Railgun"),
+    check("carry over: swap goes on under new order", has_line(printed, "swap goes on under a new order: Railgun"),
         table.concat(printed, "|"))
-    eq("R2: ... with a new move for the same shell", constructed_moves[2] and constructed_moves[2].box,
-        first_move and first_move.box)
-    eq("R2: ... that takes nothing out of the loader",
-        constructed_moves[2] and constructed_moves[2].RemoveExistingWhenNecessary, false)
+    eq("carry over: same shell", constructed_moves[2] and constructed_moves[2].box, first_move and first_move.box)
+    eq("carry over: RemoveExistingWhenNecessary true",
+        constructed_moves[2] and constructed_moves[2].RemoveExistingWhenNecessary, true)
+    eq("carry over: a shell pushed out later is stored",
+        constructed_moves[2] and constructed_moves[2].StoreRemovedItems, true)
     rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
     round_end_hook()
 
-    -- R2: the gun has another loader when the order is given again (the bot ignores the first one now). A swap built
-    -- for a single-slot loader is not carried into a railgun loader, where the game may take a shell out to make
-    -- room; one built for a railgun loader is not carried into a single-slot loader, which it could not make room in,
-    -- nor into a loader the mod does not act on, nor into another railgun loader, which neither the poll nor the
-    -- gunner's dispatch has looked at for shells. It is released with no back-off, and the gun's next check starts
-    -- from the loader it has now. The new order comes through the poll, or (via_hook) through the gunner's own call.
+    -- Carry over still releases when the loader changes type (single <-> refill <-> multi) or to another railgun
+    -- loader.
     local SIDE_RAIL = { prefab = "railgunloadersmall", capacity = 6, tags = RAIL_TAGS, holds = true }
     local SIDE_MULTI = { prefab = "modloader", capacity = 3, tags = { "turretammosource" } }
     for _, case in ipairs({
@@ -11582,9 +11808,9 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R2: " .. case.label .. ": the bot is sent to the first loader",
+        eq("loader switch: " .. case.label .. ": bot sent to first loader",
             tostring(first_value) .. result_of(n, pt), "false1true1")
-        eq("R2: ... into that loader", constructed_moves[1] and constructed_moves[1].targetContainer,
+        eq("loader switch: ... into that loader", constructed_moves[1] and constructed_moves[1].targetContainer,
             case.single_first and side_container or gun.container)
         first_move = constructed_moves[1]
         bot.AIController.IgnoredItems = { first_loader }
@@ -11599,20 +11825,23 @@ end)()
             clock = clock + 2.0
             run_thinks(1)
         end
-        check("R2: ... a new order for the gun releases the swap, as the loader changed",
+        check("loader switch: ... new order releases swap (loader changed)",
             has_line(printed, "swap abandoned (new order, loader changed): Railgun"), table.concat(printed, "|"))
-        eq("R2: ... the first move is abandoned", first_move and first_move.Abandon, true)
-        eq("R2: ... and no second move is built", #constructed_moves, 1)
-        eq("R2: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
-        check("R2: ... and no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
+        eq("loader switch: ... first move abandoned", first_move and first_move.Abandon, true)
+        -- If triggered via_hook, after releasing the old swap, crew() continues and may start a new move for the
+        -- new loader (if it is an acted-on loader without the pick).
+        if not case.via_hook then
+            eq("loader switch: ... no second move built in poll", #constructed_moves, 1)
+            eq("loader switch: ... nothing pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+        end
+        check("loader switch: ... no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
         bot.AIController.IgnoredItems = {}
         rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
         round_end_hook()
     end
 
     do
-        -- A swap built for a single-slot loader still goes on into another single-slot loader of the gun, as it
-        -- always did, and the poll then watches that loader: the choice put into it ends the swap.
+        -- Two single-slot loaders carry over as before.
         start()
         cabinet = new_cabinet()
         gun = new_gun("Railgun", {}, { capacity = 1, loader_tags = { "turretammosource" } })
@@ -11628,7 +11857,7 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R2: two single-slot loaders: the bot is sent to the first", tostring(first_value) .. result_of(n, pt),
+        eq("R14: two single-slot loaders: bot sent to first", tostring(first_value) .. result_of(n, pt),
             "false1true1")
         bot.AIController.IgnoredItems = { side_loader }
         op_new = operate()
@@ -11637,25 +11866,24 @@ end)()
         op.SubObjectives = {}
         clock = clock + 2.0
         run_thinks(1)
-        check("R2: ... a new order carries the swap over to the other loader",
+        check("R14: ... new order carries swap over to other single-slot loader",
             has_line(printed, "swap goes on under a new order: Railgun"), table.concat(printed, "|"))
-        eq("R2: ... with a new move into it", constructed_moves[2] and constructed_moves[2].targetContainer,
+        eq("R14: ... with a new move into it", constructed_moves[2] and constructed_moves[2].targetContainer,
             gun.container)
         load_into(gun, { nuke_a })
         clock = clock + 2.0
         run_thinks(1)
-        check("R2: ... and the poll watches that loader: the choice in it ends the swap",
+        check("R14: ... poll watches that loader",
             has_line(printed, "swap abandoned (loader already satisfied): Railgun"), table.concat(printed, "|"))
         bot.AIController.IgnoredItems = {}
         rawset(bot.AIController.ObjectiveManager, "CurrentObjective", nil)
         round_end_hook()
     end
 
-    -- S2: the shell count stops being readable while the loader is watched: the watch ends, the decision from the last
-    -- check is dropped, and the next check looks at the loader itself.
+    -- R7: the shell count stops being readable while the loader is watched: watch ends, next check looks at loader.
     start()
     cabinet = new_cabinet()
-    last_shell = shell("railgunshell")
+    last_shell = shell("nuclearshell")
     local count_options = {}
     gun = new_gun("Railgun", { last_shell }, count_options)
     nuke_a = shell("nuclearshell", cabinet)
@@ -11670,16 +11898,15 @@ end)()
     gun.loader.ContainedItems = {}
     clock = clock + 0.05
     n, _, pt = crew(gun, op)
-    eq("S2: a count that stops being readable between two checks is not an error", result_of(n, pt), "0false0")
-    check("S2: ... it is logged", has_line(printed, "error in shell count: "), table.concat(printed, "|"))
+    eq("R7: a count that stops being readable between two checks is not an error", result_of(n, pt), "0false0")
+    check("R7: ... it is logged", has_line(printed, "error in shell count: "), table.concat(printed, "|"))
     clock = clock + 0.3
     n, first_value, pt = crew(gun, op)
-    eq("S2: ... and the next check looks at the loader itself", tostring(first_value) .. result_of(n, pt),
+    eq("R7: ... and the next check looks at the loader itself", tostring(first_value) .. result_of(n, pt),
         "false1true1")
     round_end_hook()
 
-    -- S3: a count of the boxes aboard that is 15 s old or more is used, and a new one is asked for (for the gun
-    -- alone: an empty loader, nothing of the choice aboard, so no swap and no other gun asks for it).
+    -- S3: a count of the boxes aboard that is 15 s old or more is used, and a new one is asked for.
     for _, age in ipairs({ 10.0, 20.0 }) do
         start()
         cabinet = new_cabinet()
@@ -11699,7 +11926,7 @@ end)()
     end
 
     do
-        -- R2: a broken shell (Condition 0) that gets into the loader on the way is no shell: the bot is not called off.
+        -- R6: a broken shell put in while pending does not call the bot off.
         start()
         cabinet = new_cabinet()
         gun = new_gun("Railgun", {})
@@ -11711,65 +11938,71 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R2: the bot is sent to the empty loader (broken shell case)",
+        eq("R6: bot sent to empty loader (broken shell case)",
             tostring(first_value) .. result_of(n, pt), "false1true1")
         local broken_one = shell("railgunshell", gun.loader, 0)
         load_into(gun, { broken_one })
         items[#items + 1] = broken_one
         clock = clock + 2.0
         run_thinks(1)
-        check("R2: ... a broken shell that got in meanwhile does not call the bot off",
+        check("R6: ... a broken shell that got in meanwhile does not call the bot off",
             not has_line(printed, "swap abandoned"), table.concat(printed, "|"))
-        eq("R2: ... the swap goes on", #select(2, TurretAmmoOrders.status_data()).pending, 1)
+        eq("R6: ... the swap goes on", #select(2, TurretAmmoOrders.status_data()).pending, 1)
         round_end_hook()
     end
 
     do
-        -- R3: the bot's move is done and it is back at the gun. The finished swap is settled in the first call after
-        -- it, not at the next 1 s poll, so the loader is watched again before the gun fires that shell, and the choice
-        -- goes in again in the frame the loader runs dry (the game would reload with its own pick in that frame).
+        -- R3/R4/R7: settle-in-next-call when fetch completes into a loader with room (other shell in slot 0, pick
+        -- lands in slot 1): R2 puts pick in slot 0 BEFORE the gun can fire, and the loader is watched again so when
+        -- empty the next pick goes in in the dry frame.
         start()
         cabinet = new_cabinet()
-        gun = new_gun("Railgun", {})
+        local existing_reg = shell("railgunshell")
+        gun = new_gun("Railgun", { existing_reg })
         nuke_a = shell("nuclearshell", cabinet)
         local nuke_b = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, cabinet, nuke_a, nuke_b }
+        items = { gun.turret, gun.loader, existing_reg, cabinet, nuke_a, nuke_b }
         run_cmd({ "set", "1", "nuclearshell" })
         op = operate()
         crew(gun, op)
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R3: the bot is sent to the empty loader", tostring(first_value) .. result_of(n, pt), "false1true1")
+        eq("R3/R4: bot sent to loader with room holding foreign shell", tostring(first_value) .. result_of(n, pt),
+            "false1true1")
         local done_move = constructed_moves[1]
         done_move.IsCompleted = true
-        load_into(gun, { done_move.box })
+        -- Room available: existing_reg stays in slot 0, newly loaded pick lands in slot 1.
+        load_into(gun, { existing_reg, done_move.box })
         op.SubObjectives = {}
         clock = clock + 0.1
         n, _, pt = crew(gun, op)
-        eq("R3: the first call after the move leaves the game's reload alone", result_of(n, pt), "0false1")
-        check("R3: ... and settles the finished swap in that call", has_line(printed, "swap completed: Railgun"),
+        eq("R3: first call after move settles swap and lets gun fire", result_of(n, pt), "0false1")
+        check("R3: ... logs swap completed in that call", has_line(printed, "swap completed: Railgun"),
             table.concat(printed, "|"))
+        eq("R3: ... R2 reordered newly loaded pick into slot 0 before gun can fire",
+            gun.container.Inventory.GetItemAt(0), done_move.box)
+        eq("R4: ... loader with room lost no shell (existing_reg stays in slot 1)",
+            gun.container.Inventory.GetItemAt(1), existing_reg)
+        eq("R4: ... total shells in loader is 2", #gun.loader.ContainedItems, 2)
         eq("R3: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
         count_reads = 0
         clock = clock + 0.05
         crew(gun, op)
-        eq("R3: ... and the loader is watched from then on: its shell count is read", count_reads, 1)
+        eq("R7: ... and loader is watched from then on", count_reads, 1)
         gun.loader.ContainedItems = {}
         clock = clock + 0.05
         n, first_value, pt = crew(gun, op)
-        eq("R3: the gun fires that shell: the choice goes in again in that frame",
+        eq("R7: when loader runs dry, next pick goes in in that exact frame",
             tostring(first_value) .. result_of(n, pt), "false1true2")
-        check("R3: ... with the other shell",
+        check("R7: ... with the other shell",
             constructed_moves[2] ~= nil and constructed_moves[2].box ~= done_move.box, "second move: "
             .. tostring(constructed_moves[2] and constructed_moves[2].box))
         round_end_hook()
     end
 
     do
-        -- R3: the bot's move is abandoned because a shell got into the loader first (its put failed). The swap is
-        -- settled in the gun's next call: that shell stays, there is no back-off, and the loader is watched from then
-        -- on, so the choice goes in when that shell is fired.
+        -- Abandoned refill move is settled in the gun's next call, triggers back-off and box exclusion.
         start()
         cabinet = new_cabinet()
         gun = new_gun("Railgun", {})
@@ -11781,67 +12014,24 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R3: the bot is sent to the empty loader (a shell gets in first)",
-            tostring(first_value) .. result_of(n, pt), "false1true1")
-        local lost_move = constructed_moves[1]
-        local game_shell = shell("railgunshell", gun.loader)
-        load_into(gun, { game_shell })
-        items[#items + 1] = game_shell
-        lost_move.Abandon = true
-        op.SubObjectives = {}
-        clock = clock + 0.05
-        n, _, pt = crew(gun, op)
-        eq("R3: the first call after an abandoned move leaves the game's reload alone", result_of(n, pt), "0false1")
-        check("R3: ... and settles the swap in that call: the loader has shells again",
-            has_line(printed, "swap abandoned (loader has shells again): Railgun"), table.concat(printed, "|"))
-        check("R3: ... with no back-off", not has_line(printed, "back-off"), table.concat(printed, "|"))
-        eq("R3: ... nothing is pending", #select(2, TurretAmmoOrders.status_data()).pending, 0)
-        count_reads = 0
-        clock = clock + 0.05
-        crew(gun, op)
-        eq("R3: ... and the loader is watched from then on: its shell count is read", count_reads, 1)
-        gun.loader.ContainedItems = {}
-        clock = clock + 0.05
-        n, first_value, pt = crew(gun, op)
-        eq("R3: the shell that got in is fired: the choice goes in again in that frame",
-            tostring(first_value) .. result_of(n, pt), "false1true2")
-        round_end_hook()
-    end
-
-    do
-        -- R3: a move abandoned with the loader still empty (the box is gone, the way is blocked) is settled in the
-        -- gun's next call like any abandoned swap: the box is left out for a while and the gun backs off.
-        start()
-        cabinet = new_cabinet()
-        gun = new_gun("Railgun", {})
-        nuke_a = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, cabinet, nuke_a }
-        run_cmd({ "set", "1", "nuclearshell" })
-        op = operate()
-        crew(gun, op)
-        run_thinks(5)
-        clock = clock + 0.3
-        n, first_value, pt = crew(gun, op)
-        eq("R3: the bot is sent to the empty loader (its move is abandoned)",
-            tostring(first_value) .. result_of(n, pt), "false1true1")
+        eq("R3: bot sent to empty loader (abandoned move)", tostring(first_value) .. result_of(n, pt), "false1true1")
         constructed_moves[1].Abandon = true
         op.SubObjectives = {}
         clock = clock + 0.05
         n, _, pt = crew(gun, op)
-        eq("R3: the first call after the abandoned move sends nothing", result_of(n, pt), "0false1")
-        check("R3: ... and settles the swap in that call",
+        eq("R3: first call after abandoned move sends nothing", result_of(n, pt), "0false1")
+        check("R3: ... settles swap in that call",
             has_line(printed, "swap abandoned (objective abandoned): Railgun"), table.concat(printed, "|"))
         check("R3: ... with a back-off", has_line(printed, "back-off: Railgun"), table.concat(printed, "|"))
         clock = clock + 0.3
         n, _, pt = crew(gun, op)
-        eq("R3: ... and no second shell is sent while it lasts", result_of(n, pt), "0false1")
+        eq("R3: ... and no second shell is sent while back-off lasts", result_of(n, pt), "0false1")
         round_end_hook()
     end
 
-    -- R3: a swap that ends outside the gun's own check (the 1 s poll or the panel's status settles it, or calls it off)
-    -- leaves the loader unwatched until the gun's next scheduled check, 0.25 s after the last one, and the shell that
-    -- was put in may be fired by then. So the gun's next call is a check after it.
-    for _, how in ipairs({ "poll: completed", "status: completed", "poll: called off" }) do
+    -- R3/R7: swap settled outside the gun's own call (poll or status, completed or externally satisfied) still arms
+    -- recheck so the gun's next call watches the loader again.
+    for _, how in ipairs({ "poll: completed", "status: completed", "poll: externally_satisfied" }) do
         start()
         cabinet = new_cabinet()
         gun = new_gun("Railgun", {})
@@ -11854,16 +12044,12 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("R3 (" .. how .. "): the bot is sent to the empty loader", tostring(first_value) .. result_of(n, pt),
-            "false1true1")
+        eq("R3 (" .. how .. "): bot sent to empty loader", tostring(first_value) .. result_of(n, pt), "false1true1")
         local sent = constructed_moves[1]
         op.SubObjectives = {}
         clock = clock + 0.05
-        if how == "poll: called off" then
-            -- The game's own reload fills the loader before the bot's put.
-            local game_shell = shell("railgunshell", gun.loader)
-            load_into(gun, { game_shell })
-            items[#items + 1] = game_shell
+        if how == "poll: externally_satisfied" then
+            load_into(gun, { nuke_b })
         else
             sent.IsCompleted = true
             load_into(gun, { sent.box })
@@ -11873,25 +12059,23 @@ end)()
         else
             run_thinks(1)
         end
-        eq("R3 (" .. how .. "): the swap is settled outside the gun's call",
+        eq("R3 (" .. how .. "): swap settled outside gun's call",
             #select(2, TurretAmmoOrders.status_data()).pending, 0)
         count_reads = 0
         clock = clock + 0.05
         n, _, pt = crew(gun, op)
-        eq("R3 (" .. how .. "): the gun's next call leaves the game's reload alone", result_of(n, pt), "0false1")
-        eq("R3 (" .. how .. "): ... and is a check: the loader is watched from then on, its count read once",
-            count_reads, 1)
+        eq("R3 (" .. how .. "): gun's next call leaves game reload alone", result_of(n, pt), "0false1")
+        eq("R7 (" .. how .. "): ... watches loader from then on", count_reads, 1)
         gun.loader.ContainedItems = {}
         clock = clock + 0.05
         n, first_value, pt = crew(gun, op)
-        eq("R3 (" .. how .. "): the shell is fired: the choice goes in again in that frame",
+        eq("R7 (" .. how .. "): shell fired: choice goes in again in that frame",
             tostring(first_value) .. result_of(n, pt), "false1true2")
         round_end_hook()
     end
 
     do
-        -- S2: a swap into a single-slot loader that the poll settles changes nothing about the gun's checks: the next
-        -- call, 0.1 s after the last check, is none.
+        -- Single-slot swap settled by poll does not change single-slot check cadence.
         start()
         cabinet = new_cabinet()
         gun = new_gun("Railgun", {}, { capacity = 1, loader_prefab = "railgunloadersinglevertical" })
@@ -11903,110 +12087,26 @@ end)()
         run_thinks(5)
         clock = clock + 0.3
         n, first_value, pt = crew(gun, op)
-        eq("S2: the bot is sent to the empty single-slot loader", tostring(first_value) .. result_of(n, pt),
-            "false1true1")
+        eq("R14: bot sent to empty single-slot loader", tostring(first_value) .. result_of(n, pt), "false1true1")
         local single_move = constructed_moves[1]
         single_move.IsCompleted = true
         load_into(gun, { single_move.box })
         op.SubObjectives = {}
         clock = clock + 0.05
         run_thinks(1)
-        check("S2: ... the poll settles the swap", has_line(printed, "swap completed: Railgun"),
-            table.concat(printed, "|"))
+        check("R14: ... poll settles swap", has_line(printed, "swap completed: Railgun"), table.concat(printed, "|"))
         gun.tag_reads = 0
         clock = clock + 0.05
         crew(gun, op)
-        eq("S2: ... and the gun's next call is no check", gun.tag_reads, 0)
+        eq("R14: ... gun's next call is no check", gun.tag_reads, 0)
         round_end_hook()
     end
 
-    do
-        -- S1: the game's own count says the loader holds a usable shell, but its items read as none (a failed read of
-        -- them shows as an empty loader): no shell is sent behind it, and one is sent once the count reaches 0.
-        start()
-        cabinet = new_cabinet()
-        local veto_options = {}
-        gun = new_gun("Railgun", {}, veto_options)
-        nuke_a = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, cabinet, nuke_a }
-        run_cmd({ "set", "1", "nuclearshell" })
-        op = operate()
-        crew(gun, op)
-        run_thinks(5)
-        veto_options.fake_count = 1
-        clock = clock + 0.3
-        n, _, pt = crew(gun, op)
-        eq("S1: a loader that reads empty while the game counts a shell gets nothing", result_of(n, pt), "0false0")
-        clock = clock + 0.3
-        n, _, pt = crew(gun, op)
-        eq("S1: ... also at the next check", result_of(n, pt), "0false0")
-        veto_options.fake_count = 0
-        clock = clock + 0.05
-        n, first_value, pt = crew(gun, op)
-        eq("S1: ... until the count says it is empty", tostring(first_value) .. result_of(n, pt), "false1true1")
-        round_end_hook()
-    end
-
-    do
-        -- S1: Send takes the same count into account: while the game counts a usable shell in the loader, whatever its
-        -- items read as, Send refuses like it does for a loader whose items show a shell; it sends once the count says
-        -- the loader is empty, and also when the count cannot be read (the items are the only evidence then).
-        start()
-        cabinet = new_cabinet()
-        local send_options = { fake_count = 1 }
-        gun = new_gun("Railgun", {}, send_options)
-        nuke_a = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, cabinet, nuke_a }
-        run_cmd({ "set", "1", "nuclearshell" })
-        got = run_cmd({ "send", "Bob", "Loader", "1" })
-        check("S1: Send refuses while the game counts a shell in a loader that reads empty",
-            has_line(got, "its loader still holds shells, and nuclearshell is loaded when it has none left"),
-            table.concat(got, "|"))
-        eq("S1: ... and builds nothing", #constructed_moves, 0)
-        send_options.broken_count = true
-        got = run_cmd({ "send", "Bob", "Loader", "1" })
-        check("S1: ... a count that cannot be read does not stop Send", has_line(got, "sent Bob Loader to [1] Railgun"),
-            table.concat(got, "|"))
-        eq("S1: ... it builds one move", #constructed_moves, 1)
-        round_end_hook()
-
-        start()
-        cabinet = new_cabinet()
-        send_options = { fake_count = 0 }
-        gun = new_gun("Railgun", {}, send_options)
-        nuke_a = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, cabinet, nuke_a }
-        run_cmd({ "set", "1", "nuclearshell" })
-        got = run_cmd({ "send", "Bob", "Loader", "1" })
-        check("S1: ... and Send sends when the count says the loader is empty",
-            has_line(got, "sent Bob Loader to [1] Railgun"), table.concat(got, "|"))
-        eq("S1: ... without taking anything out",
-            constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, false)
-        round_end_hook()
-
-        -- The count only vetoes a swap into a railgun loader: a single-slot loader that holds a usable box is swapped
-        -- as before, its box taken out to make room.
-        start()
-        cabinet = new_cabinet()
-        local held_box = shell("railgunshell")
-        gun = new_gun("Railgun", { held_box }, { capacity = 1, loader_tags = { "turretammosource" } })
-        nuke_a = shell("nuclearshell", cabinet)
-        items = { gun.turret, gun.loader, held_box, cabinet, nuke_a }
-        run_cmd({ "set", "1", "nuclearshell" })
-        got = run_cmd({ "send", "Bob", "Loader", "1" })
-        check("S1: Send still swaps a single-slot loader that holds a usable box", has_line(got,
-            "sent Bob Loader to [1] Railgun"), table.concat(got, "|"))
-        eq("S1: ... taking the box out to make room",
-            constructed_moves[1] and constructed_moves[1].RemoveExistingWhenNecessary, true)
-        round_end_hook()
-    end
-
-    -- S3: while a refill loader holds shells, the count of the boxes aboard is renewed once it is 15 s old, so that a
-    -- recent one is there when the loader runs dry.
+    -- S3: while a refill loader holds the pick, the count of boxes aboard is renewed once 15 s old.
     for _, age in ipairs({ 10.0, 20.0 }) do
         start()
         cabinet = new_cabinet()
-        last_shell = shell("railgunshell")
+        last_shell = shell("nuclearshell")
         gun = new_gun("Railgun", { last_shell })
         items = { gun.turret, gun.loader, last_shell, cabinet }
         run_cmd({ "set", "1", "nuclearshell" })
@@ -12017,10 +12117,803 @@ end)()
         crew(gun, op)
         reads_then = sub_item_reads
         run_thinks(5)
-        eq("S3: a loader that holds shells: a count " .. age .. " s old is renewed only from 15 s",
+        eq("S3: a loader holding pick: count " .. age .. " s old is renewed only from 15 s",
             sub_item_reads > reads_then, age > 15.0)
         round_end_hook()
     end
+end)()
+
+-- Part 11: Next-shot reorder (R1-R5, R8, R10) and Load Items steering (R11-R13) ------------------------------
+;(function()
+    local sub = { ID = 11000 }
+    local items = {}
+    local sub_reads = 0
+    sub.GetItems = function()
+        sub_reads = sub_reads + 1
+        return items
+    end
+    local RAIL_TAGS = { "railgunequipment", "railgunammosource", "turretammosource", "railgunammoloader" }
+    local COIL_TAGS = { "coilgunequipment", "coilgunammosource", "turretammosource", "coilgunammoloader" }
+    local seq = 11100
+    local function nid()
+        seq = seq + 1
+        return seq
+    end
+
+    local r_gunner = make_bot("Gina Gunner", true, true)
+    local helper = make_bot("Hank Helper", true, true)
+    local enemy = make_bot("Enemy Bot", true, false)
+    local spoken = {}
+    r_gunner.Speak = function(_, text)
+        spoken[#spoken + 1] = tostring(text)
+    end
+
+    local crew_cb, load_cb, think_cb, round_end_cb
+    local function start(stub_opts)
+        local opts = {
+            client = true,
+            is_multiplayer = false,
+            main_sub = sub,
+            characters = { r_gunner, helper, enemy },
+        }
+        for k, v in pairs(stub_opts or {}) do
+            opts[k] = v
+        end
+        setup_stubs(opts)
+        load_autorun()
+        crew_cb = patches["turretammo.crewaioperate.before"] and patches["turretammo.crewaioperate.before"].callback
+        load_cb = patches["turretammo.loaditem.isvalidcontainable.after"]
+            and patches["turretammo.loaditem.isvalidcontainable.after"].callback
+        think_cb = hook_adds["think/turretammo.think"]
+        round_end_cb = hook_adds["roundEnd/turretammo.roundend"]
+        printed = {}
+        spoken = {}
+        sub_reads = 0
+        items = {}
+        clock = 2000.0
+        for _, b in ipairs({ r_gunner, helper, enemy }) do
+            b.AIController.ObjectiveManager.Objectives = {}
+            for i = #b.AIController.ObjectiveManager.added, 1, -1 do
+                b.AIController.ObjectiveManager.added[i] = nil
+            end
+        end
+    end
+
+    local function make_shell(pid, container, cond)
+        return make_ammo_box(nid(), pid, cond ~= nil and cond or 100, sub, 20, 0, { container = container })
+    end
+    local function make_cab()
+        return make_item({
+            id = nid(), name = "Cabinet", prefab_id = "steelcabinet", tags = { "cabinet" },
+            submarine = sub, x = 40, y = 0,
+        })
+    end
+    local function make_railgun(name, shells, cap, prefab_id, tags)
+        local loader, container = make_loader(
+            nid(), name .. " Loader", prefab_id or "railgunloadersmall", tags or RAIL_TAGS,
+            cap or 6, "railgunammo", sub, 10, 0, shells or {}
+        )
+        local turret, comp = make_turret(
+            nid(), name, "railgun", { "turret", "slowturret", "largeturret" }, sub, { loader }
+        )
+        loader.linkedTo = { turret }
+        return { turret = turret, comp = comp, loader = loader, container = container }
+    end
+    local function make_coilgun(name, boxes)
+        local loader, container = make_loader(
+            nid(), name .. " Loader", "coilgunloader", COIL_TAGS, 1, "coilgunammo", sub, 10, 0, boxes or {}
+        )
+        local turret, comp = make_turret(
+            nid(), name, "coilgun", { "turret", "smallturret" }, sub, { loader }
+        )
+        loader.linkedTo = { turret }
+        return { turret = turret, comp = comp, loader = loader, container = container }
+    end
+    local function do_crew(gun, op, who)
+        local pt = { character = who or r_gunner, objective = op, PreventExecution = false }
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        local n = select("#", crew_cb(gun.comp, pt))
+        print = real_print
+        return n, pt
+    end
+    local function do_think(times)
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        for _ = 1, (times or 1) do
+            think_cb()
+        end
+        print = real_print
+    end
+
+    -- 1. R2: pick behind others is reordered into slot 0 and all shells remain (both 6-slot and legacy 5-slot),
+    -- including sparse slots (slot 0 empty -> lowest occupied slot is slot 1), and no reorder when already first.
+    for _, spec in ipairs({
+        { label = "6-slot railgunloadersmall", prefab = "railgunloadersmall", cap = 6 },
+        { label = "5-slot legacy railgunloader", prefab = "railgunloader", cap = 5 },
+    }) do
+        start()
+        local r1, r2, nk = make_shell("railgunshell"), make_shell("railgunshell"), make_shell("nuclearshell")
+        local gun = make_railgun("Railgun", { r1, r2, nk }, spec.cap, spec.prefab)
+        items = { gun.turret, gun.loader, r1, r2, nk }
+        local put_calls = 0
+        local real_put = gun.container.Inventory.TryPutItem
+        gun.container.Inventory.TryPutItem = function(item, slot, allow_swap, allow_comb, user)
+            put_calls = put_calls + 1
+            eq("R2 (" .. spec.label .. "): TryPutItem allowSwapping true, allowCombine false",
+                tostring(allow_swap) .. tostring(allow_comb), "truefalse")
+            return real_put(item, slot, allow_swap, allow_comb, user)
+        end
+        run_cmd({ "set", "1", "nuclearshell" })
+        eq("R2/R3 (" .. spec.label .. "): set reorders pick into slot 0", gun.container.Inventory.GetItemAt(0), nk)
+        eq("R2 (" .. spec.label .. "): occupant moved to pick's old slot (slot 2)",
+            gun.container.Inventory.GetItemAt(2), r1)
+        eq("R2 (" .. spec.label .. "): middle shell untouched (slot 1)", gun.container.Inventory.GetItemAt(1), r2)
+        eq("R2 (" .. spec.label .. "): all 3 shells remain", #gun.loader.ContainedItems, 3)
+        eq("R2 (" .. spec.label .. "): TryPutItem called once", put_calls, 1)
+        eq("R2 (" .. spec.label .. "): no bot trip", #constructed_moves, 0)
+        -- Already first: calling gunner check or think does NOT call TryPutItem again.
+        local op = make_operate_objective(r_gunner)
+        do_crew(gun, op)
+        clock = clock + 2.0
+        do_think(1)
+        eq("R2 (" .. spec.label .. "): no reorder when already first", put_calls, 1)
+
+        -- Sparse slots: slot 0 empty, slot 1 railgunshell, slot 3 nuclearshell -> swaps into lowest occupied slot (1).
+        gun.container.Inventory.set_slots({ [1] = r1, [3] = nk })
+        put_calls = 0
+        clock = clock + 1.0
+        do_crew(gun, op)
+        eq("R2 (" .. spec.label .. "): sparse slots swaps into lowest occupied slot (1)",
+            gun.container.Inventory.GetItemAt(1), nk)
+        eq("R2 (" .. spec.label .. "): occupant moved to slot 3", gun.container.Inventory.GetItemAt(3), r1)
+        eq("R2 (" .. spec.label .. "): slot 0 stays empty", gun.container.Inventory.GetItemAt(0), nil)
+        eq("R2 (" .. spec.label .. "): count stays 2", #gun.loader.ContainedItems, 2)
+        round_end_cb()
+    end
+
+    -- 2. R1/R2/R4: broken shell in the first slot.
+    start()
+    local brk_foreign = make_shell("railgunshell", nil, 0)
+    local usable_pick = make_shell("nuclearshell", nil, 100)
+    local gun_brk = make_railgun("Railgun", { brk_foreign, usable_pick })
+    items = { gun_brk.turret, gun_brk.loader, brk_foreign, usable_pick }
+    run_cmd({ "set", "1", "nuclearshell" })
+    eq("R2: broken foreign shell in slot 0 swapped with usable pick in slot 1",
+        gun_brk.container.Inventory.GetItemAt(0), usable_pick)
+    eq("R2: broken shell kept in slot 1", gun_brk.container.Inventory.GetItemAt(1), brk_foreign)
+    eq("R2: no bot trip when usable pick was behind broken shell", #constructed_moves, 0)
+
+    local brk_pick = make_shell("nuclearshell", nil, 0)
+    gun_brk.container.Inventory.set_slots({ [0] = brk_pick, [1] = usable_pick })
+    clock = clock + 1.0
+    do_crew(gun_brk, make_operate_objective(r_gunner))
+    eq("R2: broken pick in slot 0 swapped with usable pick in slot 1",
+        gun_brk.container.Inventory.GetItemAt(0), usable_pick)
+    eq("R2: broken pick kept in slot 1", gun_brk.container.Inventory.GetItemAt(1), brk_pick)
+
+    -- Broken pick in slot 0 and NO usable pick in loader -> fetches spare usable pick!
+    local cab_brk = make_cab()
+    local spare_nuke = make_shell("nuclearshell", cab_brk)
+    gun_brk.container.Inventory.set_slots({ [0] = brk_pick })
+    items = { gun_brk.turret, gun_brk.loader, brk_pick, cab_brk, spare_nuke }
+    local op_brk = make_operate_objective(r_gunner)
+    clock = clock + 1.0
+    do_crew(gun_brk, op_brk)
+    do_think(5)
+    clock = clock + 0.3
+    local n_brk, pt_brk = do_crew(gun_brk, op_brk)
+    eq("R1/R4: broken pick in slot 0 with no usable pick in loader triggers fetch",
+        tostring(n_brk) .. tostring(pt_brk.PreventExecution) .. tostring(#constructed_moves), "1true1")
+    eq("R4: ... StoreRemovedItems true even over a broken shell", constructed_moves[1].StoreRemovedItems, true)
+    round_end_cb()
+
+    -- 3. R2: reorder failures (false return, thrown error, true return that put shell inside occupant / dropped
+    -- item / left occupant first) + 5 s wait + rate-limited log + round NEVER disabled!
+    local fail_modes = { "return_false", "throw", "true_inside_occupant", "true_no_move", "true_dropped_one" }
+    for _, fail_mode in ipairs(fail_modes) do
+        start()
+        local f1, f2 = make_shell("railgunshell"), make_shell("nuclearshell")
+        local gun_f = make_railgun("Railgun", { f1, f2 })
+        items = { gun_f.turret, gun_f.loader, f1, f2 }
+        local attempts = 0
+        local should_fail = true
+        local real_put = gun_f.container.Inventory.TryPutItem
+        gun_f.container.Inventory.TryPutItem = function(item, slot, allow_swap, allow_comb, user)
+            attempts = attempts + 1
+            if not should_fail then
+                return real_put(item, slot, allow_swap, allow_comb, user)
+            end
+            if fail_mode == "return_false" then
+                return false
+            elseif fail_mode == "throw" then
+                error("swap boom")
+            elseif fail_mode == "true_inside_occupant" then
+                -- Simulates TryPutItem putting f2 inside f1's container: count drops from 2 to 1, f1 still in slot 0!
+                gun_f.container.Inventory.set_slots({ [0] = f1 })
+                return true
+            elseif fail_mode == "true_no_move" then
+                return true
+            elseif fail_mode == "true_dropped_one" then
+                -- Simulates f2 ending up in slot 0 while f1 disappeared: count dropped from 2 to 1!
+                gun_f.container.Inventory.set_slots({ [0] = f2 })
+                return true
+            end
+        end
+        printed = {}
+        print = function(line) printed[#printed + 1] = tostring(line) end
+        TurretAmmoOrders.set(1, "nuclearshell")
+        print = real_print
+        eq("R2 (" .. fail_mode .. "): first attempt ran", attempts, 1)
+        check("R2 (" .. fail_mode .. "): logged rate-limited error",
+            has_line(printed, "could not reorder Railgun Loader:"), table.concat(printed, "|"))
+        eq("R2 (" .. fail_mode .. "): round NOT disabled", select(2, TurretAmmoOrders.status_data()).mode, "active")
+
+        -- Restore both shells if the simulated failure removed one, and verify 5 s wait suppresses retries.
+        gun_f.container.Inventory.set_slots({ [0] = f1, [1] = f2 })
+        clock = clock + 2.0
+        do_think(1)
+        clock = clock + 2.9
+        do_think(1)
+        eq("R2 (" .. fail_mode .. "): waits at least 5 s before retrying", attempts, 1)
+        should_fail = false
+        clock = clock + 1.1 -- now +6.0 s since failure and > 1.0 s since last think reorder pass
+        do_think(1)
+        eq("R2 (" .. fail_mode .. "): retries after 5 s", attempts, 2)
+        eq("R2 (" .. fail_mode .. "): succeeds once TryPutItem works", gun_f.container.Inventory.GetItemAt(0), f2)
+        eq("R2 (" .. fail_mode .. "): round still active", select(2, TurretAmmoOrders.status_data()).mode, "active")
+        round_end_cb()
+    end
+
+    -- 4. R3: reorder runs during a pending swap AND during back-off!
+    start()
+    local cab_pb = make_cab()
+    local reg_pb = make_shell("railgunshell")
+    local nuke_spare_pb = make_shell("nuclearshell", cab_pb)
+    local nuke_arrived_pb = make_shell("nuclearshell")
+    local gun_pb = make_railgun("Railgun", { reg_pb })
+    items = { gun_pb.turret, gun_pb.loader, reg_pb, cab_pb, nuke_spare_pb, nuke_arrived_pb }
+    run_cmd({ "set", "1", "nuclearshell" })
+    local op_pb = make_operate_objective(r_gunner)
+    do_crew(gun_pb, op_pb)
+    do_think(5)
+    clock = clock + 0.3
+    do_crew(gun_pb, op_pb)
+    eq("R3 pending: fetch started", #constructed_moves, 1)
+    -- While swap is pending, another pick shell arrives in slot 1 behind reg_pb.
+    gun_pb.container.Inventory.set_slots({ [0] = reg_pb, [1] = nuke_arrived_pb })
+    clock = clock + 0.3
+    do_crew(gun_pb, op_pb)
+    eq("R3: reorder runs while a swap is pending (pick moved to slot 0)",
+        gun_pb.container.Inventory.GetItemAt(0), nuke_arrived_pb)
+    eq("R3: ... occupant moved to slot 1", gun_pb.container.Inventory.GetItemAt(1), reg_pb)
+
+    -- Back-off case: remove pick, abandon fetch so turret enters 30 s back-off, then put pick in slot 1.
+    gun_pb.container.Inventory.set_slots({ [0] = reg_pb })
+    constructed_moves[1].Abandon = true
+    op_pb.SubObjectives = {}
+    clock = clock + 0.3
+    do_crew(gun_pb, op_pb)
+    eq("R3 back-off: turret is backed off", #select(2, TurretAmmoOrders.status_data()).backoffs, 1)
+    gun_pb.container.Inventory.set_slots({ [0] = reg_pb, [1] = nuke_arrived_pb })
+    clock = clock + 0.3
+    do_crew(gun_pb, op_pb)
+    eq("R3: reorder runs while turret is backed off (pick moved to slot 0)",
+        gun_pb.container.Inventory.GetItemAt(0), nuke_arrived_pb)
+    eq("R3: ... occupant moved to slot 1", gun_pb.container.Inventory.GetItemAt(1), reg_pb)
+    round_end_cb()
+
+    -- 5. R3: player-manned gun through think (learned from set, gunner checks, and scans; zero item scans in think;
+    -- skipped while paused; forgotten on round reset).
+    for _, learn_how in ipairs({ "set", "gunner", "scan" }) do
+        start()
+        local p_reg, p_nuke = make_shell("railgunshell"), make_shell("nuclearshell")
+        local gun_p = make_railgun("Railgun", { p_reg, p_nuke })
+        items = { gun_p.turret, gun_p.loader, p_reg, p_nuke }
+        if learn_how == "set" then
+            run_cmd({ "set", "1", "nuclearshell" })
+        elseif learn_how == "gunner" then
+            gun_p.turret.AddTag("ammowant:nuclearshell")
+            do_crew(gun_p, make_operate_objective(r_gunner))
+            -- Drain the initial pool-freshness scan requested by the gunner check before testing think-only reorder.
+            do_think(5)
+        else
+            gun_p.turret.AddTag("ammowant:nuclearshell")
+            TurretAmmoOrders.list_data()
+        end
+        do_think(5) -- finish the round's first scan
+        -- Put pick back behind p_reg (simulating player firing / manually inserting shells).
+        gun_p.container.Inventory.set_slots({ [0] = p_reg, [1] = p_nuke })
+        sub_reads = 0
+        -- While paused: think must NOT reorder.
+        Game.Paused = true
+        clock = clock + 2.0
+        do_think(1)
+        eq("R3 (" .. learn_how .. "): think does not reorder while paused",
+            gun_p.container.Inventory.GetItemAt(0), p_reg)
+        Game.Paused = false
+        clock = clock + 2.0
+        do_think(1)
+        eq("R3 (" .. learn_how .. "): think reorders player-manned gun without item scan",
+            gun_p.container.Inventory.GetItemAt(0), p_nuke)
+        eq("R3 (" .. learn_how .. "): think performed 0 GetItems scans", sub_reads, 0)
+        -- Round reset forgets known turrets.
+        round_end_cb()
+        gun_p.container.Inventory.set_slots({ [0] = p_reg, [1] = p_nuke })
+        clock = clock + 5.0
+        do_think(1)
+        eq("R3 (" .. learn_how .. "): known turrets forgotten on round reset",
+            gun_p.container.Inventory.GetItemAt(0), p_reg)
+    end
+
+    -- 5b. R3: a pick saved with the submarine is learned by one scan per round, with nobody opening the panel.
+    start()
+    local s_reg, s_nuke = make_shell("railgunshell"), make_shell("nuclearshell")
+    local gun_s = make_railgun("Railgun", { s_reg, s_nuke })
+    items = { gun_s.turret, gun_s.loader, s_reg, s_nuke }
+    gun_s.turret.AddTag("ammowant:nuclearshell")
+    Game.RoundStarted = false
+    do_think(5)
+    eq("R3 first scan: none before the round has started", sub_reads, 0)
+    Game.RoundStarted = true
+    do_think(10)
+    eq("R3 first scan: a saved pick is put first", gun_s.container.Inventory.GetItemAt(0), s_nuke)
+    eq("R3 first scan: one item scan", sub_reads, 1)
+    clock = clock + 60.0
+    do_think(10)
+    eq("R3 first scan: not repeated later in the round", sub_reads, 1)
+    round_end_cb()
+    gun_s.container.Inventory.set_slots({ [0] = s_reg, [1] = s_nuke })
+    do_think(10)
+    eq("R3 first scan: runs again in the next round", sub_reads, 2)
+    eq("R3 first scan: ... and puts the pick first again", gun_s.container.Inventory.GetItemAt(0), s_nuke)
+    round_end_cb()
+
+    start()
+    local good_get_items = sub.GetItems
+    local failed_reads = 0
+    sub.GetItems = function()
+        failed_reads = failed_reads + 1
+        error("items boom")
+    end
+    do_think(10)
+    clock = clock + 60.0
+    do_think(10)
+    sub.GetItems = good_get_items
+    eq("R3 first scan: a failed one is not repeated", failed_reads, 1)
+    eq("R3 first scan: ... and leaves swaps on", select(2, TurretAmmoOrders.status_data()).mode, "active")
+    round_end_cb()
+
+    -- A dedicated server, where Game.RoundStarted may not read true; and another main submarine later on.
+    start({ client = false, server = true, is_multiplayer = true, round_started = false })
+    local v_reg, v_nuke = make_shell("railgunshell"), make_shell("nuclearshell")
+    local gun_v = make_railgun("Railgun", { v_reg, v_nuke })
+    items = { gun_v.turret, gun_v.loader, v_reg, v_nuke }
+    gun_v.turret.AddTag("ammowant:nuclearshell")
+    do_think(10)
+    eq("R3 first scan: runs on a server", gun_v.container.Inventory.GetItemAt(0), v_nuke)
+    eq("R3 first scan: ... once", sub_reads, 1)
+    round_end_cb()
+    do_think(10) -- late thinks after the round has ended
+    local next_reads = 0
+    local next_sub = { ID = sub.ID, GetItems = function()
+        next_reads = next_reads + 1
+        return {}
+    end }
+    Submarine.MainSub = next_sub
+    do_think(10)
+    eq("R3 first scan: a new submarine with the same ID is scanned after late thinks", next_reads, 1)
+    round_end_cb()
+
+    -- An unreadable Game.RoundStarted is no error.
+    start()
+    local real_game = Game
+    Game = setmetatable({}, { __index = function(_, key)
+        if key == "RoundStarted" then
+            error("no flag")
+        end
+        return real_game[key]
+    end })
+    do_think(3)
+    Game = real_game
+    eq("R3 first scan: an unreadable round flag leaves swaps on",
+        select(2, TurretAmmoOrders.status_data()).mode, "active")
+    eq("R3 first scan: ... and scans nothing", sub_reads, 0)
+    round_end_cb()
+
+    -- R4: Send into an empty loader also stores a shell pushed out later.
+    start()
+    local m_cab = make_cab()
+    local m_nuke = make_shell("nuclearshell", m_cab)
+    local gun_m = make_railgun("Railgun", {})
+    items = { gun_m.turret, gun_m.loader, m_cab, m_nuke }
+    run_cmd({ "set", "1", "nuclearshell" })
+    eq("R4 send: started for an empty loader", TurretAmmoOrders.send(helper.ID, 1), true)
+    eq("R4 send: a shell pushed out later is stored", constructed_moves[#constructed_moves].StoreRemovedItems, true)
+    round_end_cb()
+
+    -- 5c. R3: the think pass runs once a second.
+    start()
+    local i_reg, i_nuke = make_shell("railgunshell"), make_shell("nuclearshell")
+    local gun_i = make_railgun("Railgun", { i_reg, i_nuke })
+    items = { gun_i.turret, gun_i.loader, i_reg, i_nuke }
+    run_cmd({ "set", "1", "nuclearshell" })
+    do_think(10)
+    clock = clock + 2.0
+    do_think(1)
+    gun_i.container.Inventory.set_slots({ [0] = i_reg, [1] = i_nuke })
+    clock = clock + 0.5
+    do_think(1)
+    eq("R3 interval: no second pass after 0.5 s", gun_i.container.Inventory.GetItemAt(0), i_reg)
+    clock = clock + 0.6
+    do_think(1)
+    eq("R3 interval: next pass after 1 s", gun_i.container.Inventory.GetItemAt(0), i_nuke)
+    round_end_cb()
+
+    -- 5d. R3: with a player on the gun, a Send that ends (or is met by another hand) puts the pick first as it settles,
+    -- without waiting for the once-a-second pass.
+    for _, how in ipairs({ "completed", "externally satisfied" }) do
+        start()
+        local e_cab = make_cab()
+        local e_reg, e_nuke = make_shell("railgunshell"), make_shell("nuclearshell", e_cab)
+        local e_other = make_shell("nuclearshell")
+        local gun_e = make_railgun("Railgun", { e_reg })
+        items = { gun_e.turret, gun_e.loader, e_reg, e_cab, e_nuke }
+        run_cmd({ "set", "1", "nuclearshell" })
+        do_think(10)
+        clock = clock + 2.0
+        eq("R3 send (" .. how .. "): started", TurretAmmoOrders.send(helper.ID, 1), true)
+        local e_move = constructed_moves[#constructed_moves]
+        eq("R4 send (" .. how .. "): a shell pushed out is stored", e_move.StoreRemovedItems, true)
+        do_think(1) -- the pass and the poll have both just run
+        local arrived = how == "completed" and e_nuke or e_other
+        gun_e.container.Inventory.set_slots({ [0] = e_reg, [1] = arrived })
+        if how == "completed" then
+            e_move.IsCompleted = true
+            clock = clock + 0.05
+            do_think(1)
+        else
+            clock = clock + 0.05
+            TurretAmmoOrders.status_data() -- settles pending swaps, as the panel does
+        end
+        eq("R3 send (" .. how .. "): pick is first as soon as it settles",
+            gun_e.container.Inventory.GetItemAt(0), arrived)
+        eq("R3 send (" .. how .. "): swap settled", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+        round_end_cb()
+    end
+
+    -- 6. R10: out-of-ammo callout is silent while the refill loader still holds a usable shell of the old type,
+    -- and speaks once the old type is gone from both loader and aboard.
+    start()
+    local c_reg1, c_reg2 = make_shell("railgunshell"), make_shell("railgunshell")
+    local c_nuke = make_shell("nuclearshell")
+    local gun_c = make_railgun("Railgun", { c_reg1, c_reg2 })
+    items = { gun_c.turret, gun_c.loader, c_reg1, c_reg2, c_nuke }
+    local op_c = make_operate_objective(r_gunner)
+    -- Observe railgunshell as initial ammo.
+    do_crew(gun_c, op_c)
+    -- Swap nuclear shell into slot 0 while railgunshell stays in slot 1 (0 spare railgunshell aboard!).
+    gun_c.container.Inventory.set_slots({ [0] = c_nuke, [1] = c_reg1 })
+    clock = clock + 2.0
+    do_crew(gun_c, op_c)
+    do_think(5)
+    clock = clock + 2.0
+    do_crew(gun_c, op_c)
+    eq("R10: callout silent while old type is still usable in the loader", #spoken, 0)
+    -- Now the last railgunshell leaves the loader and none is aboard -> speaks after fresh scan!
+    gun_c.container.Inventory.set_slots({ [0] = c_nuke })
+    items = { gun_c.turret, gun_c.loader, c_nuke }
+    clock = clock + 2.0
+    do_crew(gun_c, op_c)
+    clock = clock + 2.0
+    do_think(5)
+    clock = clock + 2.0
+    do_crew(gun_c, op_c)
+    eq("R10: callout speaks once old type is gone from loader and none aboard", #spoken, 1)
+    check("R10: callout names old and new shell",
+        string.find(spoken[1], "Railgun Shell", 1, true) ~= nil
+            and string.find(spoken[1], "Nuclear Railgun Shell", 1, true) ~= nil,
+        tostring(spoken[1]))
+    round_end_cb()
+
+    -- 7. R11 & R12: AIObjectiveLoadItem.IsValidContainable After patch.
+    -- Helper that builds a realistic AIObjectiveLoadItem stub whose own IsValidContainable invokes our After patch
+    -- (just like Harmony/LuaCs), exercising the re-entrancy guard on every inner call!
+    local function make_load_obj(who, loader, container, opts)
+        opts = opts or {}
+        local ignored = {}
+        for _, it in ipairs(opts.ignored or {}) do
+            ignored[it] = true
+        end
+        local obj = {
+            character = who,
+            Container = loader,
+            ItemContainer = container,
+            IsCompleted = false,
+            Abandon = false,
+            inner_calls = 0,
+        }
+        function obj.IsValidContainable(item)
+            obj.inner_calls = obj.inner_calls + 1
+            if opts.throw_on ~= nil and opts.throw_on == item then
+                error("valid check boom")
+            end
+            local orig = true
+            if opts.orig_result ~= nil then
+                orig = opts.orig_result
+            elseif item == nil or item.Removed or ignored[item] then
+                orig = false
+            elseif opts.reject_fn ~= nil and opts.reject_fn(item) then
+                orig = false
+            elseif not container.CanBeContained(item) then
+                orig = false
+            elseif item.Container == loader then
+                orig = false
+            end
+            local pt = { item = item, OriginalReturnValue = orig, ReturnValue = orig }
+            print = function(line) printed[#printed + 1] = tostring(line) end
+            local n, res = select("#", load_cb(obj, pt)), nil
+            if n > 0 then
+                res = load_cb(obj, pt)
+            end
+            print = real_print
+            if n > 0 then
+                return res
+            end
+            return orig
+        end
+        -- Direct patch call returning (n_values, first_value) to assert "return nothing" vs "return false"!
+        function obj.call_patch(item, orig_val)
+            local pt = { item = item, OriginalReturnValue = orig_val ~= false, ReturnValue = orig_val ~= false }
+            print = function(line) printed[#printed + 1] = tostring(line) end
+            local function run()
+                return load_cb(obj, pt)
+            end
+            local function capture(...)
+                return select("#", ...), ...
+            end
+            local n, first = capture(run())
+            print = real_print
+            return n, first
+        end
+        return obj
+    end
+
+    -- R11a/b on refill loader (6-slot railgun) + single-slot loader (coilgun) + self-contained turret + multi-slot
+    -- skip.
+    start()
+    local cab_l = make_cab()
+    local rail_l = make_railgun("Railgun", {})
+    local coil_l = make_coilgun("Coilgun", {})
+    local multi_l = make_railgun("ModGun", {}, 4, "modloader", { "turretammosource" })
+    local self_cont = {
+        Capacity = 1,
+        CanBeContained = function(x)
+            return x ~= nil and (x._tag_set and x._tag_set["coilgunammo"] or x.HasTag("coilgunammo"))
+        end,
+    }
+    local self_t = make_turret(
+        nid(), "SelfGun", "coilgun", { "turret", "turretammosource" }, sub, {}, self_cont
+    )
+    local sp_reg = make_shell("railgunshell", cab_l)
+    local sp_nuke1 = make_shell("nuclearshell", cab_l)
+    local sp_nuke2 = make_shell("nuclearshell", cab_l)
+    local sp_coil = make_ammo_box(nid(), "coilgunammobox", 100, sub, 30, 0, { container = cab_l })
+    local sp_phys = make_ammo_box(nid(), "physicoriumammobox", 100, sub, 30, 0, { container = cab_l })
+    items = {
+        rail_l.turret, rail_l.loader, coil_l.turret, coil_l.loader, multi_l.turret, multi_l.loader, self_t,
+        cab_l, sp_reg, sp_nuke1, sp_nuke2, sp_coil, sp_phys,
+    }
+    -- Publish shared scan once so R12 uses published spares (0 whole-sub searches).
+    TurretAmmoOrders.panel_step()
+    for _ = 1, 5 do
+        TurretAmmoOrders.panel_step()
+    end
+    TurretAmmoOrders.panel_pause()
+
+    -- No pick -> returns nothing.
+    local lo_rail = make_load_obj(helper, rail_l.loader, rail_l.container)
+    local n_l, v_l
+    n_l = lo_rail.call_patch(sp_reg, true)
+    eq("R11: no pick returns nothing", n_l, 0)
+
+    -- Set pick on railgun, coilgun, self-contained turret, and multi-slot turret.
+    run_cmd({ "set", "1", "nuclearshell" })
+    run_cmd({ "set", "2", "physicoriumammobox" })
+    run_cmd({ "set", "3", "nuclearshell" })
+    run_cmd({ "set", "4", "physicoriumammobox" })
+    sub_reads = 0
+
+    -- Original result false -> returns nothing.
+    n_l = lo_rail.call_patch(sp_reg, false)
+    eq("R11: OriginalReturnValue false returns nothing", n_l, 0)
+
+    -- Wrong team -> returns nothing.
+    local lo_enemy = make_load_obj(enemy, rail_l.loader, rail_l.container)
+    n_l = lo_enemy.call_patch(sp_reg, true)
+    eq("R11: wrong team returns nothing", n_l, 0)
+
+    -- Multi-slot non-railgun loader -> returns nothing (skipped).
+    local lo_multi = make_load_obj(helper, multi_l.loader, multi_l.container)
+    n_l = lo_multi.call_patch(sp_reg, true)
+    eq("R11/R14: other multi-slot loader returns nothing", n_l, 0)
+
+    -- Refill loader with pick and spare aboard: rejects non-pick (false), accepts pick (nothing), 0 GetItems.
+    n_l, v_l = lo_rail.call_patch(sp_reg, true)
+    eq("R11(b): refill loader rejects non-pick when valid pick spare exists", tostring(n_l) .. tostring(v_l), "1false")
+    eq("R12: re-entrancy guard let inner IsValidContainable run once", lo_rail.inner_calls, 1)
+    eq("R12: took spares from published shared scan (0 GetItems)", sub_reads, 0)
+    -- Second call within 1 s hits per-objective cache (no extra inner_calls).
+    n_l, v_l = lo_rail.call_patch(sp_reg, true)
+    eq("R12: cached answer (b) returns false without re-checking spares",
+        tostring(n_l) .. tostring(v_l) .. tostring(lo_rail.inner_calls), "1false1")
+    -- Pick itself is accepted (returns nothing).
+    n_l = lo_rail.call_patch(sp_nuke1, true)
+    eq("R11: unreserved pick shell accepted (returns nothing)", n_l, 0)
+
+    -- Single-slot loader (coilgun) and self-contained turret also steer Load Items!
+    local lo_coil = make_load_obj(helper, coil_l.loader, coil_l.container)
+    n_l, v_l = lo_coil.call_patch(sp_coil, true)
+    eq("R11: single-slot loader rejects non-pick when valid pick spare exists",
+        tostring(n_l) .. tostring(v_l), "1false")
+    n_l = lo_coil.call_patch(sp_phys, true)
+    eq("R11: single-slot loader accepts unreserved pick", n_l, 0)
+
+    local lo_self = make_load_obj(helper, self_t, self_cont)
+    n_l, v_l = lo_self.call_patch(sp_coil, true)
+    eq("R11/R12: self-contained turret loader rejects non-pick", tostring(n_l) .. tostring(v_l), "1false")
+
+    -- R11(b): spare rejected by game / KAIO (e.g. KAIO nuclear block) -> returns nothing so gun is not starved!
+    local lo_kaio = make_load_obj(helper, rail_l.loader, rail_l.container, {
+        reject_fn = function(it) return it.HasTag("nuclearexplosive") end,
+    })
+    n_l = lo_kaio.call_patch(sp_reg, true)
+    eq("R11(b): KAIO rejects nuclear spares -> returns nothing (gun not starved)", n_l, 0)
+    eq("R11(b): checked both nuclear spares before allowing fallback", lo_kaio.inner_calls, 2)
+
+    -- R11(b): first spare in objective's ignored items -> tries second spare and still rejects non-pick!
+    local lo_ign1 = make_load_obj(helper, rail_l.loader, rail_l.container, { ignored = { sp_nuke1 } })
+    n_l, v_l = lo_ign1.call_patch(sp_reg, true)
+    eq("R11(b): first spare ignored, second passes -> rejects non-pick", tostring(n_l) .. tostring(v_l), "1false")
+    eq("R11(b): tried both spares", lo_ign1.inner_calls, 2)
+
+    -- Both spares ignored -> returns nothing!
+    local lo_ign_all = make_load_obj(helper, rail_l.loader, rail_l.container, { ignored = { sp_nuke1, sp_nuke2 } })
+    n_l = lo_ign_all.call_patch(sp_reg, true)
+    eq("R11(b): all spares ignored -> returns nothing", n_l, 0)
+
+    -- R11(a) & (b): reserved by pending swap (this turret's own swap included)!
+    -- Start a Send swap on railgun (reserves sp_nuke1) and check both (a) and (b).
+    local ok_snd = TurretAmmoOrders.send(helper.ID, 1)
+    eq("R11(a): send started on railgun", ok_snd, true)
+    local reserved_nuke = constructed_moves[#constructed_moves].box
+    local free_nuke = (reserved_nuke == sp_nuke1) and sp_nuke2 or sp_nuke1
+    -- Cache was dropped on swap start! Verify (a) rejects reserved_nuke even for this turret's own swap.
+    n_l, v_l = lo_rail.call_patch(reserved_nuke, true)
+    eq("R11(a): reserved pick shell rejected (own turret swap included)", tostring(n_l) .. tostring(v_l), "1false")
+    n_l = lo_rail.call_patch(free_nuke, true)
+    eq("R11(a): unreserved second pick shell accepted", n_l, 0)
+    -- Because free_nuke is still unreserved, non-pick is still rejected by (b)!
+    n_l, v_l = lo_rail.call_patch(sp_reg, true)
+    eq("R11(b): with second unreserved pick spare, non-pick still rejected", tostring(n_l) .. tostring(v_l), "1false")
+    -- If free_nuke is ignored by the objective, the only spare left is reserved -> (b) returns nothing!
+    local lo_only_res = make_load_obj(helper, rail_l.loader, rail_l.container, { ignored = { free_nuke } })
+    n_l = lo_only_res.call_patch(sp_reg, true)
+    eq("R11(b): when only remaining pick spare is reserved -> returns nothing", n_l, 0)
+
+    -- Cache drop on clear and set!
+    run_cmd({ "clear", "1" })
+    n_l = lo_rail.call_patch(sp_reg, true)
+    eq("R12: cache dropped on clear (now returns nothing)", n_l, 0)
+    run_cmd({ "set", "1", "alienshell" }) -- no alienshell aboard!
+    n_l = lo_rail.call_patch(sp_reg, true)
+    eq("R12: cache dropped on set to ammo with no spare (returns nothing)", n_l, 0)
+    run_cmd({ "set", "1", "nuclearshell" })
+    n_l, v_l = lo_rail.call_patch(sp_reg, true)
+    eq("R12: cache dropped on set back to ammo with spare (rejects non-pick)", tostring(n_l) .. tostring(v_l), "1false")
+
+    -- Bounded cache: > 64 ended objectives do not fail or pile up.
+    for i = 1, 70 do
+        local tmp = make_load_obj(helper, rail_l.loader, rail_l.container)
+        tmp.call_patch(sp_reg, true)
+        tmp.IsCompleted = (i <= 65)
+    end
+    eq("R12: bounded cache handles 70 objectives cleanly", select(2, TurretAmmoOrders.status_data()).mode, "active")
+
+    -- Direct fallback search (when no published scan exists): at most ONE whole-sub search per loader and second!
+    round_end_cb()
+    sub_reads = 0
+    local lo_nopub1 = make_load_obj(helper, rail_l.loader, rail_l.container)
+    local lo_nopub2 = make_load_obj(helper, rail_l.loader, rail_l.container)
+    n_l, v_l = lo_nopub1.call_patch(sp_reg, true)
+    eq("R12 fallback: without published scan, rejects non-pick via direct search",
+        tostring(n_l) .. tostring(v_l), "1false")
+    eq("R12 fallback: ran 1 whole-sub search", sub_reads, 1)
+    -- Second objective on same loader within 1 s reuses per-loader search cache -> still 1 whole-sub search!
+    n_l, v_l = lo_nopub2.call_patch(sp_reg, true)
+    eq("R12 fallback: second objective within 1 s still rejects", tostring(n_l) .. tostring(v_l), "1false")
+    eq("R12 fallback: still at most 1 whole-sub search per loader and second", sub_reads, 1)
+
+    -- R13: runtime error in IsValidContainable logs one rate-limited line and NEVER disables swaps!
+    local lo_err = make_load_obj(helper, rail_l.loader, rail_l.container, { throw_on = sp_nuke1 })
+    printed = {}
+    n_l = lo_err.call_patch(sp_reg, true)
+    eq("R13: runtime error returns nothing", n_l, 0)
+    check("R13: runtime error logged", has_line(printed, "error in AIObjectiveLoadItem.IsValidContainable"),
+        table.concat(printed, "|"))
+    eq("R13: runtime error never disables swaps", select(2, TurretAmmoOrders.status_data()).mode, "active")
+
+    -- R12: the cached answer is dropped by set, clear, swap start and swap end, and expires after 1 s.
+    start()
+    local cab_d = make_cab()
+    local rail_d = make_railgun("Railgun", {})
+    local d_reg, d_nuke = make_shell("railgunshell", cab_d), make_shell("nuclearshell", cab_d)
+    items = { rail_d.turret, rail_d.loader, cab_d, d_reg, d_nuke }
+    do_think(10)
+    run_cmd({ "set", "1", "nuclearshell" })
+    local is_blocked = false
+    local lo_d = make_load_obj(helper, rail_d.loader, rail_d.container, {
+        reject_fn = function(it) return is_blocked and it == d_nuke end,
+    })
+    local function rejects_other()
+        return (lo_d.call_patch(d_reg, true)) == 1
+    end
+    eq("R12 drop: an acceptable spare steers the helper", rejects_other(), true)
+    is_blocked = true
+    clock = clock + 0.5
+    eq("R12 expiry: answer kept within 1 s", rejects_other(), true)
+    clock = clock + 0.6
+    eq("R12 expiry: asked again after 1 s", rejects_other(), false)
+    is_blocked = false
+    run_cmd({ "set", "1", "alienshell" })
+    run_cmd({ "set", "1", "nuclearshell" })
+    eq("R12 drop: set drops the answer", rejects_other(), true)
+    is_blocked = true
+    run_cmd({ "clear", "1" })
+    rail_d.turret.AddTag("ammowant:nuclearshell")
+    eq("R12 drop: clear drops the answer", rejects_other(), false)
+    is_blocked = false
+    clock = clock + 1.1
+    eq("R12 drop: steering again before the swap", rejects_other(), true)
+    eq("R12 drop: swap started", TurretAmmoOrders.send(helper.ID, 1), true)
+    eq("R12 drop: swap start drops the answer (the only spare is reserved)", rejects_other(), false)
+    constructed_moves[#constructed_moves].Abandon = true
+    clock = clock + 0.05
+    do_think(1)
+    eq("R12 drop: swap ended", #select(2, TurretAmmoOrders.status_data()).pending, 0)
+    eq("R12 drop: swap end drops the answer (the spare is free again)", rejects_other(), true)
+
+    -- R12: a pick brought aboard after the last count is found although the old list has none.
+    d_nuke.Removed = true
+    clock = clock + 5.0
+    do_think(10)
+    TurretAmmoOrders.list_data()
+    clock = clock + 1200.0
+    items[#items + 1] = make_shell("nuclearshell", cab_d)
+    eq("R12 old list: a pick brought aboard since is found at once", rejects_other(), true)
+
+    -- R11: no steering where the mod does not run the bots.
+    Game.IsMultiplayer = true
+    eq("R11: a multiplayer client steers nothing", rejects_other(), false)
+    Game.IsMultiplayer = false
+    eq("R11: ... control: singleplayer steers", rejects_other(), true)
+    round_end_cb()
+
+    -- R13: optional patch registration failures (register / member / patch) log one line, NEVER disable swaps,
+    -- show in turretammo status, and base-class field fallback succeeds!
+    for _, kind in ipairs({ "register", "member", "patch" }) do
+        start({ fail_load_item = kind })
+        local _, st_data = TurretAmmoOrders.status_data()
+        eq("R13 (" .. kind .. "): swaps stay active", st_data.mode, "active")
+        check("R13 (" .. kind .. "): status shows load_item=FAILED",
+            has_line(st_data.patches, "load_item=FAILED:"), table.concat(st_data.patches, ", "))
+        check("R13 (" .. kind .. "): crew_ai_operate is still on",
+            has_line(st_data.patches, "crew_ai_operate=on"), table.concat(st_data.patches, ", "))
+    end
+    start({ fail_load_item = "field_derived" })
+    local _, st_fb = TurretAmmoOrders.status_data()
+    check("R13: character field falls back to Barotrauma.AIObjective descriptor",
+        has_line(st_fb.patches, "load_item=on"), table.concat(st_fb.patches, ", "))
+    check("R13: Barotrauma.AIObjective was registered on fallback", registered_types["Barotrauma.AIObjective"] == true)
+    round_end_cb()
 end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))

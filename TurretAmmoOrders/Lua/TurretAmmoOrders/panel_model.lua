@@ -13,10 +13,6 @@ M.NO_LOADERS_TEXT = "No turrets with an ammo loader on the main submarine."
 M.NO_TURRETS_TEXT = "No turrets found on main submarine."
 M.STATUS_NO_CHOICE = "No choice: bots reload as usual"
 M.CHOSEN_TOOLTIP_SUFFIX = "Click again to clear"
--- S1: a refill loader (multi-slot railgun) keeps the shells it holds; the choice is loaded at its next reload.
-M.NEXT_RELOAD_PREFIX = "Next reload: "
-M.NEXT_RELOAD_NONE_ABOARD = " (none aboard)"
-M.CHOSEN_REFILL_TOOLTIP = "Loaded at the next reload"
 M.IN_LOADER_TOOLTIP = " in the loader"
 
 local function non_empty(value)
@@ -284,9 +280,6 @@ function M.build_tiles(entry)
             tooltip = tooltip .. "\n" .. tostring(held_count) .. M.IN_LOADER_TOOLTIP
         end
         if is_chosen then
-            if is_refill then
-                tooltip = tooltip .. "\n" .. M.CHOSEN_REFILL_TOOLTIP
-            end
             tooltip = tooltip .. "\n" .. M.CHOSEN_TOOLTIP_SUFFIX
         end
         tiles[i] = {
@@ -304,9 +297,9 @@ function M.build_tiles(entry)
     return tiles
 end
 
--- U4 & M8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
--- its loader, and at least one spare box of that type aboard. S1: a refill loader takes a bot only while it has no
--- usable shell, because the choice is loaded at the next reload and not before.
+-- U4, M8 & R8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
+-- its loader (whether or not other shells are in a refill loader), and at least one spare box/shell of that type
+-- aboard.
 function M.is_send_offered(entry, manned_kind)
     local mode = M.get_loader_mode(entry)
     if not logic.is_loader_mode_acted_on(mode) then
@@ -319,38 +312,14 @@ function M.is_send_offered(entry, manned_kind)
     if wanted == nil then
         return false
     end
-    if mode == logic.LOADER_REFILL then
-        if logic.first_usable_item(entry.contained) ~= nil then
-            return false
-        end
-    elseif logic.has_wanted_loaded(wanted, entry.contained or {}) then
+    if logic.has_wanted_loaded(wanted, entry.contained or {}) then
         return false
     end
     return spare_count_for(entry, wanted) > 0
 end
 
--- S1: the status of a refill loader whose gun has a choice and no swap or back-off going on.
-local function format_refill_status(entry, wanted, ammo_name, manned_text, manned_kind)
-    local spare = spare_count_for(entry, wanted)
-    if logic.first_usable_item(entry.contained) ~= nil then
-        if spare > 0 then
-            return M.NEXT_RELOAD_PREFIX .. ammo_name, "green"
-        end
-        if logic.has_wanted_loaded(wanted, entry.contained) then
-            return "Ready: " .. ammo_name, "green"
-        end
-        return M.NEXT_RELOAD_PREFIX .. ammo_name .. M.NEXT_RELOAD_NONE_ABOARD, "red"
-    end
-    if spare <= 0 then
-        return "None left: " .. ammo_name, "red"
-    end
-    if manned_kind == "bot" then
-        return "Waiting for " .. tostring(manned_text or "bot"), "orange"
-    end
-    return "Send a bot: " .. ammo_name, "orange"
-end
-
--- M1 & M8: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
+-- M1, M8, R1 & R9: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
+-- For a refill loader, Ready requires the next shell (lowest occupied slot) to be a usable shell of the pick.
 function M.format_status(entry, manned_text, manned_kind)
     if not M.has_usable_loader(entry) then
         return "", "grey"
@@ -363,20 +332,26 @@ function M.format_status(entry, manned_text, manned_kind)
     if wanted == nil then
         return M.STATUS_NO_CHOICE, "grey"
     end
-    local is_refill = mode == logic.LOADER_REFILL
     local ammo_name = resolve_ammo_name(entry, wanted)
     if non_empty(entry.pending_bot) then
-        return entry.pending_bot .. (is_refill and " is loading " or " is swapping to ") .. ammo_name, "orange"
+        return entry.pending_bot .. " is swapping to " .. ammo_name, "orange"
     end
     if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
         local secs = math.max(1, math.ceil(entry.backoff_seconds))
         return string.format("Retrying in %d s", secs), "orange"
     end
-    if is_refill then
-        return format_refill_status(entry, wanted, ammo_name, manned_text, manned_kind)
+    local is_ready
+    if mode == logic.LOADER_REFILL then
+        is_ready = logic.is_next_shell_wanted(wanted, entry.contained)
+    else
+        is_ready = logic.has_wanted_loaded(wanted, entry.contained or {})
+    end
+    if is_ready then
+        return "Ready: " .. ammo_name, "green"
     end
     if logic.has_wanted_loaded(wanted, entry.contained or {}) then
-        return "Ready: " .. ammo_name, "green"
+        -- A refill loader holds the pick behind another shell: the reorder puts it first within about a second.
+        return "Moving to the front: " .. ammo_name, "orange"
     end
     if spare_count_for(entry, wanted) <= 0 then
         return "None left: " .. ammo_name, "red"

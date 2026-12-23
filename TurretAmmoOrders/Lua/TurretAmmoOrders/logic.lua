@@ -149,12 +149,31 @@ function M.has_usable_item_to_store(contained_items)
     return M.first_usable_item(contained_items) ~= nil
 end
 
--- S1: may the game take an item out of the loader to make room for the box it is brought? Always for a loader whose
--- box is swapped out, as before. Never for a refill loader: it holds no usable shell when its swap starts, and a shell
--- that gets in on the way (the game's reload, a player, another order) has to stay. The game takes an item out
--- without asking which, so a loader with no free slot gets no swap at all (M.is_loader_mismatched).
-function M.may_remove_existing(is_refill)
-    return is_refill ~= true
+-- R4: should the bot store what the game takes out to make room? A refill loader may fill up while the bot is on its
+-- way, after this is decided, so there the answer is always yes; a single-slot loader is judged by what it holds now.
+function M.should_store_removed(is_refill, contained_items)
+    return is_refill == true or M.has_usable_item_to_store(contained_items)
+end
+
+-- R4: the game may take one item out of a full loader (RemoveExistingMax = 1) when making room for the chosen ammo,
+-- both for single-slot loaders and multi-slot railgun loaders.
+function M.may_remove_existing()
+    return true
+end
+
+-- R1: true when the next shell (the item in the lowest occupied slot, whatever its condition) is a usable shell of
+-- wanted_id.
+function M.is_next_shell_wanted(wanted_id, contained_items)
+    local wanted = M.normalize_identifier(wanted_id)
+    if wanted == nil or type(contained_items) ~= "table" then
+        return false
+    end
+    local first = contained_items[1]
+    if type(first) ~= "table" then
+        return false
+    end
+    return type(first.condition) == "number" and first.condition > 0
+        and M.normalize_identifier(first.identifier) == wanted
 end
 
 function M.has_wanted_loaded(wanted_id, contained_items)
@@ -202,10 +221,10 @@ function M.group_loaded_items(contained_items)
     return groups
 end
 
--- S1: how a loader takes the chosen ammo.
+-- Loader modes:
 --   "single": one slot; a box other than the chosen one is swapped out straight away.
---   "refill": a multi-slot railgun loader. The shells in it stay; the choice is what a bot loads when the loader has
---             no usable shell left (the game only reloads then, one shell per trip).
+--   "refill": a multi-slot railgun loader. The choice is swapped in as the next shot: reordered from inside the loader
+--             when present, or fetched at once (one shell per trip) when absent.
 --   "multi":  any other multi-slot loader; left alone.
 -- A loader is a railgun loader when it carries the tag railgunammosource (the caller reads it); every other vanilla
 -- loader has one slot.
@@ -226,17 +245,15 @@ function M.loader_mode(loader_capacity, is_railgun_loader)
     return M.LOADER_MULTI
 end
 
--- S1: does the mod act on a loader of this mode? ("multi" loaders are left alone.)
+-- Does the mod act on a loader of this mode? ("multi" loaders are left alone.)
 function M.is_loader_mode_acted_on(mode)
     return mode == M.LOADER_SINGLE or mode == M.LOADER_REFILL
 end
 
--- Behaviour 3 and S1 (pre-search check): wanted set, and
---   single: no usable contained item of the wanted identifier;
---   refill: no usable contained item at all (a loader that still holds shells waits for its next reload), and a free
---           slot (nothing is taken out of it: one that is full of unusable items is left to the game's own reload,
---           which clears them first);
---   multi:  never.
+-- Behaviour 3, R1 & R4 (pre-search fetch check): wanted set, and
+--   single / refill: no usable contained item of the wanted identifier (for a refill loader, a usable pick shell
+--                    already in the loader is reordered in place rather than fetched);
+--   multi:           never.
 -- loader_mode is optional: without it a loader with more than one slot counts as "multi".
 function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
     local wanted = M.normalize_identifier(wanted_id)
@@ -249,15 +266,6 @@ function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loa
     local mode = loader_mode or M.loader_mode(loader_capacity, false)
     if mode == M.LOADER_MULTI then
         return false, "multi_slot"
-    end
-    if mode == M.LOADER_REFILL then
-        if M.first_usable_item(contained_items) ~= nil then
-            return false, "loader_has_shells"
-        end
-        if type(contained_items) == "table" and #contained_items >= loader_capacity then
-            return false, "loader_full"
-        end
-        return true, "mismatch"
     end
     if M.has_wanted_loaded(wanted, contained_items) then
         return false, "already_loaded"
@@ -614,12 +622,8 @@ function M.clear_box_exclusions(state, turret_id)
 end
 
 -- Classifies one pending swap without mutating state.
--- Returns: "none"|"completed"|"completed_lost"|"externally_satisfied"|"loader_refilled"|"interrupted"|"abandoned"|
--- "timeout"|"pending".
--- loader_refilled (S1): a refill loader holds a usable shell the swap did not bring; the swap ends without a wait.
-function M.classify_pending_swap(
-    entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
-)
+-- Returns: "none"|"completed"|"completed_lost"|"externally_satisfied"|"interrupted"|"abandoned"|"timeout"|"pending".
+function M.classify_pending_swap(entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive)
     if entry == nil then
         return "none"
     end
@@ -631,9 +635,6 @@ function M.classify_pending_swap(
     end
     if loader_has_wanted == true then
         return "externally_satisfied"
-    end
-    if loader_refilled == true then
-        return "loader_refilled"
     end
     if bot_alive == false then
         return "interrupted"
@@ -652,11 +653,11 @@ end
 
 -- Polls one pending swap and updates state on completion, loss, satisfaction, interrupt, abandon, or 60 s timeout.
 function M.poll_pending_swap(
-    state, turret_id, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
+    state, turret_id, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive
 )
     local entry = state.pending[turret_id]
     local outcome = M.classify_pending_swap(
-        entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive, loader_refilled
+        entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive
     )
     if outcome == "none" or outcome == "pending" then
         return outcome, entry
@@ -865,7 +866,8 @@ function M.format_list_entry(entry)
     if entry.loader_name == nil then
         loader_text = "none"
     elseif is_refill then
-        loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", choice loads at the next reload)"
+        loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity)
+            .. ", choice is swapped in as the next shot)"
     elseif type(entry.capacity) == "number" and entry.capacity > 1 then
         loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", multi-slot: not yet)"
     else
