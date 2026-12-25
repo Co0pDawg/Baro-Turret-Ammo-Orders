@@ -4,8 +4,8 @@
 -- Loads the mod through strict game/GUI stubs on a 3,800-item, 15-turret submarine and prints ms for:
 -- idle think, first scan (scan steps and draw steps apart), steady pass (scan steps and draw steps apart),
 -- opening the panel with data (worst single think + thinks), a click that shows Send on row 3,
--- building one row, an in-place update of all rows, Send, a gunner decision, a second of one gunner, and the same two
--- for a refill gunner (the six-slot railgun loader, S1 and S2).
+-- building one row, an in-place update of all rows, Send, a gunner decision, a second of one gunner (mismatched and
+-- satisfied), and the same two for a refill gunner (the six-slot railgun loader, S1 and S2).
 -- Not part of tests/run_tests.lua.
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
@@ -325,6 +325,15 @@ local function make_loader(name, pid, cap, accept_tag, x, contained, tags)
         name = name, prefab_id = pid, tags = tags or { "turretammosource" },
         components = { ItemContainer = cont }, contained = contained or {}, x = x,
     })
+    cont.Inventory = {
+        GetItemAt = function(slot)
+            if type(slot) ~= "number" or slot < 0 or slot >= cap then
+                return nil
+            end
+            return loader.ContainedItems[slot + 1]
+        end,
+        TryPutItem = function() return false end,
+    }
     -- The game keeps the number of usable items in a container; the mod reads it each frame for a watched loader (S2).
     setmetatable(cont, {
         __index = function(_, key)
@@ -950,12 +959,12 @@ for _ = 1, FRAME_SECONDS * 60 do
 end
 local gunner_second_ms = (os.clock() - frames_t0) * 1000 / FRAME_SECONDS
 
--- 10. A refill gun (S1): the six-slot railgun loader holds a shell and the gun has a choice. The full check, with the
--- decision cache reset outside the timed region like in 8.
+-- 10. A refill gun (S1): the six-slot railgun loader holds the picked shell (satisfied). The full check runs
+-- reorder.loader over Inventory.GetItemAt, with the decision cache reset outside the timed region like in 8.
 local REFILL_ITERS = 200
 local refill_total_ms = 0
 for _ = 1, REFILL_ITERS do
-    TurretAmmoOrders.set(14, "nuclearshell", { turret_id = rail_turret.ID })
+    TurretAmmoOrders.set(14, "railgunshell", { turret_id = rail_turret.ID })
     local pt = {
         character = bot_alice,
         objective = {
@@ -971,8 +980,8 @@ for _ = 1, REFILL_ITERS do
 end
 local refill_ms = refill_total_ms / REFILL_ITERS
 
--- 11. The same refill gun at 60 frames a second under one order: between its 4 checks a second the loader is watched,
--- so the shell count is read every frame (S2). The count of reads proves the watch was armed.
+-- 11. The same satisfied refill gun at 60 frames a second under one order: between its 4 checks a second the loader is
+-- watched, so the shell count is read every frame (S2). The count of reads proves the watch was armed.
 local refill_frame_pt = {
     character = bot_alice,
     objective = {
@@ -991,6 +1000,28 @@ end
 local refill_second_ms = (os.clock() - refill_frames_t0) * 1000 / FRAME_SECONDS
 local refill_count_reads = shell_count_reads
 assert(refill_count_reads >= FRAME_SECONDS * 60 * 0.8, "the refill loader was not watched between checks")
+
+-- 12. A satisfied single-slot gun at 60 frames a second (holds coilgunammobox, pick coilgunammobox): watched every
+-- frame between its 4 checks a second just like a refill loader.
+TurretAmmoOrders.set(1, "coilgunammobox", { turret_id = gunner_turret.ID })
+local single_sat_pt = {
+    character = bot_alice,
+    objective = {
+        SubObjectives = { { _busy = true } },
+        objectiveManager = bot_alice.AIController.ObjectiveManager,
+        AddSubObjective = function() end,
+    },
+    PreventExecution = false,
+}
+shell_count_reads = 0
+local single_sat_t0 = os.clock()
+for _ = 1, FRAME_SECONDS * 60 do
+    clock = clock + 1 / 60
+    crew_patch(gunner_comp, single_sat_pt)
+end
+local single_sat_second_ms = (os.clock() - single_sat_t0) * 1000 / FRAME_SECONDS
+local single_sat_reads = shell_count_reads
+assert(single_sat_reads >= FRAME_SECONDS * 60 * 0.8, "the satisfied single-slot loader was not watched between checks")
 
 assert(select(2, TurretAmmoOrders.status_data()).mode == "active", "swap logic was disabled during the benchmark")
 
@@ -1021,3 +1052,5 @@ print(string.format("  one gunner, per second:     %.3f ms", gunner_second_ms))
 print(string.format("  refill gunner decision:     %.4f ms", refill_ms))
 print(string.format("  one refill gunner, per second: %.3f ms (%d shell count reads in %d s)",
     refill_second_ms, refill_count_reads, FRAME_SECONDS))
+print(string.format("  one satisfied single-slot gunner, per second: %.3f ms (%d count reads in %d s)",
+    single_sat_second_ms, single_sat_reads, FRAME_SECONDS))

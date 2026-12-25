@@ -297,7 +297,7 @@ function M.build_tiles(entry)
     return tiles
 end
 
--- U4, M8 & R8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
+-- U4 & M8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
 -- its loader (whether or not other shells are in a refill loader), and at least one spare box/shell of that type
 -- aboard.
 function M.is_send_offered(entry, manned_kind)
@@ -318,7 +318,7 @@ function M.is_send_offered(entry, manned_kind)
     return spare_count_for(entry, wanted) > 0
 end
 
--- M1, M8, R1 & R9: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
+-- M1 & M8: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
 -- For a refill loader, Ready requires the next shell (lowest occupied slot) to be a usable shell of the pick.
 function M.format_status(entry, manned_text, manned_kind)
     if not M.has_usable_loader(entry) then
