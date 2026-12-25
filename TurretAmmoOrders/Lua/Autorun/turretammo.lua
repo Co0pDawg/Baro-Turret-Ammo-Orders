@@ -1,5 +1,7 @@
 -- Turret Ammo Orders: bots swap a single-slot turret loader's ammo box to the prefab identifier
--- stored on the turret item as tag "ammowant:<identifier>" (Rule R1).
+-- stored on the turret item as tag "ammowant:<identifier>" (Rule R1). On a multi-slot railgun loader the choice is
+-- swapped in as the next shot (reordered in place when present, or fetched at once when absent), and Load Items
+-- helpers load only the chosen ammo while an acceptable unreserved spare exists.
 -- Thin game glue; pure decisions live in Lua/TurretAmmoOrders/logic.lua.
 -- Re-running this file (cl_reloadlua in single player, reloadlua on a server) replaces the patch,
 -- hooks and console command by identifier and starts with fresh state.
@@ -21,8 +23,14 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.4.2"
+local VERSION = "0.5.0"
 local GUNNER_SCAN_MAX_AGE = 2.0
+-- S3: a loader the mod acts on (single-slot or multi-slot railgun) is checked the moment it runs dry, which may be
+-- long after its last scan. The published count of the boxes aboard is then good for this long; a new one is asked for
+-- once it is WATCHED_POOL_REFRESH_AGE old. Every box found in it is checked again on the item itself before a bot is
+-- sent.
+local WATCHED_POOL_MAX_AGE = 120.0
+local WATCHED_POOL_REFRESH_AGE = 15.0
 local GUNNER_CHECK_INTERVAL = 0.25
 local CALLOUT_KEY = "turretammo.outofammo"
 local CALLOUT_FALLBACK = "That was our last [old]. Switching to [new]."
@@ -43,6 +51,9 @@ local OBJECTIVE_MANAGER_CLASS = "Barotrauma.AIObjectiveManager"
 local CREW_AI_OPERATE_TYPES = { "System.Single", "Barotrauma.Character", "Barotrauma.AIObjectiveOperateItem" }
 local TURRET_AMMO_SOURCE_TAG = "turretammosource"
 local DEPTH_CHARGE_AMMO_SOURCE_TAG = "depthchargeammosource"
+-- S1: every railgun loader carries it (modern six-slot, legacy five-slot and the legacy single ones); no other
+-- vanilla loader has more than one slot.
+local RAILGUN_AMMO_SOURCE_TAG = "railgunammosource"
 -- Standalone AIObjectiveMoveItem added to ObjectiveManager.Objectives does not override GetPriority
 -- (AIObjective.cs:405 uses BasePriority + CumulatedDevotion). A fresh order gets ManualPriority =
 -- HighestManualOrderPriority -> priority 69 (AIObjectiveManager.cs:895), and CurrentOrder wins only
@@ -69,7 +80,9 @@ local callout_checks = {}
 local order_changes = {}
 -- N5: released swaps whose move is abandoned once the bot has changed over to its new order.
 local late_releases = {}
--- Turret id -> { at, objective } of the last full gunner check.
+-- Turret id -> { at, objective, watch } of the last full gunner check. watch (S2) is the ItemContainer of an acted-on
+-- loader that held usable ammo at that check; the gun is checked again the moment its count reaches 0, then watch is
+-- cleared until a later check finds usable ammo again.
 local gunner_checks = {}
 local gunner_scan_requested = false
 local core_scan_failed_at = nil
@@ -80,6 +93,47 @@ local core_step_frame = nil
 local core_step_result = nil
 local panel_step_frame = nil
 local step_core_scan
+-- Per-loader failure wait timestamps, known main-sub refill turrets with a pick, and think reorder state.
+local reorder = {
+    RETRY_WAIT = 5.0,
+    THINK_INTERVAL = 1.0,
+    waits = {},
+    read_waits = {},
+    known_turrets = {},
+    last_think_time = -1,
+    deferred = false,
+    scanned_sub = nil, -- the main submarine the first scan was asked for
+}
+-- Re-entrancy guard and per-objective / per-loader caches for AIObjectiveLoadItem.IsValidContainable.
+local load_item = {
+    CLASS = "Barotrauma.AIObjectiveLoadItem",
+    BASE_CLASS = "Barotrauma.AIObjective",
+    TYPES = { "Barotrauma.Item" },
+    PATCH_ID = "turretammo.loaditem.isvalidcontainable.after",
+    CACHE_TTL = 1.0,
+    CACHE_MAX = 64,
+    SEARCH_MAX = 32,
+    LOWEST_PCT_TOLERANCE = 0.01,
+    MAX_DISTANCE = 10000, -- the game's search never picks a box this far away
+    MAX_RESTARTS = 3, -- times one objective's search is started over
+    HELD_BACK_SECONDS = 30.0,
+    held_back = {},
+    held_back_count = 0,
+    reentrant = false,
+    cache = {},
+    cache_count = 0,
+    search_cache = {},
+    search_count = 0,
+}
+
+function load_item.clear_cache()
+    load_item.cache = {}
+    load_item.cache_count = 0
+    -- A pick or a reserved box changed, so what a running search held back may be wanted now.
+    for _, held in pairs(load_item.held_back) do
+        held.is_lost = held.answer ~= nil
+    end
+end
 
 local function log_line(message)
     print(PREFIX .. tostring(message))
@@ -119,18 +173,27 @@ local function log_event(t, kind, message)
     logic.record_event(state, t, kind, message)
 end
 
+-- Named readers, so a call allocates no closure (the gun's hook reads these flags while a refill swap is pending).
+local function read_abandon_flag(obj)
+    return obj.Abandon
+end
+
+local function read_completed_flag(obj)
+    return obj.IsCompleted
+end
+
 local function read_objective_flags(obj)
     if obj == nil then
         return false, false
     end
     local completed = false
     local abandoned = false
-    local ok_a, a = pcall(function() return obj.Abandon end)
+    local ok_a, a = pcall(read_abandon_flag, obj)
     if ok_a and a == true then
         abandoned = true
     end
     if not abandoned then
-        local ok_c, c = pcall(function() return obj.IsCompleted end)
+        local ok_c, c = pcall(read_completed_flag, obj)
         if ok_c and c == true then
             completed = true
         end
@@ -139,6 +202,22 @@ local function read_objective_flags(obj)
 end
 
 local is_parent_replaced -- set below, next to is_parent_current
+
+-- Takes a swap out of the pending table. A swap into an acted-on loader that ends somewhere other than the gun's own
+-- check (a poll of the think hook, the panel or a console command settled or released it) leaves the loader unwatched
+-- until the gun's next scheduled check, which can be 0.25 s away: the box or shell that was put in may run empty by
+-- then, and the game reloads in the frame the loader runs dry. So the gun is looked at in its next call
+-- (is_gunner_check_due). Before its first call there is no check record and the first call is a check anyway.
+local function clear_pending(turret_id, entry)
+    logic.clear_pending_swap(state, turret_id)
+    load_item.clear_cache()
+    if entry ~= nil then
+        local last = gunner_checks[turret_id]
+        if last ~= nil then
+            last.recheck = true
+        end
+    end
+end
 
 local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude_box)
     local entry = state.pending[turret_id]
@@ -155,7 +234,7 @@ local function release_pending_swap(turret_id, t, reason, apply_backoff, exclude
             end)
         end
     end
-    logic.clear_pending_swap(state, turret_id)
+    clear_pending(turret_id, entry)
     logic.invalidate_cache(state, turret_id)
     if exclude_box == true and entry.box_id ~= nil then
         logic.exclude_box(state, turret_id, entry.box_id, t, logic.BOX_EXCLUSION_SECONDS)
@@ -354,6 +433,20 @@ local function read_item_condition(item)
         return cond
     end
     return nil
+end
+
+local function read_item_condition_pct(item, fallback_cond)
+    if item == nil then
+        return fallback_cond
+    end
+    local ok, pct = pcall(function() return item.ConditionPercentage end)
+    if ok and type(pct) == "number" then
+        return pct
+    end
+    if fallback_cond ~= nil then
+        return fallback_cond
+    end
+    return read_item_condition(item)
 end
 
 local function item_display_name(item)
@@ -602,6 +695,23 @@ local function find_loader(turret_item, character)
     return nil, nil
 end
 
+local function read_loader_capacity(container)
+    return container.Capacity
+end
+
+-- S1: how this loader takes the chosen ammo (logic.loader_mode); nil when its capacity cannot be read. Only a loader
+-- with more than one slot has its tags read.
+local function get_loader_mode(loader_item, loader_container)
+    if loader_item == nil or loader_container == nil then
+        return nil
+    end
+    local ok, capacity = pcall(read_loader_capacity, loader_container)
+    if not ok or type(capacity) ~= "number" then
+        return nil
+    end
+    return logic.loader_mode(capacity, capacity > 1 and has_item_tag(loader_item, RAILGUN_AMMO_SOURCE_TAG))
+end
+
 local function read_prefab_name(prefab)
     if prefab == nil then
         return nil
@@ -651,11 +761,7 @@ local function read_contained_descriptors(loader_item)
             if ok_c and type(c) == "number" then
                 cond = c
             end
-            local cond_pct = cond
-            local ok_p, p = pcall(function() return contained.ConditionPercentage end)
-            if ok_p and type(p) == "number" then
-                cond_pct = p
-            end
+            local cond_pct = read_item_condition_pct(contained, cond)
             count = count + 1
             descriptors[count] = {
                 identifier = item_identifier(contained),
@@ -887,6 +993,7 @@ local function find_candidate_box(
             id = item.ID,
             identifier = wanted_id,
             condition = match.condition,
+            condition_pct = read_item_condition_pct(item, match.condition),
             removed = false,
             same_submarine = is_same_submarine(item.Submarine, sub),
             -- Send (and gunner search) re-checks CanBeContained on the real item; the panel uses
@@ -1169,12 +1276,232 @@ local function has_foreign_top_level_move_item(obj_mgr)
     return false
 end
 
+local function get_main_sub()
+    if Submarine == nil then
+        return nil
+    end
+    local ok, sub = pcall(function() return Submarine.MainSub end)
+    if ok then
+        return sub
+    end
+    return nil
+end
+
+-- Remember main-sub refill turrets known to have a pick so the think hook can reorder them without scanning items.
+-- Forgets a turret only when wanted is cleared (or it is off the main sub); leaves the table alone for non-refill
+-- modes so a loader one bot cannot use or read never makes the mod forget a gun.
+function reorder.remember(turret_item, wanted, loader_mode)
+    if turret_item == nil then
+        return
+    end
+    local turret_id = read_entity_id(turret_item)
+    if turret_id == nil then
+        return
+    end
+    if wanted == nil then
+        reorder.known_turrets[turret_id] = nil
+        return
+    end
+    if loader_mode ~= logic.LOADER_REFILL then
+        return
+    end
+    local main_sub = get_main_sub()
+    if main_sub == nil or not is_same_submarine(turret_item.Submarine, main_sub) then
+        reorder.known_turrets[turret_id] = nil
+        return
+    end
+    reorder.known_turrets[turret_id] = turret_item
+end
+
+-- Scan 0-based loader slots for the lowest occupied slot, first usable shell of wanted, and total occupied count.
+function reorder.scan_slots(inv, cap, wanted)
+    local first_slot, first_item = nil, nil
+    local pick_slot, pick_item = nil, nil
+    local count = 0
+    for i = 0, cap - 1 do
+        local item = inv.GetItemAt(i)
+        if item ~= nil and not is_entity_removed(item) then
+            count = count + 1
+            if first_slot == nil then
+                first_slot = i
+                first_item = item
+            end
+            if wanted ~= nil and pick_item == nil then
+                local cond = read_item_condition(item)
+                if type(cond) == "number" and cond > 0 and item_identifier(item) == wanted then
+                    pick_slot = i
+                    pick_item = item
+                end
+            end
+        end
+    end
+    return first_slot, first_item, pick_slot, pick_item, count
+end
+
+-- When a refill loader holds a usable pick shell that is not the next shell (lowest occupied slot), swap it into
+-- that slot with Inventory.TryPutItem(shell, slot, true, false, character). Judges success by re-reading the loader
+-- (never by TryPutItem's return value): that shell must be in the lowest occupied slot and the item count unchanged.
+-- On failure logs a rate-limited line and waits reorder.RETRY_WAIT s before retrying that loader; never disables round.
+function reorder.loader(loader_item, loader_container, wanted, character, t, turret_id)
+    if disabled_for_round or not is_ai_side() then
+        return "skip"
+    end
+    if loader_item == nil or loader_container == nil or wanted == nil or is_entity_removed(loader_item) then
+        return "skip"
+    end
+    if get_loader_mode(loader_item, loader_container) ~= logic.LOADER_REFILL then
+        return "skip"
+    end
+    local loader_key = read_entity_id(loader_item) or loader_item
+    local last_read_fail = reorder.read_waits[loader_key]
+    if last_read_fail ~= nil and t >= last_read_fail and (t - last_read_fail) < reorder.RETRY_WAIT then
+        return "failed"
+    end
+    local ok_inv, inv, cap = pcall(function()
+        return loader_container.Inventory, loader_container.Capacity
+    end)
+    if not ok_inv then
+        reorder.waits[loader_key] = t
+        reorder.read_waits[loader_key] = t
+        report_error("reorder:" .. tostring(loader_key), inv, false)
+        return "failed"
+    end
+    if inv == nil or type(cap) ~= "number" or cap < 2 then
+        return "skip"
+    end
+    local ok_slots, first_slot, _, pick_slot, pick_item, before_count = pcall(
+        reorder.scan_slots, inv, cap, wanted
+    )
+    if not ok_slots then
+        reorder.waits[loader_key] = t
+        reorder.read_waits[loader_key] = t
+        report_error("reorder:" .. tostring(loader_key), first_slot, false)
+        return "failed"
+    end
+    reorder.read_waits[loader_key] = nil
+    if first_slot == nil then
+        return "none"
+    end
+    if pick_item == nil then
+        return "no_pick"
+    end
+    if pick_slot == first_slot then
+        return "already_first"
+    end
+    local last_fail = reorder.waits[loader_key]
+    if last_fail ~= nil and t >= last_fail and (t - last_fail) < reorder.RETRY_WAIT then
+        return "waiting"
+    end
+    local ok_put, put_err = pcall(function()
+        -- Ignore TryPutItem's return value: it first tries putting the shell inside the occupant.
+        inv.TryPutItem(pick_item, first_slot, true, false, character)
+    end)
+    local ok_after, after_first_slot, after_first_item, _, _, after_count = pcall(
+        reorder.scan_slots, inv, cap, nil
+    )
+    local succeeded = ok_put and ok_after
+        and after_first_item ~= nil
+        and is_same_entity(after_first_item, pick_item)
+        and after_count == before_count
+    if succeeded then
+        reorder.waits[loader_key] = nil
+        if turret_id ~= nil then
+            logic.invalidate_cache(state, turret_id)
+        end
+        return "reordered"
+    end
+    reorder.waits[loader_key] = t
+    local err_key = "reorder:" .. tostring(loader_key)
+    if logic.is_report_due(error_times, err_key, t, logic.ERROR_INTERVAL) then
+        local detail
+        if not ok_put then
+            detail = tostring(put_err)
+        elseif not ok_after then
+            detail = tostring(after_first_slot)
+        elseif after_count ~= before_count then
+            detail = string.format("item count changed (%d -> %d)", before_count, after_count)
+        else
+            detail = "shell did not move to first slot"
+        end
+        log_event(t, "error", string.format(
+            "could not reorder %s: %s; waiting %d s",
+            item_display_name(loader_item), detail, reorder.RETRY_WAIT
+        ))
+    end
+    return "failed"
+end
+
+-- Once-a-second think reorder for main-sub turrets known to have a pick (covers player-manned guns).
+-- Never scans submarine items; reads only those loaders. Never disables the round on error.
+function reorder.known_turrets_pass(t)
+    local main_sub = get_main_sub()
+    if main_sub == nil then
+        return
+    end
+    local ids = {}
+    local count = 0
+    for turret_id in pairs(reorder.known_turrets) do
+        count = count + 1
+        ids[count] = turret_id
+    end
+    for i = 1, count do
+        local turret_id = ids[i]
+        local turret_item = reorder.known_turrets[turret_id]
+        if turret_item ~= nil then
+            local ok_one, err_one = pcall(function()
+                if is_entity_removed(turret_item) or not is_same_submarine(turret_item.Submarine, main_sub) then
+                    reorder.known_turrets[turret_id] = nil
+                    return
+                end
+                local wanted = get_wanted_ammo(turret_item)
+                if wanted == nil then
+                    reorder.known_turrets[turret_id] = nil
+                    return
+                end
+                local loader_item, loader_container = find_loader(turret_item, nil)
+                if loader_item ~= nil and loader_container ~= nil then
+                    reorder.loader(loader_item, loader_container, wanted, nil, t, turret_id)
+                end
+            end)
+            if not ok_one then
+                report_error("reorder:" .. tostring(turret_id), err_one, false)
+            end
+        end
+    end
+end
+
+local function read_round_started()
+    return Game.RoundStarted == true
+end
+
+-- Picks are saved with the submarine, so one shared scan per main submarine learns them before anyone opens the
+-- panel or a bot mans a gun (its entries call reorder.remember). It runs within the scan's budget; a failed one is not
+-- repeated. Remembering the submarine itself, not a flag, asks again when a new round (or a switch) brings another
+-- one, even if a late think ran between the rounds. Game.RoundStarted may not read true on a server: not asked there.
+function reorder.ask_for_first_scan()
+    local main_sub = get_main_sub()
+    if main_sub == nil or reorder.scanned_sub == main_sub then
+        return
+    end
+    if SERVER ~= true then
+        local ok, has_started = pcall(read_round_started)
+        if not ok or not has_started then
+            return
+        end
+    end
+    reorder.scanned_sub = main_sub
+    scan.reset(panel_scan)
+    gunner_scan_requested = true
+    scan.request_pass(panel_scan)
+end
+
 local function begin_swap(
     turret_item, loader_item, wanted, bot, box, via, move_obj, parent_objective, obj_mgr, t
 )
     local turret_id = turret_item.ID
     local turret_name = item_display_name(turret_item)
     local bot_name = tostring(bot.Name or "bot")
+    local loader_mode = get_loader_mode(loader_item, get_component(loader_item, "ItemContainer"))
     logic.start_pending_swap(state, turret_id, t, {
         turret_name = turret_name,
         wanted = wanted,
@@ -1189,11 +1516,13 @@ local function begin_swap(
         objective_manager = obj_mgr,
         turret_item = turret_item,
         loader_item = loader_item,
+        is_refill = loader_mode == logic.LOADER_REFILL,
     })
     if parent_objective ~= nil and state.pending[turret_id] ~= nil then
         note_parent(state.pending[turret_id])
     end
     logic.invalidate_cache(state, turret_id)
+    load_item.clear_cache()
     log_event(t, "start", string.format(
         "swap start: %s (#%s) -> %s (box #%s, bot %s, via %s)",
         turret_name, tostring(turret_id), wanted, tostring(box.ID), bot_name, via
@@ -1218,7 +1547,20 @@ local function carry_over_swap(entry, turret_id, objective, t)
     if loader_item == nil or loader_container == nil then
         return false, "no usable loader"
     end
-    local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
+    -- The gun may have another loader now (the first became unusable for the bot, or it ignores it). A swap goes on
+    -- only into a loader of the same kind, and requiring the exact same loader for a carried-over railgun swap is a
+    -- deliberate limit: the poll and the reorder read the loader the swap was started for, and multi-loader railguns
+    -- are rare community subs. Any other swap is released, and the gun's next check starts from the loader it has now.
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    local is_refill = loader_mode == logic.LOADER_REFILL
+    local loader_id = read_entity_id(loader_item)
+    local is_same_loader = loader_id ~= nil and loader_id == read_entity_id(entry.loader_item)
+    if not logic.is_loader_mode_acted_on(loader_mode) or is_refill ~= (entry.is_refill == true)
+        or (is_refill and not is_same_loader) then
+        return false, "loader changed"
+    end
+    local contained = read_contained_descriptors(loader_item)
+    local store_removed = logic.should_store_removed(is_refill, contained)
     local ok, move_obj = pcall(
         new_move_item_objective, entry.bot, box, objective.objectiveManager, loader_container, store_removed, nil
     )
@@ -1262,7 +1604,8 @@ local function poll_turret_pending(turret_id, t)
     end
     local loader_has_wanted = false
     if entry.loader_item ~= nil and entry.loader_item.Removed ~= true then
-        loader_has_wanted = logic.has_wanted_loaded(entry.wanted, read_contained_descriptors(entry.loader_item))
+        local contained = read_contained_descriptors(entry.loader_item)
+        loader_has_wanted = logic.has_wanted_loaded(entry.wanted, contained)
     end
     local obj_completed, obj_abandoned = read_objective_flags(entry.objective)
     local bot_alive = is_bot_alive(entry.bot)
@@ -1271,21 +1614,42 @@ local function poll_turret_pending(turret_id, t)
         entry, t, loader_has_wanted, obj_completed, obj_abandoned, attached, bot_alive
     )
     if outcome == "completed" then
-        logic.clear_pending_swap(state, turret_id)
+        local reorder_res = nil
+        if entry.is_refill == true and entry.loader_item ~= nil and entry.loader_item.Removed ~= true then
+            reorder_res = reorder.loader(
+                entry.loader_item, get_component(entry.loader_item, "ItemContainer"),
+                entry.wanted, entry.bot, t, turret_id
+            )
+        end
+        clear_pending(turret_id, entry)
         logic.invalidate_cache(state, turret_id)
+        local not_first = entry.is_refill == true
+            and reorder_res ~= "reordered" and reorder_res ~= "already_first"
+            and ", not yet the next shot" or ""
         log_event(t, "completed", string.format(
-            "swap completed: %s (#%s) loaded %s",
-            tostring(entry.turret_name), tostring(turret_id), tostring(entry.wanted)
+            "swap completed: %s (#%s) loaded %s%s",
+            tostring(entry.turret_name), tostring(turret_id), tostring(entry.wanted), not_first
         ))
     elseif outcome == "completed_lost" then
-        logic.clear_pending_swap(state, turret_id)
+        clear_pending(turret_id, entry)
         logic.invalidate_cache(state, turret_id)
         log_event(t, "completed", string.format(
             "swap completed, box no longer loaded: %s (#%s) wanted %s",
             tostring(entry.turret_name), tostring(turret_id), tostring(entry.wanted)
         ))
     elseif outcome == "externally_satisfied" then
-        release_pending_swap(turret_id, t, "loader already satisfied", false, false)
+        local reorder_res = nil
+        if entry.is_refill == true and entry.loader_item ~= nil and entry.loader_item.Removed ~= true then
+            reorder_res = reorder.loader(
+                entry.loader_item, get_component(entry.loader_item, "ItemContainer"),
+                entry.wanted, entry.bot, t, turret_id
+            )
+        end
+        local satisfied_reason = entry.is_refill == true
+            and reorder_res ~= "reordered" and reorder_res ~= "already_first"
+            and "loader already satisfied, not yet the next shot"
+            or "loader already satisfied"
+        release_pending_swap(turret_id, t, satisfied_reason, false, false)
     elseif outcome == "interrupted" then
         local new_parent = entry.via == "gunner" and bot_alive and find_new_parent(entry, turret_id) or nil
         local reason = "interrupted"
@@ -1315,17 +1679,6 @@ local function poll_all_pending(t)
     for i = 1, count do
         poll_turret_pending(ids[i], t)
     end
-end
-
-local function get_main_sub()
-    if Submarine == nil then
-        return nil
-    end
-    local ok, sub = pcall(function() return Submarine.MainSub end)
-    if ok then
-        return sub
-    end
-    return nil
 end
 
 local function get_real_clock()
@@ -1385,10 +1738,84 @@ local function is_core_scan_in_fallback(wall_now)
     return true
 end
 
+-- S2: how many usable shells a loader holds. The game counts them over the loader's slots on each call (six at most),
+-- so it is one cheap call.
+local function read_shell_count(container)
+    return container.ContainedNonBrokenItemCount
+end
+
+-- S2: the usable shells of a loader by the game's own count, or nil when it cannot be read (reported, at most once per
+-- ERROR_INTERVAL).
+local function read_usable_count(container)
+    local ok, count = pcall(read_shell_count, container)
+    if ok and type(count) == "number" then
+        return count
+    end
+    report_error("shell count", ok and "not a number" or count, false)
+    return nil
+end
+
+-- S2: the loader to watch after a check: the refill loader of the decision while it holds a usable shell right now
+-- (read live, since the decision may be up to 5 s old), else nil. The second value is true when the count could not
+-- be read: nothing is watched then, and the caller drops the decision, so each of the 4 checks a second looks at the
+-- loader itself.
+local function get_loader_to_watch(container)
+    if container == nil then
+        return nil, false
+    end
+    local count = read_usable_count(container)
+    if count == nil then
+        return nil, true
+    end
+    return count > 0 and container or nil, false
+end
+
+-- S3: is the published count of the boxes aboard missing, dated in the future (the clock went back), or older than
+-- max_age?
+local function is_pool_older_than(pub, wall_now, max_age)
+    return pub == nil or type(pub.completed_at) ~= "number" or wall_now < pub.completed_at
+        or (wall_now - pub.completed_at) > max_age
+end
+
+-- S3: while a loader the mod acts on still holds usable ammo, asks for a new count of the boxes aboard once the last
+-- one is WATCHED_POOL_REFRESH_AGE old, so a recent one is there when the loader runs dry. Main sub only, like the scan.
+local function keep_watched_pool_fresh(turret_item)
+    local main_sub = get_main_sub()
+    local main_sub_id = read_entity_id(main_sub)
+    local turret_sub = turret_item.Submarine
+    if main_sub == nil or main_sub_id == nil or turret_sub == nil or not is_same_submarine(turret_sub, main_sub) then
+        return
+    end
+    local wall_now = get_wall_clock()
+    if is_core_scan_in_fallback(wall_now) then
+        return
+    end
+    if is_pool_older_than(scan.get_published(panel_scan, main_sub_id), wall_now, WATCHED_POOL_REFRESH_AGE) then
+        gunner_scan_requested = true
+        scan.request_pass(panel_scan)
+    end
+end
+
 local function evaluate_turret(turret_item, character, t)
     local turret_id = turret_item.ID
     local bot_id = character.ID
     local cached = logic.get_cached_decision(state, turret_id, bot_id, t)
+    if cached ~= nil then
+        if cached.is_refill and cached.watch_container ~= nil and cached.wanted ~= nil
+            and cached.loader_item ~= nil then
+            local r_status = reorder.loader(
+                cached.loader_item, cached.watch_container, cached.wanted, character, t, turret_id
+            )
+            if cached.reason == "already_loaded" and (r_status == "no_pick" or r_status == "none") then
+                logic.invalidate_cache(state, turret_id, bot_id)
+                cached = nil
+            elseif cached.reason ~= "already_loaded"
+                and (r_status == "reordered" or r_status == "already_first") then
+                logic.invalidate_cache(state, turret_id, bot_id)
+                cached = nil
+            end
+        end
+    end
     if cached ~= nil then
         if cached.needs then
             local box = cached.box
@@ -1409,6 +1836,7 @@ local function evaluate_turret(turret_item, character, t)
     end
     local wanted = get_wanted_ammo(turret_item)
     if wanted == nil then
+        reorder.remember(turret_item, nil, nil)
         local decision = { needs = false, reason = "no_want" }
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
@@ -1419,14 +1847,44 @@ local function evaluate_turret(turret_item, character, t)
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
     end
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    reorder.remember(turret_item, wanted, loader_mode)
+    local is_refill = loader_mode == logic.LOADER_REFILL
+    local is_acted_on = logic.is_loader_mode_acted_on(loader_mode)
+    local reorder_status = nil
+    if is_refill then
+        reorder_status = reorder.loader(loader_item, loader_container, wanted, character, t, turret_id)
+    end
     local contained = read_contained_descriptors(loader_item)
-    local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained)
+    local mismatched, reason
+    if is_refill and reorder_status ~= "no_pick" and reorder_status ~= "none" and reorder_status ~= "skip" then
+        mismatched = false
+        reason = (reorder_status == "already_first" or reorder_status == "reordered" or reorder_status == "waiting")
+            and "already_loaded" or "reorder_failed"
+    else
+        mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained, loader_mode)
+    end
+    -- S2: an acted-on loader decision names the loader, so the caller can watch it while it holds usable ammo.
+    local watch_container = is_acted_on and loader_container or nil
     if not mismatched then
-        local decision = { needs = false, reason = reason, wanted = wanted }
+        local decision = {
+            needs = false,
+            reason = reason,
+            wanted = wanted,
+            loader_item = loader_item,
+            loader_container = loader_container,
+            is_refill = is_refill,
+            watch_container = watch_container,
+        }
+        if reason == "already_loaded" then
+            keep_watched_pool_fresh(turret_item)
+        end
         logic.set_cached_decision(state, turret_id, bot_id, t, decision)
         return decision
     end
-    local pool, loader_ids = nil, nil
+    local pool, loader_ids, pub_used = nil, nil, nil
+    -- A railgun loader, or a single-slot loader that ran dry, cannot wait for a fresh count.
+    local is_urgent = is_refill or logic.first_usable_item(contained) == nil
     local main_sub = get_main_sub()
     local main_sub_id = read_entity_id(main_sub)
     local turret_sub = turret_item.Submarine
@@ -1434,14 +1892,27 @@ local function evaluate_turret(turret_item, character, t)
         local wall_now = get_wall_clock()
         if not is_core_scan_in_fallback(wall_now) then
             -- H7: on the main sub, never run a whole-sub scan inside CrewAIOperate unless core scan failed (L1).
+            -- S3: a railgun loader, or a single-slot loader that ran dry, accepts a published box count up to
+            -- WATCHED_POOL_MAX_AGE old, so the check does not answer searching and yield to the game's own reload.
+            -- A single-slot loader still holding usable ammo is in no hurry and waits for a fresh count, so a box
+            -- of the pick that just came aboard is seen soon.
+            local max_age = is_urgent and WATCHED_POOL_MAX_AGE or GUNNER_SCAN_MAX_AGE
             local pub = scan.get_published(panel_scan, main_sub_id)
-            if pub == nil or type(pub.completed_at) ~= "number"
-                or wall_now < pub.completed_at
-                or (wall_now - pub.completed_at) > GUNNER_SCAN_MAX_AGE then
+            if is_pool_older_than(pub, wall_now, max_age) then
                 gunner_scan_requested = true
                 scan.request_pass(panel_scan)
-                return { needs = false, reason = "searching" }
+                return {
+                    needs = false,
+                    reason = "searching",
+                    is_refill = is_refill,
+                    watch_container = watch_container,
+                }
             end
+            if is_pool_older_than(pub, wall_now, WATCHED_POOL_REFRESH_AGE) then
+                gunner_scan_requested = true
+                scan.request_pass(panel_scan)
+            end
+            pub_used = pub
             pool = (pub.boxes_by_id ~= nil and pub.boxes_by_id[wanted]) or {}
             local tc = scan.get_turret_cache(panel_scan, main_sub_id)
             loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids or {}
@@ -1450,7 +1921,13 @@ local function evaluate_turret(turret_item, character, t)
     local box, used_loader_ids = find_candidate_box(
         turret_item, loader_item, loader_container, wanted, character, pool, loader_ids, t
     )
-    local needed, swap_reason = logic.is_swap_needed(wanted, loader_container.Capacity, contained, box)
+    if box == nil and pub_used ~= nil and is_urgent and not is_refill
+        and is_pool_older_than(pub_used, get_wall_clock(), GUNNER_SCAN_MAX_AGE) then
+        -- A dry single-slot loader found nothing in an old count: look again in a fresh one.
+        gunner_scan_requested = true
+        scan.request_pass(panel_scan)
+    end
+    local needed, swap_reason = logic.is_swap_needed(wanted, loader_container.Capacity, contained, box, loader_mode)
     local decision = {
         needs = needed,
         reason = swap_reason,
@@ -1459,6 +1936,8 @@ local function evaluate_turret(turret_item, character, t)
         loader_item = loader_item,
         loader_container = loader_container,
         loader_ids = used_loader_ids,
+        is_refill = is_refill,
+        watch_container = watch_container,
     }
     logic.set_cached_decision(state, turret_id, bot_id, t, decision)
     return decision
@@ -1553,6 +2032,20 @@ local function follow_new_order(character, objective, turret_id, t)
     return false
 end
 
+-- Has the bot's move into an acted-on loader ended, with the ammo put in (completed) or without (abandoned: the box
+-- was gone, unreachable, ...)? The bot is back at the gun then and may fire the ammo that got in, and the loader has
+-- to be watched again before that (the game reloads in the frame the loader runs dry), so an ended swap is settled
+-- straight away in either the gun's next CrewAIOperate call (is_gunner_check_due / before_crew_ai_operate_body) or the
+-- next think (on_think_body), rather than waiting for the 1 s poll.
+local function has_ended_swap(turret_id)
+    local entry = state.pending[turret_id]
+    if entry == nil then
+        return false
+    end
+    local completed, abandoned = read_objective_flags(entry.objective)
+    return completed or abandoned
+end
+
 -- Behaviour 5: Before Turret.CrewAIOperate.
 local function before_crew_ai_operate_body(instance, ptable)
     if disabled_for_round or not is_ai_side() then
@@ -1582,16 +2075,51 @@ local function before_crew_ai_operate_body(instance, ptable)
         ptable.PreventExecution = true
         return false
     end
+    if has_ended_swap(turret_id) then
+        poll_turret_pending(turret_id, t)
+    end
     if logic.has_pending_swap(state, turret_id) then
+        -- Reorder still runs while a swap is pending (e.g. a pick shell arrived in another slot).
+        local pending = state.pending[turret_id]
+        if pending ~= nil and pending.is_refill == true and pending.loader_item ~= nil then
+            reorder.loader(
+                pending.loader_item, get_component(pending.loader_item, "ItemContainer"),
+                pending.wanted, character, t, turret_id
+            )
+        end
         return
     end
     if logic.is_backed_off(state, turret_id, t) then
+        -- Reorder still runs while backed off.
+        local wanted = get_wanted_ammo(turret_item)
+        if wanted ~= nil then
+            local l_item, l_cont = find_loader(turret_item, character)
+            if l_item ~= nil and l_cont ~= nil then
+                local l_mode = get_loader_mode(l_item, l_cont)
+                reorder.remember(turret_item, wanted, l_mode)
+                reorder.loader(l_item, l_cont, wanted, character, t, turret_id)
+            end
+        else
+            reorder.remember(turret_item, nil, nil)
+        end
         return
     end
     local decision = evaluate_turret(turret_item, character, t)
+    -- S2: an acted-on loader that holds usable ammo is watched so the check runs in the exact frame it runs dry,
+    -- before vanilla adds its own reload.
+    local checks = gunner_checks[turret_id]
+    if checks ~= nil then
+        checks.recheck = nil
+        local is_unreadable
+        checks.watch, is_unreadable = get_loader_to_watch(decision.watch_container)
+        if is_unreadable then
+            logic.invalidate_cache(state, turret_id)
+        end
+    end
     if not decision.needs then
         return
     end
+    -- Do not start a fetch when the operate objective already has a sub-objective.
     if not is_collection_empty(objective.SubObjectives) then
         return
     end
@@ -1603,7 +2131,21 @@ local function before_crew_ai_operate_body(instance, ptable)
             return
         end
     end
-    local store_removed = logic.has_usable_item_to_store(read_contained_descriptors(loader_item))
+    local contained = read_contained_descriptors(loader_item)
+    local is_refill = decision.is_refill == true
+    if is_refill then
+        local r_status = reorder.loader(loader_item, loader_container, decision.wanted, character, t, turret_id)
+        if r_status == "skip" then
+            if logic.has_wanted_loaded(decision.wanted, contained) then
+                logic.invalidate_cache(state, turret_id)
+                return
+            end
+        elseif r_status ~= "no_pick" and r_status ~= "none" then
+            logic.invalidate_cache(state, turret_id)
+            return
+        end
+    end
+    local store_removed = logic.should_store_removed(is_refill, contained)
     local ok_obj, move_obj = pcall(
         new_move_item_objective,
         character, decision.box, objective.objectiveManager, loader_container, store_removed, nil
@@ -1629,9 +2171,30 @@ local function before_crew_ai_operate_body(instance, ptable)
     return false
 end
 
+-- S2: has the watched loader just run dry? Called on every call for a gun, between its checks and on the frame of one,
+-- and only while its loader holds shells: it clears watch the moment the count reads 0, so a loader that stays empty
+-- (a bot is on its way with a shell, or none is aboard) costs one extra check and no more, until a later check finds
+-- shells again.
+local function has_watched_loader_run_dry(last, turret_id)
+    local count = read_usable_count(last.watch)
+    if count == nil then
+        last.watch = nil
+        logic.invalidate_cache(state, turret_id)
+        return false
+    end
+    if count > 0 then
+        return false
+    end
+    last.watch = nil
+    return true
+end
+
 -- The game calls CrewAIOperate every frame for every gunner, and each full check leaves about 35 KB for the garbage
--- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5) or gets
--- another ammo choice (api_set).
+-- collector. So a gun is checked 4 times a second, and at once when it is worked under another objective (N5), gets
+-- another ammo choice (api_set), or (S2) its watched loader runs dry: the game reloads in the frame it sees that, with
+-- its own choice, so the check has to come first. The same goes for a swap that has ended: its move is over
+-- (has_ended_swap) or something else settled or released it (clear_pending), so the swap is settled and the loader
+-- watched again before the gun can empty what was just put in.
 local function is_gunner_check_due(instance, ptable)
     local turret_item = instance ~= nil and instance.Item or nil
     if turret_item == nil or ptable == nil then
@@ -1643,10 +2206,21 @@ local function is_gunner_check_due(instance, ptable)
         gunner_checks[turret_id] = { at = wall, objective = objective }
         return true
     end
-    if last.objective == objective and wall >= last.at and wall - last.at < GUNNER_CHECK_INTERVAL then
+    local due = last.recheck == true or last.objective ~= objective or wall < last.at
+        or wall - last.at >= GUNNER_CHECK_INTERVAL
+    -- A watched loader is read on every call, also on the frame of a scheduled check: the decision from the last look
+    -- may still say the loader holds usable ammo, and it must not be used for a loader that has just run dry.
+    if last.watch ~= nil and has_watched_loader_run_dry(last, turret_id) then
+        logic.invalidate_cache(state, turret_id)
+        due = true
+    end
+    if not due and has_ended_swap(turret_id) then
+        due = true
+    end
+    if not due then
         return false
     end
-    last.at, last.objective = wall, objective
+    last.at, last.objective, last.recheck = wall, objective, nil
     return true
 end
 
@@ -1674,6 +2248,8 @@ local function on_think_body()
     if is_paused() then
         return
     end
+    reorder.ask_for_first_scan()
+    local did_scan_work = false
     if gunner_scan_requested and not panel_stepping then
         local frame = get_wall_clock()
         if panel_step_frame == frame then
@@ -1681,16 +2257,53 @@ local function on_think_body()
         else
             core_step_frame = frame
             core_step_result = step_core_scan()
+            did_scan_work = type(core_step_result) == "table" and core_step_result.did_work == true
         end
     end
-    if next(state.pending) == nil then
-        return
+    if next(state.pending) ~= nil then
+        if last_poll_time < 0 or t < last_poll_time or (t - last_poll_time) >= logic.CACHE_TTL then
+            last_poll_time = t
+            poll_all_pending(t)
+        else
+            -- Settle ended swaps/Sends immediately so refill reorder puts the pick shell first and the dry-loader
+            -- watch arms before the gun empties what was just put in.
+            local ended_ids = nil
+            for turret_id in pairs(state.pending) do
+                if has_ended_swap(turret_id) then
+                    if ended_ids == nil then
+                        ended_ids = {}
+                    end
+                    ended_ids[#ended_ids + 1] = turret_id
+                end
+            end
+            if ended_ids ~= nil then
+                for i = 1, #ended_ids do
+                    poll_turret_pending(ended_ids[i], t)
+                end
+            end
+        end
     end
-    if last_poll_time >= 0 and t >= last_poll_time and (t - last_poll_time) < logic.CACHE_TTL then
-        return
+    if next(load_item.held_back) ~= nil then
+        load_item.watch_held_back(t)
     end
-    last_poll_time = t
-    poll_all_pending(t)
+    -- Once a second, reorder main-sub refill loaders known to have a pick (covers player-manned guns).
+    -- Held back for at most one think when this think already did scan work, then runs on the next think.
+    if next(reorder.known_turrets) ~= nil then
+        if reorder.last_think_time < 0 or t < reorder.last_think_time
+            or (t - reorder.last_think_time) >= reorder.THINK_INTERVAL then
+            if did_scan_work and not reorder.deferred then
+                reorder.deferred = true
+            else
+                reorder.deferred = false
+                reorder.last_think_time = t
+                reorder.known_turrets_pass(t)
+            end
+        else
+            reorder.deferred = false
+        end
+    else
+        reorder.deferred = false
+    end
 end
 
 local function on_think()
@@ -1706,6 +2319,18 @@ local function reset_runtime_state()
     order_changes = {}
     late_releases = {}
     gunner_checks = {}
+    reorder.waits = {}
+    reorder.read_waits = {}
+    reorder.known_turrets = {}
+    reorder.last_think_time = -1
+    reorder.deferred = false
+    reorder.scanned_sub = nil
+    load_item.reentrant = false
+    load_item.clear_cache()
+    load_item.held_back = {}
+    load_item.held_back_count = 0
+    load_item.search_cache = {}
+    load_item.search_count = 0
     event_seq = 0
     scan.reset(panel_scan)
     gunner_scan_requested = false
@@ -1884,6 +2509,8 @@ local function build_turret_list_entry(
         end
     end
     local wanted = get_wanted_ammo(turret_item)
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    reorder.remember(turret_item, wanted, loader_mode)
     local turret_id = read_entity_id(turret_item)
     local pending_entry = turret_id ~= nil and state.pending[turret_id] or nil
     local backed_off, remaining = false, 0
@@ -1909,6 +2536,7 @@ local function build_turret_list_entry(
         turret_name = item_display_name(turret_item),
         loader_name = loader_name,
         capacity = capacity,
+        loader_mode = loader_mode,
         contained = contained,
         loaded_id = loaded_id,
         loaded_name = loaded_name,
@@ -2192,18 +2820,27 @@ local function api_set(index, raw_identifier, opts)
         return false, "could not set wanted ammo: " .. tostring(err)
     end
     local turret_id = turret_item.ID
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    reorder.remember(turret_item, identifier, loader_mode)
     gunner_checks[turret_id] = nil
     logic.invalidate_cache(state, turret_id)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
+    load_item.clear_cache()
     if use_cached then
         note_order_change(turret_id, prev, identifier)
     end
+    local t = now()
     if state.pending[turret_id] ~= nil and state.pending[turret_id].wanted ~= identifier then
-        release_pending_swap(turret_id, now(), "set", false, false)
+        release_pending_swap(turret_id, t, "set", false, false)
     end
-    local note = (type(loader_container.Capacity) == "number" and loader_container.Capacity > 1)
-        and " (multi-slot: not yet acted on in slice 1)" or ""
+    local note = ""
+    if loader_mode == logic.LOADER_REFILL then
+        reorder.loader(loader_item, loader_container, identifier, nil, t, turret_id)
+        note = " (choice is swapped in as the next shot)"
+    elseif loader_mode == logic.LOADER_MULTI then
+        note = " (multi-slot loader: not acted on yet)"
+    end
     local prev_note = prev ~= nil and (" (was " .. prev .. ")") or ""
     return true, string.format(
         "set [%d] %s -> %s%s%s",
@@ -2231,12 +2868,14 @@ local function api_clear(index_or_all, opts)
             if ok and prev ~= nil then
                 cleared = cleared + 1
                 local turret_id = turret_item.ID
+                reorder.known_turrets[turret_id] = nil
                 logic.invalidate_cache(state, turret_id)
                 logic.clear_backoff(state, turret_id)
                 logic.clear_box_exclusions(state, turret_id)
                 release_pending_swap(turret_id, t, "clear all", false, false)
             end
         end
+        load_item.clear_cache()
         local removed_ids = {}
         local r_count = 0
         for pending_id, entry in pairs(state.pending) do
@@ -2275,9 +2914,11 @@ local function api_clear(index_or_all, opts)
         return false, "could not clear wanted ammo: " .. tostring(err)
     end
     local turret_id = turret_item.ID
+    reorder.known_turrets[turret_id] = nil
     logic.invalidate_cache(state, turret_id)
     logic.clear_backoff(state, turret_id)
     logic.clear_box_exclusions(state, turret_id)
+    load_item.clear_cache()
     release_pending_swap(turret_id, now(), "clear", false, false)
     if use_cached then
         note_order_change(turret_id, prev, nil)
@@ -2297,8 +2938,9 @@ local function cmd_clear(parsed)
     log_line(message)
 end
 
--- O2: the cached turrets of the clicked one's type (same item identifier) that have a single-slot loader accepting
--- this ammo, as { id, index } in row order plus a set of their ids. The clicked turret comes first.
+-- O2: the cached turrets of the clicked one's type (same item identifier) that have a loader the mod acts on
+-- (single-slot or, S1, a refill loader) accepting this ammo, as { id, index } in row order plus a set of their ids.
+-- The clicked turret comes first.
 local function find_type_group(clicked, clicked_index, turret_cache, ammo_prefab)
     local group = { { id = clicked.id, index = clicked_index } }
     local ids = { [clicked.id] = true }
@@ -2306,7 +2948,8 @@ local function find_type_group(clicked, clicked_index, turret_cache, ammo_prefab
     for i = 1, turret_cache.count do
         local rec = turret_cache.turrets[i]
         if rec.id ~= nil and not ids[rec.id] and rec.item ~= nil and not is_entity_removed(rec.item)
-            and item_identifier(rec.item) == type_id and rec.capacity == 1 and rec.loader_container ~= nil
+            and item_identifier(rec.item) == type_id and rec.loader_container ~= nil
+            and logic.is_loader_mode_acted_on(get_loader_mode(rec.loader_item, rec.loader_container))
             and can_loader_contain(rec.loader_container, ammo_prefab) then
             group[#group + 1] = { id = rec.id, index = i }
             ids[rec.id] = true
@@ -2337,12 +2980,19 @@ local function api_toggle_type(turret_id, raw_identifier)
         end
     end
     local changed, failed_indexes, first_error = 0, {}, nil
+    local t = now()
     for _, member in ipairs(group) do
         local ok, message
+        local rec = turret_cache.turrets_by_id[member.id].record
         if is_set_on_all then
             ok, message = api_clear(member.index, { turret_id = member.id })
-        elseif get_wanted_ammo(turret_cache.turrets_by_id[member.id].record.item) ~= identifier then
+        elseif get_wanted_ammo(rec.item) ~= identifier then
             ok, message = api_set(member.index, identifier, { turret_id = member.id, group = ids })
+        else
+            -- A refill turret that already held this pick is still reordered right after toggle_type.
+            if rec.loader_item ~= nil and rec.loader_container ~= nil then
+                reorder.loader(rec.loader_item, rec.loader_container, identifier, nil, t, member.id)
+            end
         end
         if ok then
             changed = changed + 1
@@ -2431,6 +3081,46 @@ local function api_send_body(bot_query, index, opts)
             return false, entry.name .. " already has a swap pending for " .. other_label
         end
     end
+    local wanted = get_wanted_ammo(turret_item)
+    local loader_item, loader_container = nil, nil
+    local contained = nil
+    local loader_mode = nil
+    if wanted ~= nil then
+        loader_item, loader_container = find_loader(turret_item, bot)
+        if loader_item ~= nil and loader_container ~= nil then
+            contained = read_contained_descriptors(loader_item)
+            loader_mode = get_loader_mode(loader_item, loader_container)
+            if loader_mode == logic.LOADER_REFILL then
+                local reorder_res = reorder.loader(loader_item, loader_container, wanted, bot, t, turret_id)
+                if reorder_res == "reordered" then
+                    return true, string.format(
+                        "reordered [%d] %s: %s is now the next shot",
+                        display_index, item_display_name(turret_item), wanted
+                    )
+                end
+                if reorder_res == "already_first" then
+                    return false, "no swap needed for [" .. tostring(display_index) .. "] (already_loaded)"
+                end
+                if reorder_res == "skip" then
+                    if logic.has_wanted_loaded(wanted, contained) then
+                        return false, "no swap needed for [" .. tostring(display_index) .. "] (already_loaded)"
+                    end
+                elseif reorder_res ~= "no_pick" and reorder_res ~= "none" then
+                    if reorder_res == "waiting" or logic.has_wanted_loaded(wanted, contained) then
+                        return false, string.format(
+                            "could not reorder [%d] %s (%s is already in the loader)",
+                            display_index, item_display_name(turret_item), wanted
+                        )
+                    end
+                    return false, string.format(
+                        "could not reorder [%d] %s", display_index, item_display_name(turret_item)
+                    )
+                end
+            elseif logic.is_loader_mode_acted_on(loader_mode) and logic.has_wanted_loaded(wanted, contained) then
+                return false, "no swap needed for [" .. tostring(display_index) .. "] (already_loaded)"
+            end
+        end
+    end
     local backed_off, remaining = logic.is_backed_off(state, turret_id, t)
     if backed_off then
         return false, string.format(
@@ -2438,16 +3128,13 @@ local function api_send_body(bot_query, index, opts)
             display_index, item_display_name(turret_item), remaining
         )
     end
-    local wanted = get_wanted_ammo(turret_item)
     if wanted == nil then
         return false, "turret [" .. tostring(display_index) .. "] has no wanted ammo; run turretammo set first"
     end
-    local loader_item, loader_container = find_loader(turret_item, bot)
     if loader_item == nil or loader_container == nil then
         return false, "turret [" .. tostring(display_index) .. "] has no loader"
     end
-    local contained = read_contained_descriptors(loader_item)
-    local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained)
+    local mismatched, reason = logic.is_loader_mismatched(wanted, loader_container.Capacity, contained, loader_mode)
     if not mismatched then
         return false, "no swap needed for [" .. tostring(display_index) .. "] (" .. tostring(reason) .. ")"
     end
@@ -2483,7 +3170,7 @@ local function api_send_body(bot_query, index, opts)
     if has_foreign_top_level_move_item(obj_mgr) then
         return false, entry.name .. " already has another MoveItem objective active"
     end
-    local store_removed = logic.has_usable_item_to_store(contained)
+    local store_removed = logic.should_store_removed(loader_mode == logic.LOADER_REFILL, contained)
     local ok_obj, move_obj = pcall(
         new_move_item_objective, bot, box, obj_mgr, loader_container, store_removed, SEND_BASE_PRIORITY
     )
@@ -2625,9 +3312,457 @@ local function handle_command_guarded(raw_args)
     end
 end
 
+-- Load Items steering via After patch on private Barotrauma.AIObjectiveLoadItem.IsValidContainable(Item).
+function load_item.find_picked_turret(loader_item, loader_container)
+    if loader_item == nil or loader_container == nil or is_entity_removed(loader_item) then
+        return nil, nil
+    end
+    local loader_mode = get_loader_mode(loader_item, loader_container)
+    if not logic.is_loader_mode_acted_on(loader_mode) then
+        return nil, nil
+    end
+    if get_component(loader_item, "Turret") ~= nil then
+        local wanted = get_wanted_ammo(loader_item)
+        if wanted ~= nil then
+            return loader_item, wanted
+        end
+    end
+    local ok_links, links = pcall(function() return loader_item.linkedTo end)
+    if ok_links and links ~= nil then
+        for _, entity in ipairs(to_list(links)) do
+            if entity ~= nil and not is_entity_removed(entity) and get_component(entity, "Turret") ~= nil then
+                local wanted = get_wanted_ammo(entity)
+                if wanted ~= nil then
+                    return entity, wanted
+                end
+            end
+        end
+    end
+    local loader_id = read_entity_id(loader_item)
+    if loader_id ~= nil then
+        local main_sub = get_main_sub()
+        local tc = scan.get_turret_cache(panel_scan, read_entity_id(main_sub))
+        local ok_sub, loader_sub = pcall(function() return loader_item.Submarine end)
+        if tc ~= nil and ok_sub and is_same_submarine(loader_sub, main_sub) then
+            for i = 1, tc.count do
+                local rec = tc.turrets[i]
+                if rec ~= nil and rec.loader_id == loader_id
+                    and rec.item ~= nil and not is_entity_removed(rec.item) then
+                    local wanted = get_wanted_ammo(rec.item)
+                    if wanted ~= nil then
+                        return rec.item, wanted
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+function load_item.prune_cache(t)
+    local kept = {}
+    local count = 0
+    for obj, entry in pairs(load_item.cache) do
+        local completed, abandoned = read_objective_flags(obj)
+        if not completed and not abandoned and t >= entry.at and (t - entry.at) < load_item.CACHE_TTL then
+            kept[obj] = entry
+            count = count + 1
+        end
+    end
+    if count >= load_item.CACHE_MAX then
+        load_item.cache = {}
+        load_item.cache_count = 0
+    else
+        load_item.cache = kept
+        load_item.cache_count = count
+    end
+end
+
+function load_item.store_cache(instance, t, answer)
+    if load_item.cache[instance] == nil then
+        if load_item.cache_count >= load_item.CACHE_MAX then
+            load_item.prune_cache(t)
+        end
+        load_item.cache_count = load_item.cache_count + 1
+    end
+    load_item.cache[instance] = answer
+end
+
+function load_item.store_search_cache(loader_key, t, by_id, loader_ids, failed)
+    if load_item.search_cache[loader_key] == nil then
+        if load_item.search_count >= load_item.SEARCH_MAX then
+            load_item.search_cache = {}
+            load_item.search_count = 0
+        end
+        load_item.search_count = load_item.search_count + 1
+    end
+    load_item.search_cache[loader_key] = {
+        at = t,
+        by_id = by_id,
+        loader_ids = loader_ids,
+        failed = failed == true,
+    }
+end
+
+-- Direct submarine search fallback used only when no published shared scan exists, off the main sub, or while the
+-- core scan is in its failure fallback with an old list; capped at one search per loader and second.
+function load_item.search_spares_direct(loader_item, loader_container, t)
+    local loader_key = read_entity_id(loader_item) or loader_item
+    local cached = load_item.search_cache[loader_key]
+    if cached ~= nil and t >= cached.at and (t - cached.at) < load_item.CACHE_TTL then
+        return cached.by_id, cached.loader_ids, cached.failed == true
+    end
+    local sub = loader_item.Submarine
+    if sub == nil then
+        return nil, nil, false
+    end
+    local ok_items, raw_items = pcall(function() return sub.GetItems(false) end)
+    if not ok_items then
+        report_error("AIObjectiveLoadItem.IsValidContainable", raw_items, false)
+        load_item.store_search_cache(loader_key, t, nil, nil, true)
+        return nil, nil, true
+    end
+    local sub_items, ok_list = to_list_checked(raw_items)
+    if not ok_list then
+        report_error("AIObjectiveLoadItem.IsValidContainable", "could not iterate submarine items", false)
+        load_item.store_search_cache(loader_key, t, nil, nil, true)
+        return nil, nil, true
+    end
+    local loader_ids = collect_loader_ids(filter_turrets(sub_items))
+    local by_id = {}
+    local accept = {}
+    for _, item in ipairs(sub_items) do
+        if item ~= nil and not is_entity_removed(item) and is_same_submarine(item.Submarine, sub) then
+            local bid, prefab = read_item_id_and_prefab(item)
+            if bid ~= nil then
+                local ok_acc = accept[bid]
+                if ok_acc == nil then
+                    ok_acc = can_loader_contain(loader_container, prefab ~= nil and prefab or item)
+                    accept[bid] = ok_acc
+                end
+                if ok_acc then
+                    local cond = read_item_condition(item)
+                    if type(cond) == "number" and cond > 0 and not is_in_turret_loader(item, loader_ids) then
+                        local list = by_id[bid]
+                        if list == nil then
+                            by_id[bid] = { item }
+                        else
+                            list[#list + 1] = item
+                        end
+                    end
+                end
+            end
+        end
+    end
+    load_item.store_search_cache(loader_key, t, by_id, loader_ids, false)
+    return by_id, loader_ids, false
+end
+
+function load_item.get_pick_spares(loader_item, loader_container, wanted, t)
+    local main_sub = get_main_sub()
+    local main_sub_id = read_entity_id(main_sub)
+    local loader_sub = loader_item.Submarine
+    if main_sub ~= nil and main_sub_id ~= nil and loader_sub ~= nil and is_same_submarine(loader_sub, main_sub) then
+        local wall_now = get_wall_clock()
+        local pub = scan.get_published(panel_scan, main_sub_id)
+        if pub ~= nil and pub.boxes_by_id ~= nil then
+            local is_old = is_pool_older_than(pub, wall_now, GUNNER_SCAN_MAX_AGE)
+            if is_old and not is_core_scan_in_fallback(wall_now) then
+                gunner_scan_requested = true
+                scan.request_pass(panel_scan)
+            end
+            local listed = pub.boxes_by_id[wanted] or {}
+            local tc = scan.get_turret_cache(panel_scan, main_sub_id)
+            local listed_loader_ids = (tc ~= nil and tc.loader_ids) or pub.loader_ids
+            if not is_old or not is_core_scan_in_fallback(wall_now) then
+                return listed, listed_loader_ids, false
+            end
+        end
+        if not is_core_scan_in_fallback(wall_now) then
+            gunner_scan_requested = true
+            scan.request_pass(panel_scan)
+        end
+    end
+    local by_id, loader_ids, search_failed = load_item.search_spares_direct(loader_item, loader_container, t)
+    return (by_id ~= nil and by_id[wanted]) or {}, loader_ids, search_failed
+end
+
+-- How far the game's item search (Character.FindItem) reckons a box to be: sideways distance plus five times the height
+-- difference when that is over 100, to the outermost holder of the box. Unreadable positions count as near (0).
+function load_item.read_distance(item, bot)
+    local ok_owner, owner = pcall(function() return item.GetRootInventoryOwner() end)
+    local ix, iy = read_world_pos(ok_owner and owner or item)
+    local bx, by = read_world_pos(bot)
+    if type(ix) ~= "number" or type(iy) ~= "number" or type(bx) ~= "number" or type(by) ~= "number" then
+        return 0
+    end
+    local height = math.abs(by - iy)
+    return math.abs(bx - ix) + (height > 100 and height * 5 or 0)
+end
+
+-- Whether the game's search can find the box for this bot.
+function load_item.is_findable_by_bot(item, bot)
+    local ok_hull, hull = pcall(function() return item.CurrentHull end)
+    if ok_hull and hull == nil then
+        return false
+    end
+    if bot == nil then
+        return true
+    end
+    local ok_int, interactable = pcall(function()
+        if item.IsInteractable ~= nil then
+            return item.IsInteractable(bot)
+        end
+        return nil
+    end)
+    if ok_int and type(interactable) == "boolean" and not interactable then
+        return false
+    end
+    return load_item.read_distance(item, bot) < load_item.MAX_DISTANCE
+end
+
+function load_item.is_held_by_bot(bot, item)
+    if bot == nil or item == nil then
+        return false
+    end
+    local ok, held = pcall(function()
+        if bot.HasItem ~= nil then
+            return bot.HasItem(item)
+        end
+        return false
+    end)
+    return ok and held == true
+end
+
+function load_item.read_target_item(instance)
+    if instance == nil then
+        return nil
+    end
+    local ok, target = pcall(function() return instance.targetItem end)
+    if ok then
+        return target
+    end
+    return nil
+end
+
+function load_item.call_is_valid(instance, item)
+    return instance.IsValidContainable(item)
+end
+
+-- Condition percentage of a box that still exists and is not empty, else nil.
+function load_item.read_spare_pct(spare)
+    if spare == nil or is_entity_removed(spare) then
+        return nil
+    end
+    local cond = read_item_condition(spare)
+    if type(cond) ~= "number" or cond <= 0 then
+        return nil
+    end
+    local pct = read_item_condition_pct(spare, cond)
+    if type(pct) == "number" and pct > 0 then
+        return pct
+    end
+    return nil
+end
+
+-- Whether this bot could take the spare now: not loaded in a turret, not reserved, findable, valid for the game.
+function load_item.is_spare_takeable(instance, spare, loader_ids, bot)
+    if is_in_turret_loader(spare, loader_ids) then
+        return false
+    end
+    local sid = read_entity_id(spare)
+    if sid ~= nil and logic.is_box_reserved(state, sid, nil) then
+        return false
+    end
+    if not load_item.is_findable_by_bot(spare, bot) then
+        return false
+    end
+    load_item.reentrant = true
+    local ok_valid, valid = pcall(load_item.call_is_valid, instance, spare)
+    load_item.reentrant = false
+    if not ok_valid then
+        report_error("AIObjectiveLoadItem.IsValidContainable", valid, false)
+        return false
+    end
+    return valid == true
+end
+
+-- True while the box an answer rests on can still be taken.
+function load_item.is_answer_good(instance, entry, bot)
+    return load_item.read_spare_pct(entry.lowest_item) ~= nil
+        and load_item.is_spare_takeable(instance, entry.lowest_item, entry.loader_ids, bot)
+end
+
+-- The most-used box of the pick this objective may load, as lowest_pct and lowest_item (both nil when there is none).
+-- Returns nil when the search failed.
+function load_item.get_pick_answer(instance, loader_item, loader_container, wanted, bot, t)
+    local entry = load_item.cache[instance]
+    if entry ~= nil and entry.wanted == wanted and t >= entry.at and (t - entry.at) < load_item.CACHE_TTL then
+        -- The box is checked again once per frame: once someone takes it, it must not hold back the others.
+        if entry.lowest_item == nil or entry.checked_at == t then
+            return entry
+        end
+        if load_item.is_answer_good(instance, entry, bot) then
+            entry.checked_at = t
+            return entry
+        end
+    end
+    local spares, loader_ids, search_failed = load_item.get_pick_spares(loader_item, loader_container, wanted, t)
+    if search_failed then
+        return nil
+    end
+    local answer = { at = t, checked_at = t, wanted = wanted, loader_ids = loader_ids }
+    for i = 1, #spares do
+        local spare = spares[i]
+        local pct = load_item.read_spare_pct(spare)
+        if pct ~= nil and (answer.lowest_pct == nil or pct < answer.lowest_pct)
+            and load_item.is_spare_takeable(instance, spare, loader_ids, bot) then
+            answer.lowest_pct = pct
+            answer.lowest_item = spare
+        end
+    end
+    load_item.store_cache(instance, t, answer)
+    return answer
+end
+
+-- The game's search offers each item once per pass, so an item held back for a better box is not offered again when
+-- that box is lost during the pass: the bot would find nothing and leave the loader alone for a while. Remember what
+-- it was held back for; watch_held_back starts the search over when that is lost.
+function load_item.remember_held_back(instance, answer, bot, t)
+    local held = load_item.held_back[instance]
+    if held == nil then
+        if load_item.held_back_count >= load_item.CACHE_MAX then
+            return
+        end
+        load_item.held_back_count = load_item.held_back_count + 1
+        held = { restarts = 0 }
+        load_item.held_back[instance] = held
+    end
+    if held.answer ~= nil and not is_same_entity(held.answer.lowest_item, answer.lowest_item) then
+        held.is_lost = true
+    end
+    held.answer, held.bot, held.at = answer, bot, t
+end
+
+function load_item.drop_held_back(instance)
+    if load_item.held_back[instance] ~= nil then
+        load_item.held_back[instance] = nil
+        load_item.held_back_count = load_item.held_back_count - 1
+    end
+end
+
+-- Once per think, between two steps of the game's search.
+function load_item.watch_held_back(t)
+    local done = nil
+    for instance, held in pairs(load_item.held_back) do
+        local completed, abandoned = read_objective_flags(instance)
+        local ok_target, target = pcall(function() return instance.targetItem end)
+        if completed or abandoned or not ok_target or target ~= nil or t < held.at
+            or (t - held.at) >= load_item.HELD_BACK_SECONDS then
+            done = done or {}
+            done[#done + 1] = instance
+        elseif held.answer ~= nil and (held.is_lost or not load_item.is_answer_good(instance, held.answer, held.bot))
+        then
+            held.answer, held.is_lost = nil, false
+            if held.restarts < load_item.MAX_RESTARTS then
+                held.restarts = held.restarts + 1
+                local ok_reset, err = pcall(function() instance.Reset() end)
+                if not ok_reset then
+                    report_error("AIObjectiveLoadItem.Reset", err, false)
+                end
+            end
+        end
+    end
+    if done ~= nil then
+        for i = 1, #done do
+            load_item.drop_held_back(done[i])
+        end
+    end
+end
+
+function load_item.after_is_valid_containable_body(instance, ptable)
+    if disabled_for_round or not is_ai_side() then
+        return
+    end
+    if instance == nil or ptable == nil then
+        return
+    end
+    if ptable.OriginalReturnValue ~= true or ptable.ReturnValue == false then
+        return
+    end
+    local item = ptable["item"]
+    if item == nil or is_entity_removed(item) then
+        return
+    end
+    local bot = instance.character
+    if bot == nil or bot.IsOnPlayerTeam ~= true then
+        return
+    end
+    local loader_item = instance.Container
+    local loader_container = instance.ItemContainer
+    if loader_item == nil or loader_container == nil then
+        return
+    end
+    local turret_item, wanted = load_item.find_picked_turret(loader_item, loader_container)
+    if turret_item == nil or wanted == nil then
+        return
+    end
+    local item_id = item_identifier(item)
+    if item_id == wanted then
+        local entity_id = read_entity_id(item)
+        if entity_id ~= nil and logic.is_box_reserved(state, entity_id, nil) then
+            return false
+        end
+        if load_item.is_held_by_bot(bot, item) then
+            return
+        end
+        local current_target = load_item.read_target_item(instance)
+        if current_target ~= nil and is_same_entity(item, current_target) then
+            return
+        end
+        local t = now()
+        local answer = load_item.get_pick_answer(instance, loader_item, loader_container, wanted, bot, t)
+        if answer == nil or answer.lowest_item == nil or is_same_entity(item, answer.lowest_item) then
+            return
+        end
+        local item_pct = read_item_condition_pct(item)
+        if type(item_pct) == "number" and item_pct > answer.lowest_pct + load_item.LOWEST_PCT_TOLERANCE then
+            load_item.remember_held_back(instance, answer, bot, t)
+            return false
+        end
+        return
+    end
+    local t = now()
+    local answer = load_item.get_pick_answer(instance, loader_item, loader_container, wanted, bot, t)
+    if answer ~= nil and answer.lowest_item ~= nil then
+        load_item.remember_held_back(instance, answer, bot, t)
+        return false
+    end
+end
+
+function load_item.after_is_valid_containable(instance, ptable)
+    if load_item.reentrant then
+        return
+    end
+    local start_real = read_real_clock_safe()
+    local ret = load_item.after_is_valid_containable_body(instance, ptable)
+    finish_slow_check("load items", start_real)
+    if ret ~= nil then
+        return ret
+    end
+end
+
+function load_item.get_descriptor(type_name)
+    local desc = LuaUserData.RegisterType(type_name)
+    if desc == nil and type(_G.Descriptors) == "table" then
+        desc = _G.Descriptors[type_name]
+    end
+    return desc
+end
+
 -- Registrations: a failure logs one line and switches swaps off until Lua restarts, leaving vanilla behaviour. After it
 -- the swap hooks (is_swap_hook) are skipped, but clean-up and the console command still register, so that
--- `turretammo status` can show what failed.
+-- `turretammo status` can show what failed. Optional registrations (is_optional) never disable swaps on failure.
 local registrations = {
     {
         name = "register_move_item",
@@ -2671,6 +3806,37 @@ local registrations = {
         end,
     },
     {
+        name = "load_item",
+        is_swap_hook = true,
+        is_optional = true,
+        register = function()
+            local load_desc = load_item.get_descriptor(load_item.CLASS)
+            if load_desc == nil then
+                error("could not get descriptor for " .. load_item.CLASS)
+            end
+            LuaUserData.MakePropertyAccessible(load_desc, "Container")
+            LuaUserData.MakePropertyAccessible(load_desc, "ItemContainer")
+            LuaUserData.MakeMethodAccessible(load_desc, "IsValidContainable")
+            pcall(LuaUserData.MakeFieldAccessible, load_desc, "targetItem")
+            local ok_ch = pcall(LuaUserData.MakeFieldAccessible, load_desc, "character")
+            if not ok_ch then
+                local base_desc = load_item.get_descriptor(load_item.BASE_CLASS)
+                if base_desc == nil then
+                    error("could not get descriptor for " .. load_item.BASE_CLASS)
+                end
+                LuaUserData.MakeFieldAccessible(base_desc, "character")
+            end
+            Hook.Patch(
+                load_item.PATCH_ID,
+                load_item.CLASS,
+                "IsValidContainable",
+                load_item.TYPES,
+                guarded("AIObjectiveLoadItem.IsValidContainable", load_item.after_is_valid_containable, false),
+                Hook.HookMethodType.After
+            )
+        end,
+    },
+    {
         name = "think",
         is_swap_hook = true,
         register = function()
@@ -2703,9 +3869,13 @@ for _, reg in ipairs(registrations) do
             patch_status[reg.name] = "on"
         else
             patch_status[reg.name] = "FAILED: " .. tostring(err)
-            registration_failed = true
-            disabled_for_round = true
-            log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; bot swaps are off")
+            if reg.is_optional then
+                log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; Load Items steering is off")
+            else
+                registration_failed = true
+                disabled_for_round = true
+                log_line("could not register " .. reg.name .. ": " .. tostring(err) .. "; bot swaps are off")
+            end
         end
     end
 end
@@ -2728,11 +3898,7 @@ local scan_ops = {
         return sub, read_entity_id(sub)
     end,
     get_sub_items_snapshot = function(sub)
-        local ok, items = pcall(function() return sub.GetItems(false) end)
-        if ok then
-            return items
-        end
-        return nil
+        return sub.GetItems(false)
     end,
     is_removed = is_entity_removed,
     is_same_sub = function(item, sub)
@@ -2781,9 +3947,10 @@ local scan_ops = {
     end,
 }
 
--- H7, L1 & L2: core think steps the shared scan for gunner requests with no before-build callback and without
--- depending on Game.RoundStarted reading true on a server. Caught errors are rate-limited, drop the pass,
--- start the 30 s direct-search fallback (L1), and return state "error" so a same-frame panel step sees it (L2).
+-- H7, L1 & L2: core think steps the shared scan for requests from waiting gunners, the round-start scan, and Load
+-- Items helpers, with no before-build callback and without depending on Game.RoundStarted reading true on a server.
+-- Caught errors are rate-limited, drop the pass, start the 30 s direct-search fallback (L1), and return state "error"
+-- so a same-frame panel step sees it (L2).
 step_core_scan = function()
     scan_ops.is_round_started = nil
     scan_ops.on_before_build_entries = nil

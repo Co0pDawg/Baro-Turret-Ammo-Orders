@@ -3,8 +3,8 @@
 -- TurretAmmoOrders API (Lua/Autorun/turretammo.lua). Implements in-place updates (F1/M10), spread
 -- row building (N1), per-row rebuilds inside existing row frames (N2), per-row dropdown deferral (N3),
 -- top-down Recalculate on build/rebuild (F2), budgeted resumable refreshes (F3-F4), instant clicks (F5),
--- fast reopen (closing stops its own pass; with no gunner waiting on a count there is no work
--- while closed, F6/H7), and close-time evidence logging (F7).
+-- fast reopen (closing stops its own pass; while closed the core only steps scans requested by
+-- a waiting gunner, the round-start scan, or Load Items helpers, F6/H7), and close-time evidence logging (F7).
 -- Re-running on cl_reloadlua cleans up via "stop" and rebuilds cleanly from scratch.
 
 -- U1: singleplayer only; register nothing on a multiplayer client or dedicated server.
@@ -845,7 +845,8 @@ local function populate_row_frame(row_frame, row)
     crew_tb.CanBeFocused = false
     crew_tb.OverflowClip = true
 
-    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for multi-slot).
+    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for a multi-slot loader the mod leaves
+    -- alone).
     local tile_row = nil
     local ammo_widgets = {}
     local ammo_widget_count = 0
@@ -881,7 +882,7 @@ local function populate_row_frame(row_frame, row)
             none_tb.OverflowClip = true
         end
     else
-        -- Multi-slot row: keep middle column as blank spacer (no icons, M1).
+        -- Row for a multi-slot loader the mod leaves alone (not a railgun loader): blank spacer, no icons (M1).
         local spacer = GUI.Frame(
             GUI.RectTransform(Vector2(0.49, 1.0), row_layout.RectTransform),
             nil,

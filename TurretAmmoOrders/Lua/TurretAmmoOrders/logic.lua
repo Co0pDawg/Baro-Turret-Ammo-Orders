@@ -14,6 +14,7 @@ M.BOX_EXCLUSION_SECONDS = 180.0
 M.CALLOUT_INTERVAL = 1.0
 M.CALLOUT_MEMORY_SECONDS = 120.0
 M.CALLOUT_WAIT_SECONDS = 15.0
+M.CALLOUT_MAX_TYPES = 16
 M.ERROR_INTERVAL = 10.0
 M.MAX_EVENTS = 10
 
@@ -149,6 +150,27 @@ function M.has_usable_item_to_store(contained_items)
     return M.first_usable_item(contained_items) ~= nil
 end
 
+-- Should the bot store what the game takes out to make room? A refill loader may fill up while the bot is on its
+-- way, after this is decided, so there the answer is always yes; a single-slot loader is judged by what it holds now.
+function M.should_store_removed(is_refill, contained_items)
+    return is_refill == true or M.has_usable_item_to_store(contained_items)
+end
+
+-- True when the next shell (the item in the lowest occupied slot, whatever its condition) is a usable shell of
+-- wanted_id.
+function M.is_next_shell_wanted(wanted_id, contained_items)
+    local wanted = M.normalize_identifier(wanted_id)
+    if wanted == nil or type(contained_items) ~= "table" then
+        return false
+    end
+    local first = contained_items[1]
+    if type(first) ~= "table" then
+        return false
+    end
+    return type(first.condition) == "number" and first.condition > 0
+        and M.normalize_identifier(first.identifier) == wanted
+end
+
 function M.has_wanted_loaded(wanted_id, contained_items)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil or type(contained_items) ~= "table" then
@@ -163,8 +185,72 @@ function M.has_wanted_loaded(wanted_id, contained_items)
     return false
 end
 
--- Behaviour 3 (pre-search check): wanted set, capacity == 1, and usable contained item absent or different identifier.
-function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
+-- S1: the usable (Condition > 0) items of a loader grouped by type, in the order the types first appear, so the type
+-- the loader fires first comes first: { { identifier, name, count, condition_pct }, ... }. condition_pct is the best
+-- one of the type.
+function M.group_loaded_items(contained_items)
+    local groups = {}
+    local by_id = {}
+    local count = 0
+    if type(contained_items) ~= "table" then
+        return groups
+    end
+    for _, item in ipairs(contained_items) do
+        if type(item) == "table" and type(item.condition) == "number" and item.condition > 0 then
+            local id = M.normalize_identifier(item.identifier)
+            if id ~= nil then
+                local pct = type(item.condition_pct) == "number" and item.condition_pct or item.condition
+                local group = by_id[id]
+                if group == nil then
+                    count = count + 1
+                    group = { identifier = id, name = item.name, count = 0, condition_pct = pct }
+                    by_id[id] = group
+                    groups[count] = group
+                elseif pct > group.condition_pct then
+                    group.condition_pct = pct
+                end
+                group.count = group.count + 1
+            end
+        end
+    end
+    return groups
+end
+
+-- Loader modes:
+--   "single": one slot; a box other than the chosen one is swapped out straight away.
+--   "refill": a multi-slot railgun loader. The choice is swapped in as the next shot: reordered from inside the loader
+--             when present, or fetched at once (one shell per trip) when absent.
+--   "multi":  any other multi-slot loader; left alone.
+-- A loader is a railgun loader when it carries the tag railgunammosource (the caller reads it); every other vanilla
+-- loader has one slot.
+M.LOADER_SINGLE = "single"
+M.LOADER_REFILL = "refill"
+M.LOADER_MULTI = "multi"
+
+function M.loader_mode(loader_capacity, is_railgun_loader)
+    if type(loader_capacity) ~= "number" or loader_capacity < 1 then
+        return nil
+    end
+    if loader_capacity == 1 then
+        return M.LOADER_SINGLE
+    end
+    if is_railgun_loader == true then
+        return M.LOADER_REFILL
+    end
+    return M.LOADER_MULTI
+end
+
+-- Does the mod act on a loader of this mode? ("multi" loaders are left alone.)
+function M.is_loader_mode_acted_on(mode)
+    return mode == M.LOADER_SINGLE or mode == M.LOADER_REFILL
+end
+
+-- Behaviour 3 (pre-search fetch check): wanted set, and
+--   single / refill: no usable contained item of the wanted identifier (for a refill loader, a usable pick shell
+--                    already in the loader is reordered in place rather than fetched);
+--   multi:           never.
+-- loader_mode is optional: without it a loader with more than one slot counts as "multi".
+function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil then
         return false, "no_want"
@@ -172,7 +258,8 @@ function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
     if type(loader_capacity) ~= "number" or loader_capacity < 1 then
         return false, "invalid_capacity"
     end
-    if loader_capacity > 1 then
+    local mode = loader_mode or M.loader_mode(loader_capacity, false)
+    if mode == M.LOADER_MULTI then
         return false, "multi_slot"
     end
     if M.has_wanted_loaded(wanted, contained_items) then
@@ -197,6 +284,9 @@ function M.is_candidate_eligible(box, wanted_id)
         return false
     end
     if type(box.condition) ~= "number" or box.condition <= 0 then
+        return false
+    end
+    if type(box.condition_pct) == "number" and box.condition_pct <= 0 then
         return false
     end
     if box.same_submarine ~= true then
@@ -232,23 +322,28 @@ local function distance_sq(ax, ay, bx, by)
     return dx * dx + dy * dy
 end
 
--- Behaviour 4: choose highest Condition, then nearest to the loader, then lowest id as tie-breaker.
+-- Behaviour 4: choose lowest condition percentage above 0 (falling back to Condition), then nearest to the loader,
+-- then lowest id as tie-breaker.
 function M.choose_candidate(candidates, wanted_id, loader_x, loader_y)
     if type(candidates) ~= "table" then
         return nil
     end
     local best = nil
+    local best_pct = math.huge
     local best_dist = math.huge
     for _, box in ipairs(candidates) do
         if M.is_candidate_eligible(box, wanted_id) then
+            local pct = type(box.condition_pct) == "number" and box.condition_pct or box.condition
             local dist = distance_sq(box.x, box.y, loader_x, loader_y)
             if best == nil then
                 best = box
+                best_pct = pct
                 best_dist = dist
-            elseif box.condition > best.condition then
+            elseif pct < best_pct then
                 best = box
+                best_pct = pct
                 best_dist = dist
-            elseif box.condition == best.condition then
+            elseif pct == best_pct then
                 if dist < best_dist then
                     best = box
                     best_dist = dist
@@ -264,8 +359,8 @@ function M.choose_candidate(candidates, wanted_id, loader_x, loader_y)
 end
 
 -- Behaviour 3: full needs-swap decision (pure logic).
-function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate)
-    local mismatched, reason = M.is_loader_mismatched(wanted_id, loader_capacity, contained_items)
+function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate, loader_mode)
+    local mismatched, reason = M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
     if not mismatched then
         return false, reason
     end
@@ -275,39 +370,96 @@ function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate
     return true, "needs_swap"
 end
 
--- O1: remembers the ammo type each loader of a manned turret last held (per loader, so two gunners sharing one call
--- out once). Returns the loader's record while its type has changed to
--- another one and none of the old type is left in the loader (record.change = { id, name, at, wall }); the caller then
--- checks the boxes aboard and calls M.finish_ammo_change.
+-- O1: remembers every ammo type that has been first in each loader of a manned turret (per loader, so two gunners
+-- sharing one call out once; bounded per loader by CALLOUT_MAX_TYPES). Returns the loader's record once a remembered
+-- type is no longer usable anywhere in the loader and another usable type is first
+-- (record.id, record.name, record.change = { id, name, at, wall }); the caller then checks the boxes aboard and calls
+-- M.finish_ammo_change.
+local function track_callout_type(rec, id, name)
+    local existing = rec.types[id]
+    if existing ~= nil then
+        if name ~= nil then
+            existing.name = name
+        end
+        existing.change = nil
+        rec.seq = rec.seq + 1
+        existing.order = rec.seq
+        return
+    end
+    if rec.type_count >= M.CALLOUT_MAX_TYPES then
+        local oldest_id, oldest_order = nil, math.huge
+        for tid, entry in pairs(rec.types) do
+            if entry.order < oldest_order then
+                oldest_order = entry.order
+                oldest_id = tid
+            end
+        end
+        if oldest_id ~= nil then
+            rec.types[oldest_id] = nil
+            rec.type_count = rec.type_count - 1
+        end
+    end
+    rec.seq = rec.seq + 1
+    rec.type_count = rec.type_count + 1
+    rec.types[id] = { id = id, name = name, order = rec.seq, change = nil }
+end
+
 function M.observe_loaded_ammo(memory, loader_id, contained, now, wall)
     local rec = memory[loader_id]
     if rec ~= nil and (now < rec.seen_at or now - rec.seen_at > M.CALLOUT_MEMORY_SECONDS) then
         rec = nil
     end
     local shown = M.first_usable_item(contained)
+    local shown_id = shown ~= nil and M.normalize_identifier(shown.identifier) or nil
+    local shown_name = shown ~= nil and shown.name or nil
     if rec == nil then
-        memory[loader_id] = { id = shown and shown.identifier, name = shown and shown.name, seen_at = now }
+        rec = { seen_at = now, types = {}, type_count = 0, seq = 0, id = nil, name = nil, change = nil }
+        if shown_id ~= nil then
+            track_callout_type(rec, shown_id, shown_name)
+        end
+        memory[loader_id] = rec
         return nil
     end
     rec.seen_at = now
-    if shown == nil then
+    if shown_id == nil then
         return nil
     end
-    if rec.id == nil or M.has_wanted_loaded(rec.id, contained) then
-        rec.id = rec.id or shown.identifier
-        rec.name = rec.name or shown.name
-        rec.change = nil
-        return nil
+    track_callout_type(rec, shown_id, shown_name)
+    local chosen = nil
+    for tid, entry in pairs(rec.types) do
+        if M.has_wanted_loaded(tid, contained) then
+            entry.change = nil
+        else
+            if entry.change == nil or entry.change.id ~= shown_id then
+                entry.change = { id = shown_id, name = shown_name, at = now, wall = wall }
+            end
+            if chosen == nil or entry.order < chosen.order then
+                chosen = entry
+            end
+        end
     end
-    if rec.change == nil or rec.change.id ~= shown.identifier then
-        rec.change = { id = shown.identifier, name = shown.name, at = now, wall = wall }
+    if chosen ~= nil then
+        rec.id = chosen.id
+        rec.name = chosen.name
+        rec.change = chosen.change
+        return rec
     end
-    return rec
+    rec.id = nil
+    rec.name = nil
+    rec.change = nil
+    return nil
 end
 
 function M.finish_ammo_change(rec)
-    rec.id = rec.change.id
-    rec.name = rec.change.name
+    if rec == nil then
+        return
+    end
+    if rec.id ~= nil and rec.types ~= nil and rec.types[rec.id] ~= nil then
+        rec.types[rec.id] = nil
+        rec.type_count = rec.type_count - 1
+    end
+    rec.id = nil
+    rec.name = nil
     rec.change = nil
 end
 
@@ -364,6 +516,8 @@ function M.set_cached_decision(state, turret_id, bot_id, now, decision)
         loader_item = decision.loader_item,
         loader_container = decision.loader_container,
         loader_ids = decision.loader_ids,
+        is_refill = decision.is_refill == true,
+        watch_container = decision.watch_container,
     }
 end
 
@@ -400,6 +554,7 @@ function M.start_pending_swap(state, turret_id, now, info)
         objective_manager = info.objective_manager,
         turret_item = info.turret_item,
         loader_item = info.loader_item,
+        is_refill = info.is_refill == true,
     }
 end
 
@@ -767,16 +922,27 @@ function M.count_ammo_aboard(boxes)
 end
 
 function M.format_list_entry(entry)
+    local is_refill = entry.loader_mode == M.LOADER_REFILL
     local loader_text
     if entry.loader_name == nil then
         loader_text = "none"
+    elseif is_refill then
+        loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity)
+            .. ", choice is swapped in as the next shot)"
     elseif type(entry.capacity) == "number" and entry.capacity > 1 then
         loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", multi-slot: not yet)"
     else
         loader_text = entry.loader_name
     end
     local loaded_text
-    if entry.loaded_id == nil then
+    if is_refill then
+        -- A six-slot loader holds several shells: list every type with its count, first to fire first.
+        local parts = {}
+        for i, group in ipairs(M.group_loaded_items(entry.contained)) do
+            parts[i] = group.identifier .. " x" .. tostring(group.count)
+        end
+        loaded_text = #parts > 0 and table.concat(parts, ", ") or "empty"
+    elseif entry.loaded_id == nil then
         loaded_text = "empty"
     else
         local cond = type(entry.loaded_condition) == "number"
