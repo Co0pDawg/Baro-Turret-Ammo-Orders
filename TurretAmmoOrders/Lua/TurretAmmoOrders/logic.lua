@@ -469,6 +469,14 @@ function M.callout_text(template, old_name, new_name)
     return (string.gsub(template, "%[(%a+)%]", names))
 end
 
+-- Another mod can stop bots from loading nuclear ammo, and the game gives no reason when a bot gives up.
+M.NUCLEAR_HINT = 'Nuclear ammo not loaded: check "Bots load nuclear ammo" in Kubek\'s Advanced AI (if you use it)'
+
+function M.is_nuclear_name(identifier)
+    local id = M.normalize_identifier(identifier)
+    return id ~= nil and (string.find(id, "nuclear", 1, true) ~= nil or string.find(id, "nuke", 1, true) ~= nil)
+end
+
 -- Per-round state (cache, pending swaps, back-offs, abandoned-box exclusions, last 10 events).
 function M.new_state()
     return {
@@ -476,6 +484,7 @@ function M.new_state()
         pending = {},
         backoffs = {},
         excluded_boxes = {},
+        nuclear_failures = {}, -- turret id -> nuclear ammo a bot gave up loading; cleared by the turret's next swap
         events = {},
     }
 end

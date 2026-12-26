@@ -338,6 +338,9 @@ function M.format_status(entry, manned_text, manned_kind)
     end
     if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
         local secs = math.max(1, math.ceil(entry.backoff_seconds))
+        if entry.has_nuclear_failure == true then
+            return string.format("Nuclear ammo not loaded, retrying in %d s", secs), "orange"
+        end
         return string.format("Retrying in %d s", secs), "orange"
     end
     local is_ready
