@@ -814,16 +814,16 @@ local function populate_row_frame(row_frame, row)
     row_layout.Stretch = true
     row_layout.RelativeSpacing = 0.015
 
-    -- Left column (M2 & M3): display name (with console index tooltip) over crew line.
+    -- Left column: display name (with console index tooltip) over crew line, plus mode toggle for refill rows.
     local left_col = GUI.LayoutGroup(
         GUI.RectTransform(Vector2(0.22, 1.0), row_layout.RectTransform),
         false
     )
     left_col.Stretch = true
-    left_col.RelativeSpacing = 0.04
+    left_col.RelativeSpacing = row.show_mode_btn and 0.03 or 0.04
 
     local name_tb = GUI.TextBlock(
-        GUI.RectTransform(Vector2(1.0, 0.54), left_col.RectTransform),
+        GUI.RectTransform(Vector2(1.0, row.show_mode_btn and 0.36 or 0.54), left_col.RectTransform),
         row.display_name,
         COLOR_TEXT_MAIN,
         GUI.Style.Font,
@@ -835,23 +835,57 @@ local function populate_row_frame(row_frame, row)
     name_tb.ToolTip = row.name_tooltip
 
     local crew_tb = GUI.TextBlock(
-        GUI.RectTransform(Vector2(1.0, 0.42), left_col.RectTransform),
+        GUI.RectTransform(Vector2(1.0, row.show_mode_btn and 0.28 or 0.42), left_col.RectTransform),
         row.crew_text,
         COLOR_TEXT_MUTED,
         GUI.Style.SmallFont or GUI.Style.Font,
-        GUI.Alignment.TopLeft,
+        row.show_mode_btn and GUI.Alignment.CenterLeft or GUI.Alignment.TopLeft,
         false
     )
     crew_tb.CanBeFocused = false
     crew_tb.OverflowClip = true
 
-    -- Middle column (M1, M3, M4-M7): icon tiles (or "No ammo aboard", or empty for a multi-slot loader the mod leaves
-    -- alone).
+    local row_turret_id = row.turret_id
+    local row_index = row.index
+    local mode_btn = nil
+    local mode_state = nil
+    if row.show_mode_btn then
+        mode_state = { load_mode = row.load_mode }
+        mode_btn = GUI.Button(
+            GUI.RectTransform(Vector2(0.88, 0.30), left_col.RectTransform),
+            row.mode_btn_text,
+            GUI.Alignment.Center,
+            nil,
+            COLOR_CLOSE_BG
+        )
+        mode_btn.Font = GUI.Style.SmallFont or GUI.Style.Font
+        mode_btn.ToolTip = row.mode_btn_tooltip
+        mode_btn.Color = COLOR_CLOSE_BG
+        mode_btn.HoverColor = COLOR_CLOSE_HOVER
+        mode_btn.SelectedColor = COLOR_CLOSE_BG
+        mode_btn.PressedColor = COLOR_CLOSE_PRESSED
+        mode_btn.TextColor = COLOR_TEXT_MAIN
+        mode_btn.HoverTextColor = COLOR_TEXT_MAIN
+        mode_btn.SelectedTextColor = COLOR_TEXT_MAIN
+        mode_btn.TextBlock.PressedTextColor = COLOR_TEXT_MAIN
+        mode_btn.TextBlock.OverflowClip = true
+        build_border_frames(mode_btn.RectTransform, COLOR_PANEL_BORDER, 0.015, 0.06)
+        mode_btn.OnClicked = function()
+            local next_mode = mode_state.load_mode == logic.LOAD_MODE_ONE
+                and logic.LOAD_MODE_FILL or logic.LOAD_MODE_ONE
+            local opts = row_turret_id ~= nil
+                and { turret_id = row_turret_id, all_of_type = is_type_mode } or nil
+            run_action("mode", row_turret_id, function()
+                return api.set_load_mode(row_index, next_mode, opts)
+            end)
+            return true
+        end
+    end
+
+    -- Middle column: icon tiles (or "No ammo aboard", or empty for a multi-slot loader the mod leaves alone).
     local tile_row = nil
     local ammo_widgets = {}
     local ammo_widget_count = 0
-    local row_turret_id = row.turret_id
-    local row_index = row.index
 
     if row.show_tiles then
         tile_row = GUI.LayoutGroup(
@@ -1009,6 +1043,10 @@ local function populate_row_frame(row_frame, row)
         name_tooltip = row.name_tooltip,
         crew_tb = crew_tb,
         crew_text = row.crew_text,
+        mode_btn = mode_btn,
+        mode_state = mode_state,
+        mode_btn_text = row.mode_btn_text,
+        mode_btn_tooltip = row.mode_btn_tooltip,
         status_tb = status_tb,
         status_text = row.status_text,
         status_color = row.status_color,
@@ -1036,6 +1074,17 @@ local function update_row_in_place(entry, row)
     if entry.crew_text ~= row.crew_text then
         entry.crew_tb.Text = row.crew_text
         entry.crew_text = row.crew_text
+    end
+    if entry.mode_btn ~= nil then
+        entry.mode_state.load_mode = row.load_mode
+        if entry.mode_btn_text ~= row.mode_btn_text then
+            entry.mode_btn.Text = row.mode_btn_text
+            entry.mode_btn_text = row.mode_btn_text
+        end
+        if entry.mode_btn_tooltip ~= row.mode_btn_tooltip then
+            entry.mode_btn.ToolTip = row.mode_btn_tooltip
+            entry.mode_btn_tooltip = row.mode_btn_tooltip
+        end
     end
     if entry.status_text ~= row.status_text then
         entry.status_tb.Text = row.status_text
@@ -1150,6 +1199,9 @@ local function recalculate_row_layout(entry)
     -- GUITextBlock reads Wrap and OverflowClip only in SetTextPos, which setting them does not call.
     entry.name_tb.SetTextPos()
     entry.crew_tb.SetTextPos()
+    if entry.mode_btn ~= nil then
+        entry.mode_btn.TextBlock.SetTextPos()
+    end
     for i = 1, entry.ammo_widget_count do
         local w = entry.ammo_widgets[i]
         if w.img == nil then
