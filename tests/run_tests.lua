@@ -17123,7 +17123,7 @@ end)()
             env.round_end_cb()
         end
 
-        -- (e) Leftover trip interrupted 3 times -> requeues & waits 30 s each time, then StoreItem once & stays queued.
+        -- (e) Leftover trip interrupted 3 times -> requeues, waits 30 s, then 60 s, then StoreItem once & stays queued.
         do
             local env = make_realistic_env()
             local rack = env.make_container("Rack", "railgunshellrack",
@@ -17142,7 +17142,7 @@ end)()
             env.run_cmd({ "clear", "1" })
             for attempt = 1, 3 do
                 local before_n = #env.moves
-                local max_wait = attempt == 1 and 5 or 35
+                local max_wait = ({ 5, 35, 65 })[attempt]
                 for _ = 1, max_wait do
                     if #env.moves > before_n then break end
                     clock = clock + 1.0
@@ -17158,7 +17158,7 @@ end)()
                     eq("leftover 3-int attempt " .. attempt .. ": 0 StoreItem yet", #env.store_item_calls, 0)
                     local after_int = #env.moves
                     for _ = 1, 25 do clock = clock + 1.0; env.do_think(1) end
-                    eq("leftover 3-int attempt " .. attempt .. ": waits 30 s (not started at 25 s)",
+                    eq("leftover 3-int attempt " .. attempt .. ": waits (not started at 25 s)",
                         #env.moves, after_int)
                 end
             end
@@ -17782,7 +17782,7 @@ end)()
             env.round_end_cb()
         end
 
-        -- F4(b): Bot with a standing order held up for 200 s (and past 3rd try) with ONE rack ->
+        -- F4(b): Bot with a standing order held up for 230 s (and past 3rd try) with ONE rack ->
         -- shell stays queued and a later gunner puts it in the rack!
         do
             local env = make_realistic_env()
@@ -17796,27 +17796,27 @@ end)()
             env.do_think(10)
             env.helper._standing_order = true
             env.run_cmd({ "set", "1", "nuclearshell" })
-            eq("F4 200s: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            eq("F4 230s: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
             env.moves[1]._step_pickup()
             clock = clock + 0.05
             env.do_think(1) -- drops o1
             env.run_cmd({ "clear", "1" })
-            -- Hold bot up for 200 s -> 3rd try is under way (3 + 60 + 30 + 60 + 30 = 183 s), 0 StoreItem yet!
-            for _ = 1, 200 do clock = clock + 1.0; env.do_think(1) end
-            eq("F4 200s: 3rd leftover try started, shell not lost",
+            -- Hold bot up for 230 s -> 3rd try is under way after about 220 s, 0 StoreItem yet!
+            for _ = 1, 230 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 230s: 3rd leftover try started, shell not lost",
                 #env.moves == 4 and env.moves[4].box == o1, true)
             -- Hold bot up another 70 s so try 3 also times out -> StoreItem once (did not run under order), no 4th try.
             for _ = 1, 70 do clock = clock + 1.0; env.do_think(1) end
-            eq("F4 200s: 1 StoreItem call after 3 tries (did not run under order)",
+            eq("F4 230s: 1 StoreItem call after 3 tries (did not run under order)",
                 tostring(#env.store_item_calls) .. "/" .. tostring(env.store_item_calls[1].ran), "1/false")
             local moves_after_3 = #env.moves
             for _ = 1, 40 do clock = clock + 1.0; env.do_think(1) end
-            eq("F4 200s: no 4th leftover try after giving up", #env.moves, moves_after_3)
+            eq("F4 230s: no 4th leftover try after giving up", #env.moves, moves_after_3)
             -- Later gunner takes the gun -> puts o1 in the single rack!
             local op = make_operate_objective(env.gunner)
             rg.comp.User = env.gunner
             sim_gunner_fill(env, rg, op, 20)
-            eq("F4 200s: later gunner puts o1 into the single rack", o1.Container == rack, true)
+            eq("F4 230s: later gunner puts o1 into the single rack", o1.Container == rack, true)
             env.round_end_cb()
         end
 
@@ -17840,7 +17840,7 @@ end)()
             env.run_cmd({ "clear", "1" })
             for attempt = 1, 3 do
                 local before_n = #env.moves
-                local max_w = attempt == 1 and 5 or 35
+                local max_w = ({ 5, 35, 65 })[attempt]
                 for _ = 1, max_w do
                     if #env.moves > before_n then break end
                     clock = clock + 1.0
@@ -18112,8 +18112,8 @@ end)()
     local RACK_TAGS = { "container", "railgunammocontainer" }
 
     -- One railgun and one rack: the loader holds one chosen shell and olds_n old ones, the spares lie loose. The rack
-    -- has room for rack_room shells; blockers fill the rest.
-    local function make_put_away_env(olds_n, spares_n, rack_room)
+    -- has room for rack_room shells; blockers fill the rest. more_racks_x: where further, empty racks stand.
+    local function make_put_away_env(olds_n, spares_n, rack_room, more_racks_x)
         local env = make_realistic_env()
         env.rack = env.make_container("Rack", "railgunshellrack", RACK_TAGS, 6, "railgunammo", 60, 0)
         env.olds, env.blockers = {}, {}
@@ -18130,6 +18130,12 @@ end)()
         add(env.rg.turret)
         add(env.rg.loader)
         add(env.rack)
+        env.more_racks = {}
+        for i, x in ipairs(more_racks_x or {}) do
+            env.more_racks[i] = env.make_container("Rack " .. (i + 1), "railgunshellrack", RACK_TAGS, 6,
+                "railgunammo", x, 0)
+            add(env.more_racks[i])
+        end
         for _, sh in ipairs(loaded) do add(sh) end
         for _, sh in ipairs(env.blockers) do add(sh) end
         for _ = 1, spares_n do add(env.make_shell("nuclearshell", 100)) end
@@ -18203,11 +18209,10 @@ end)()
             run_gunner(env, op, 20, block_first_store)
             eq("retry gunner: the first carry failed", fails, 1)
             eq("retry gunner: the waiting shell does not hold up the top-ups", env.count_loaded(), 3)
-            eq("retry gunner: nor the other old shell", env.olds[1].Container == env.rack, true)
-            eq("retry gunner: no second trip during the wait", env.count_trips(env.olds[2]), 1)
+            eq("retry gunner: both old shells wait, no second trip meanwhile",
+                env.count_trips(env.olds[2]) .. "/" .. env.count_trips(env.olds[1]), "1/0")
             run_gunner(env, op, 20, block_first_store)
-            eq("retry gunner: the old shell is in the only rack after the wait",
-                env.olds[2].Container == env.rack, true)
+            eq("retry gunner: both are in the only rack after the wait", env.count_in_rack(), 2)
             local moves_done = #env.moves
             run_gunner(env, op, 120)
             eq("retry gunner: nothing is left to carry", #env.moves, moves_done)
@@ -18285,36 +18290,6 @@ end)()
             env.round_end_cb()
         end
 
-        -- One of two shells waits after a failed trip: the other one goes first, the waiting one keeps its 30 s.
-        do
-            local env = make_put_away_env(2, 2, 6)
-            TurretAmmoOrders.send(env.helper.ID, 1)
-            for _ = 1, 2 do
-                env.moves[#env.moves]._step_pickup()
-                clock = clock + 0.05
-                env.do_think(1)
-                env.moves[#env.moves]._step_put()
-                clock = clock + 0.05
-                env.do_think(2)
-                env.moves[#env.moves].Abandon = true
-                clock = clock + 0.05
-                env.do_think(2)
-                clock = clock + 14.0
-            end
-            local first = env.moves[2].box
-            local before = env.count_trips(first)
-            wait_seconds(env, 1)
-            eq("two waiting shells: neither goes yet", env.count_trips(first), before)
-            wait_seconds(env, 8)
-            eq("two waiting shells: the first goes after its wait", env.count_trips(first), before + 1)
-            env.moves[#env.moves].Abandon = true
-            wait_seconds(env, 14)
-            local last = env.moves[#env.moves]
-            eq("two waiting shells: then the second, the first waits again",
-                tostring(last.box ~= first) .. "/" .. env.count_trips(first), "true/" .. (before + 1))
-            env.round_end_cb()
-        end
-
         -- (e) A rack nobody can reach: the waits grow, so the gunner is not sent away all the time.
         do
             local env = make_put_away_env(1, 1, 6)
@@ -18365,6 +18340,272 @@ end)()
             for i = 1, 6 do env.blockers[i].Drop(nil) end
             wait_seconds(env, 40)
             eq("two queues: one bot goes for it, not two", env.count_trips(env.olds[1]), 1)
+            env.round_end_cb()
+        end
+    end
+
+    -- The same with trips that take time: 6 s for a new shell, carry_time for an old one. Returns the seconds away from
+    -- the gun, the seconds until the loader was full, and the number of carry trips.
+    local function run_timed_gunner(env, op, seconds, carry_time, is_blocked)
+        local begun, trip_start = clock, clock
+        local away, full_after, carries = 0, nil, 0
+        while clock - begun < seconds do
+            clock = clock + 0.25
+            local move = op.SubObjectives[1]
+            if move == nil then
+                env.do_crew(env.rg, op)
+                trip_start = clock
+            else
+                away = away + 0.25
+                local is_old = move.box.Prefab.Identifier.Value == "railgunshell"
+                if clock - trip_start >= (is_old and carry_time or 6) then
+                    carries = carries + (is_old and 1 or 0)
+                    if is_old and is_blocked(move) then
+                        move.Abandon = true
+                    else
+                        move._step_pickup()
+                        env.do_think(1)
+                        move._step_put()
+                    end
+                    table.remove(op.SubObjectives, 1)
+                end
+            end
+            env.do_think(1)
+            if full_after == nil and env.count_loaded() == #env.olds + 1 then
+                full_after = clock - begun
+            end
+        end
+        return away, full_after, carries
+    end
+
+    local function count_in(rack, shells)
+        local n = 0
+        for _, shell in ipairs(shells) do
+            if shell.Container == rack then n = n + 1 end
+        end
+        return n
+    end
+
+    -- The wait after a failed round is one per gun, however many old shells it has.
+    local function test_shared_put_away_wait()
+        local function is_carry(move) return move.box.Prefab.Identifier.Value == "railgunshell" end
+
+        -- (a) Five old shells and a rack nobody can reach, 30 minutes, for short and long failing trips. When the rack
+        -- can be reached again, all five go there one after the other.
+        for _, case in ipairs({ { 3, 5, 60 }, { 15, 10, 70 }, { 60, 30, 120 } }) do
+            local carry_time, max_away_pct, max_full = case[1], case[2], case[3]
+            local env = make_put_away_env(5, 5, 6)
+            local op = make_operate_objective(env.gunner)
+            local away, full_after, carries = run_timed_gunner(env, op, 1800, carry_time, is_carry)
+            local label = "five shells, " .. carry_time .. " s trips"
+            check(label .. ": the gunner is away at most " .. max_away_pct .. " % of the time",
+                away / 18 <= max_away_pct, tostring(away / 18))
+            check(label .. ": the loader is full within " .. max_full .. " s",
+                full_after ~= nil and full_after <= max_full, tostring(full_after))
+            check(label .. ": 7 to 11 trips", carries >= 7 and carries <= 11, tostring(carries))
+            for _ = 1, 1000 do
+                if env.count_in_rack() > 0 then break end
+                run_gunner(env, op, 0.25)
+            end
+            eq(label .. ": the first is carried once the rack can be reached", env.count_in_rack(), 1)
+            run_gunner(env, op, 15)
+            eq(label .. ": the others follow without a new wait", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- (b) A carry that works resets the count: the next failure waits 30 s again, not 4 minutes.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 215, is_carry)
+            local before = #env.moves
+            eq("count reset: three failed rounds in 215 s",
+                env.count_trips(env.olds[1]) + env.count_trips(env.olds[2]), 3)
+            local done = false
+            local function is_blocked_after_one(move)
+                if not is_carry(move) then return false end
+                if done then return true end
+                done = true
+                return false
+            end
+            for _ = 1, 200 do
+                if #env.moves >= before + 2 then break end
+                run_gunner(env, op, 0.25, is_blocked_after_one)
+            end
+            eq("count reset: one carry works, the next one fails", env.count_in_rack(), 1)
+            run_gunner(env, op, 25)
+            eq("count reset: it waits", env.count_in_rack(), 1)
+            run_gunner(env, op, 10)
+            eq("count reset: but only 30 s", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- (c) The two nearest racks cannot be reached, a third one can: every shell gets there, for a gunner and, with
+        -- nobody on the gun, for the bot that took the shells out. The bad racks are tried once each.
+        for _, via in ipairs({ "gunner", "leftover" }) do
+            local env = make_put_away_env(5, 5, 6, { 120, 200 })
+            local mid, far = env.more_racks[1], env.more_racks[2]
+            local far_container = far.GetComponentString("ItemContainer")
+            local bad = 0
+            local function is_bad(move)
+                if not is_carry(move) or move.targetContainer == far_container then
+                    return false
+                end
+                bad = bad + 1
+                return true
+            end
+            if via == "gunner" then
+                run_gunner(env, make_operate_objective(env.gunner), 90, is_bad)
+            else
+                -- Fill with every rack full, then make room.
+                local blockers = {}
+                for _, rack in ipairs({ env.rack, mid, far }) do
+                    for _ = 1, 6 do blockers[#blockers + 1] = env.make_shell("railguncanistershell", 100, rack) end
+                end
+                TurretAmmoOrders.send(env.helper.ID, 1)
+                sim_send_fill(env, 20)
+                for _, shell in ipairs(blockers) do shell.Drop(nil) end
+                local seen = #env.moves
+                for _ = 1, 200 do
+                    clock = clock + 1.0
+                    env.do_think(1)
+                    local move = env.moves[#env.moves]
+                    if #env.moves > seen then
+                        seen = #env.moves
+                        if is_bad(move) then
+                            move.Abandon = true
+                        else
+                            move._step_pickup()
+                            move._step_put()
+                        end
+                    end
+                end
+            end
+            eq("three racks (" .. via .. "): all old shells are in the one that works", count_in(far, env.olds), 5)
+            eq("three racks (" .. via .. "): the others were tried once each", bad, 2)
+            env.round_end_cb()
+        end
+
+        -- (d) The near rack cannot be reached and the far one has room for two: those two get there, the rest wait
+        -- without wearing the gunner out, and follow once there is room, or once the near rack can be reached.
+        for _, change in ipairs({ "room", "near rack" }) do
+            local env = make_put_away_env(5, 5, 0, { 200 })
+            local far = env.more_racks[1]
+            local far_container = far.GetComponentString("ItemContainer")
+            local blockers = {}
+            for i = 1, 6 do blockers[i] = env.make_shell("railguncanistershell", 100, far) end
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 40)
+            eq("little room: all five shells wait", env.count_loaded() .. "/" .. #env.moves, "6/5")
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            for i = 5, 6 do blockers[i].Drop(nil) end
+            local bad = 0
+            local function is_bad(move)
+                if not is_carry(move) or move.targetContainer == far_container then
+                    return false
+                end
+                bad = bad + 1
+                return true
+            end
+            run_gunner(env, op, 900, is_bad)
+            eq("little room: two shells are in the far rack", count_in(far, env.olds), 2)
+            check("little room: at most 8 trips to the bad rack in 15 minutes", bad <= 8, tostring(bad))
+            if change == "room" then
+                for i = 1, 4 do blockers[i].Drop(nil) end
+                run_gunner(env, op, 300, is_bad)
+                eq("little room: the others follow once there is room", count_in(far, env.olds), 5)
+            else
+                run_gunner(env, op, 300)
+                eq("little room: the others follow once the near rack can be reached", env.count_in_rack(), 3)
+            end
+            env.round_end_cb()
+        end
+
+        -- Every rack full, shells taken out at different times: once there is room they go one after the other.
+        do
+            local env = make_put_away_env(5, 5, 0)
+            local op = make_operate_objective(env.gunner)
+            run_timed_gunner(env, op, 60, 6, is_carry)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            for _ = 1, 160 do
+                if env.count_in_rack() > 0 then break end
+                run_gunner(env, op, 0.25)
+            end
+            eq("room again: the first shell is carried", env.count_in_rack(), 1)
+            run_gunner(env, op, 12)
+            eq("room again: the others follow without a wait between them", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- With nobody on the gun a shell is given up after three failed tries, until a carry for that gun works.
+        do
+            local env = make_put_away_env(2, 2, 0)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            sim_send_fill(env, 20)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            local seen, tries = #env.moves, 0
+            for _ = 1, 2000 do
+                clock = clock + 1.0
+                env.do_think(1)
+                if #env.moves > seen then
+                    seen = #env.moves
+                    tries = tries + 1
+                    if tries <= 5 then
+                        env.moves[seen].Abandon = true
+                    else
+                        env.moves[seen]._step_pickup()
+                        env.moves[seen]._step_put()
+                    end
+                end
+            end
+            eq("given up: the sixth try works, and the shell given up before follows",
+                env.count_in_rack() .. "/" .. tries, "2/7")
+            env.round_end_cb()
+        end
+
+        -- (e) One shell that nobody can reach does not keep the others on the floor.
+        do
+            local env = make_put_away_env(5, 5, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 120, function(move) return move.box == env.olds[5] end)
+            eq("one bad shell: the other four are in the rack", env.count_in_rack(), 4)
+            env.round_end_cb()
+        end
+
+        -- (f) The count goes with the queue: at the round end, when the mod stops, and when the turret is gone.
+        for _, how in ipairs({ "round end", "stop", "turret gone" }) do
+            local env = make_put_away_env(1, 3, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 215, is_carry)
+            eq("clearing (" .. how .. "): three failed rounds", env.count_trips(env.olds[1]), 3)
+            if how == "round end" then
+                env.round_end_cb()
+            elseif how == "stop" then
+                env.stop_cb()
+            else
+                env.rg.turret.Removed = true
+                wait_seconds(env, 125)
+                env.rg.turret.Removed = false
+            end
+            run_gunner(env, op, 300)
+            eq("clearing (" .. how .. "): the shell is no longer queued", env.count_trips(env.olds[1]), 3)
+            -- The old shell is loaded again by hand and comes out again.
+            local inv = env.rg.container.Inventory
+            inv._remove_item(inv.GetItemAt(1))
+            inv._set_slot(1, env.olds[1])
+            clock = clock + 20.0
+            env.do_think(10)
+            local fails = 0
+            run_gunner(env, op, 20, function(move)
+                if move.box == env.olds[1] and fails == 0 then
+                    fails = 1
+                    return true
+                end
+                return false
+            end)
+            eq("clearing (" .. how .. "): a new carry failed", fails, 1)
+            run_gunner(env, op, 20)
+            eq("clearing (" .. how .. "): and is tried again after 30 s", env.count_in_rack(), 1)
             env.round_end_cb()
         end
     end
@@ -18593,6 +18834,7 @@ end)()
     test_review_gaps_2()
     test_leftovers_f1_to_f5()
     test_put_away_retries()
+    test_shared_put_away_wait()
     test_player_takeover_fill()
     test_player_takeover_swap()
 end)()

@@ -144,6 +144,7 @@ local fill = {
     target_field_ok = false,
     target_watch = {},
     store_queue = {},
+    put_away = {}, -- per turret: failed rounds, shared wait and failed racks of its queued shells
     active_store = {},
     send_jobs = {},
     last_leftover_time = -1,
@@ -332,6 +333,7 @@ local function report_error(hook_name, err, disable_round)
         fill.end_all_send_jobs(t, "disabled")
         fill.release_all_stores(true)
         fill.store_queue = {}
+        fill.put_away = {}
         fill.leftover_idle_since = {}
         release_all_pending(t, "disabled")
     end
@@ -1794,26 +1796,63 @@ function fill.is_shell_reserved(shell)
     return sid ~= nil and logic.is_box_reserved(state, sid)
 end
 
--- Keeps a shell that could not be put away in its queue, leaves it alone for a while, then tries every rack again.
-function fill.defer_store(store_entry, t, seconds)
-    store_entry.failed_containers = {}
-    store_entry.fail_count = 0
-    store_entry.wait_since = t
-    store_entry.wait_seconds = seconds or fill.STORE_RETRY_WAIT
+function fill.set_wait(record, t, seconds)
+    record.wait_since = t
+    record.wait_seconds = seconds
 end
 
-function fill.is_store_waiting(store_entry, t)
-    if store_entry.wait_since == nil then
+function fill.is_waiting(record, t)
+    if record == nil or record.wait_since == nil then
         return false
     end
-    if t < store_entry.wait_since then
-        store_entry.wait_since = t
+    if t < record.wait_since then
+        record.wait_since = t
     end
-    if (t - store_entry.wait_since) < store_entry.wait_seconds then
+    if (t - record.wait_since) < record.wait_seconds then
         return true
     end
-    store_entry.wait_since = nil
+    record.wait_since = nil
     return false
+end
+
+-- A shell waits on its own while no rack has room for it, and with all shells of its gun after a failed round.
+function fill.is_store_waiting(turret_id, store_entry, t)
+    return fill.is_waiting(fill.put_away[turret_id], t) or fill.is_waiting(store_entry, t)
+end
+
+function fill.get_put_away(turret_id)
+    local record = fill.put_away[turret_id]
+    if record == nil then
+        record = { failed_rounds = 0, failed_racks = {}, wait_since = nil, wait_seconds = nil }
+        fill.put_away[turret_id] = record
+    end
+    return record
+end
+
+function fill.clear_store_queue(turret_id)
+    fill.store_queue[turret_id] = nil
+    fill.put_away[turret_id] = nil
+    fill.leftover_idle_since[turret_id] = nil
+end
+
+-- A shell got into a rack: no queued shell of this gun waits any longer, or stays given up. The failed racks stay
+-- failed, so the other shells go straight to one that works.
+function fill.note_put_away(turret_id)
+    local q = fill.store_queue[turret_id]
+    if q == nil then
+        fill.put_away[turret_id] = nil
+        return
+    end
+    local record = fill.put_away[turret_id]
+    if record ~= nil then
+        record.failed_rounds = 0
+        record.wait_since = nil
+    end
+    for i = 1, #q do
+        q[i].wait_since = nil
+        q[i].leftover_fails = 0
+        q[i].leftover_given_up = false
+    end
 end
 
 -- Is there a queued shell a bot can be sent for now? Waiting and reserved shells do not hold up anything else.
@@ -1824,7 +1863,8 @@ function fill.has_pending_store(turret_id, t)
     end
     for i = 1, #q do
         local entry = q[i]
-        if entry ~= nil and not fill.is_store_waiting(entry, t) and not fill.is_shell_reserved(entry.shell) then
+        if entry ~= nil and not fill.is_store_waiting(turret_id, entry, t)
+            and not fill.is_shell_reserved(entry.shell) then
             return true
         end
     end
@@ -1852,6 +1892,9 @@ function fill.enqueue_store(turret_id, shell, container_item, store_item_bot, re
     fill.forget_queued_shell(shell)
     local q = fill.store_queue[turret_id]
     if q == nil then
+        if fill.active_store[turret_id] == nil then
+            fill.put_away[turret_id] = nil
+        end
         q = {}
         fill.store_queue[turret_id] = q
     end
@@ -1866,9 +1909,7 @@ function fill.enqueue_store(turret_id, shell, container_item, store_item_bot, re
         turret_item = turret_item,
         removed_by = removed_by,
         store_item_called_by = called_bots,
-        failed_containers = {},
         fail_count = 0,
-        failed_rounds = 0,
         wait_since = nil,
         wait_seconds = nil,
         leftover_fails = 0,
@@ -1937,20 +1978,20 @@ function fill.is_shell_forgettable(shell, bot)
     return false
 end
 
-function fill.is_container_failed(store_entry, container_item)
-    if store_entry == nil or store_entry.failed_containers == nil or container_item == nil then
+function fill.is_container_failed(turret_id, container_item)
+    local record = fill.put_away[turret_id]
+    if record == nil or container_item == nil then
         return false
     end
-    local cid = read_entity_id(container_item) or container_item
-    return store_entry.failed_containers[cid] == true
+    return record.failed_racks[read_entity_id(container_item) or container_item] == true
 end
 
-function fill.choose_store_container(store_entry, turret_item, bot)
+function fill.choose_store_container(turret_id, store_entry, turret_item, bot)
     if store_entry == nil or store_entry.shell == nil then
         return nil, nil
     end
     local shell = store_entry.shell
-    if store_entry.container_item ~= nil and not fill.is_container_failed(store_entry, store_entry.container_item) then
+    if store_entry.container_item ~= nil and not fill.is_container_failed(turret_id, store_entry.container_item) then
         local can_take, target_container = fill.can_container_take(
             store_entry.container_item, shell, bot, turret_item
         )
@@ -1980,7 +2021,7 @@ function fill.choose_store_container(store_entry, turret_item, bot)
     local best_id = math.huge
     for i = 1, #racks do
         local rack = racks[i]
-        if rack ~= nil and not fill.is_container_failed(store_entry, rack)
+        if rack ~= nil and not fill.is_container_failed(turret_id, rack)
             and has_item_tag(rack, fill.RACK_TAG) then
             local can_take, target_container = fill.can_container_take(rack, shell, bot, turret_item)
             if can_take then
@@ -2005,6 +2046,19 @@ function fill.choose_store_container(store_entry, turret_item, bot)
     return best_item, best_container
 end
 
+-- No rack can take the shell now: asks the game once, and looks again after the wait. When racks failed before, every
+-- shell of the gun waits, and then the failed racks are tried again.
+function fill.wait_for_room(turret_id, store_entry, bot, t)
+    fill.call_store_item_once(bot, store_entry)
+    local record = fill.put_away[turret_id]
+    if record ~= nil and next(record.failed_racks) ~= nil then
+        record.failed_racks = {}
+        fill.set_wait(record, t, fill.STORE_RETRY_WAIT)
+    else
+        fill.set_wait(store_entry, t, fill.STORE_RETRY_WAIT)
+    end
+end
+
 function fill.pop_next_store_item(turret_id, turret_item, bot, t)
     local q = fill.store_queue[turret_id]
     if q == nil then
@@ -2015,12 +2069,12 @@ function fill.pop_next_store_item(turret_id, turret_item, bot, t)
         local entry = q[idx]
         if entry == nil then
             table.remove(q, idx)
-        elseif fill.is_store_waiting(entry, t) or fill.is_shell_reserved(entry.shell) then
+        elseif fill.is_store_waiting(turret_id, entry, t) or fill.is_shell_reserved(entry.shell) then
             idx = idx + 1
         elseif fill.is_shell_forgettable(entry.shell, bot) then
             table.remove(q, idx)
         else
-            local chosen_item, target_container = fill.choose_store_container(entry, turret_item, bot)
+            local chosen_item, target_container = fill.choose_store_container(turret_id, entry, turret_item, bot)
             if chosen_item ~= nil and target_container ~= nil then
                 table.remove(q, idx)
                 if #q == 0 then
@@ -2029,15 +2083,12 @@ function fill.pop_next_store_item(turret_id, turret_item, bot, t)
                 end
                 return entry, target_container, chosen_item, idx
             end
-            -- No rack can take it now: ask the game once, and look again after the wait.
-            fill.call_store_item_once(bot, entry)
-            fill.defer_store(entry, t)
+            fill.wait_for_room(turret_id, entry, bot, t)
             idx = idx + 1
         end
     end
     if #q == 0 then
-        fill.store_queue[turret_id] = nil
-        fill.leftover_idle_since[turret_id] = nil
+        fill.clear_store_queue(turret_id)
     end
     return nil, nil, nil, nil
 end
@@ -2245,7 +2296,7 @@ function fill.start_store_trip(
     )
     local function put_back()
         fill.call_store_item_once(bot, store_entry)
-        fill.defer_store(store_entry, t)
+        fill.set_wait(store_entry, t, fill.STORE_RETRY_WAIT)
         fill.requeue_store_front(turret_id, store_entry, queue_pos)
     end
     if not ok_obj then
@@ -2480,31 +2531,53 @@ function fill.carry_over_store(active, objective)
     return true
 end
 
+function fill.mark_failed_rack(turret_id, active)
+    local rack = active.target_container_item
+    if rack ~= nil then
+        fill.get_put_away(turret_id).failed_racks[read_entity_id(rack) or rack] = true
+    end
+end
+
+-- The trips for a shell failed. All queued shells of the gun wait together, and the wait doubles with each failed round
+-- until a carry succeeds, so a rack nobody can reach costs the bot one round per wait, however many shells there are.
+-- The shell goes to the back, so one that cannot be reached itself does not hold up the others.
+function fill.end_failed_round(turret_id, active, t)
+    local se = active.store_entry
+    local record = fill.get_put_away(turret_id)
+    record.failed_rounds = record.failed_rounds + 1
+    fill.set_wait(record, t, math.min(
+        fill.STORE_RETRY_WAIT * 2 ^ (record.failed_rounds - 1), fill.STORE_RETRY_WAIT_MAX
+    ))
+    -- The next round goes on with the racks not tried yet, or starts over when there are none.
+    if fill.choose_store_container(turret_id, se, active.turret_item, active.bot) == nil then
+        record.failed_racks = {}
+    end
+    se.fail_count = 0
+    fill.requeue_store_front(turret_id, se, math.huge)
+end
+
 function fill.handle_leftover_failure(turret_id, active, t)
     local se = active.store_entry
     if se == nil or fill.is_shell_forgettable(active.shell, active.bot) then
         return
     end
-    fill.defer_store(se, t)
+    fill.end_failed_round(turret_id, active, t)
     se.leftover_fails = (se.leftover_fails or 0) + 1
     if se.leftover_fails >= fill.MAX_LEFTOVER_FAILS then
         fill.call_store_item_once(active.bot, se)
         se.leftover_given_up = true
-        se.wait_since = nil -- the next gunner or Send need not wait
+        for _, entry in ipairs(fill.store_queue[turret_id]) do
+            if entry.leftover_given_up ~= true then
+                return
+            end
+        end
+        fill.put_away[turret_id] = nil -- all are left to the next gunner or Send, who need not wait
     end
-    fill.requeue_store_front(turret_id, se, active.queue_pos)
 end
 
--- A gunner's or Send's trips for a shell failed. The wait doubles each time, so a rack nobody can reach does not keep
--- a gunner away from the gun.
 function fill.handle_store_failure(turret_id, active, t)
-    local se = active.store_entry
-    fill.call_store_item_once(active.bot, se)
-    se.failed_rounds = (se.failed_rounds or 0) + 1
-    fill.defer_store(se, t, math.min(
-        fill.STORE_RETRY_WAIT * 2 ^ (se.failed_rounds - 1), fill.STORE_RETRY_WAIT_MAX
-    ))
-    fill.requeue_store_front(turret_id, se, active.queue_pos)
+    fill.call_store_item_once(active.bot, active.store_entry)
+    fill.end_failed_round(turret_id, active, t)
 end
 
 function fill.poll_store(turret_id, t)
@@ -2529,7 +2602,10 @@ function fill.poll_store(turret_id, t)
     end
     if obj_completed then
         finish()
-        if not in_container and not forgettable then
+        if in_container then
+            fill.note_put_away(turret_id)
+        elseif not forgettable then
+            fill.mark_failed_rack(turret_id, active)
             if active.via == "leftover" then
                 fill.handle_leftover_failure(turret_id, active, t)
             else
@@ -2544,6 +2620,11 @@ function fill.poll_store(turret_id, t)
             active.objective.Abandon = true
         end)
         finish()
+        if in_container and is_same_entity(cont, active.target_container_item) then
+            fill.note_put_away(turret_id)
+        elseif fill.store_queue[turret_id] == nil then
+            fill.put_away[turret_id] = nil
+        end
         return "forgotten"
     end
     -- A shell in the player's hands is forgettable, so it was let go above. This one still lies on the floor.
@@ -2563,6 +2644,7 @@ function fill.poll_store(turret_id, t)
         if not obj_abandoned then
             pcall(function() active.objective.Abandon = true end)
         end
+        fill.mark_failed_rack(turret_id, active)
         if active.via == "leftover" then
             finish()
             fill.handle_leftover_failure(turret_id, active, t)
@@ -2570,19 +2652,12 @@ function fill.poll_store(turret_id, t)
         end
         local se = active.store_entry
         if se ~= nil then
-            if se.failed_containers == nil then
-                se.failed_containers = {}
-            end
-            if active.target_container_item ~= nil then
-                local cid = read_entity_id(active.target_container_item) or active.target_container_item
-                se.failed_containers[cid] = true
-            end
             se.fail_count = (se.fail_count or 0) + 1
         end
         finish()
         if se ~= nil and not fill.is_shell_forgettable(active.shell, active.bot) then
             if se.fail_count < fill.MAX_STORE_FAILURES
-                and fill.choose_store_container(se, active.turret_item, active.bot) ~= nil then
+                and fill.choose_store_container(turret_id, se, active.turret_item, active.bot) ~= nil then
                 fill.requeue_store_front(turret_id, se, active.queue_pos)
             else
                 fill.handle_store_failure(turret_id, active, t)
@@ -3844,6 +3919,7 @@ local function reset_runtime_state()
     load_item.search_count = 0
     fill.target_watch = {}
     fill.store_queue = {}
+    fill.put_away = {}
     fill.active_store = {}
     fill.send_jobs = {}
     fill.last_leftover_time = -1
@@ -4629,7 +4705,7 @@ function fill.end_send_job(turret_id, t, reason, keep_first_trip)
         release_pending_swap(turret_id, t, reason, false, false)
     end
     if clear_queue then
-        fill.store_queue[turret_id] = nil
+        fill.clear_store_queue(turret_id)
     end
     fill.leftover_idle_since[turret_id] = nil
     return true
@@ -5109,7 +5185,7 @@ function fill.is_bot_gunner_with_target(bot, obj_mgr, bot_sub, t, turret_cache)
 end
 
 function fill.can_leftover_entry_go(entry, turret_item, t, turret_cache)
-    if entry == nil or entry.leftover_given_up == true or fill.is_store_waiting(entry, t)
+    if entry == nil or entry.leftover_given_up == true or fill.is_store_waiting(turret_item.ID, entry, t)
         or fill.is_shell_reserved(entry.shell) then
         return false, nil
     end
@@ -5149,8 +5225,7 @@ function fill.prune_forgettable_stores(turret_id, q)
         end
     end
     if #q == 0 then
-        fill.store_queue[turret_id] = nil
-        fill.leftover_idle_since[turret_id] = nil
+        fill.clear_store_queue(turret_id)
         return false
     end
     return true
@@ -5159,8 +5234,7 @@ end
 function fill.step_one_leftover_turret(turret_id, t, shared)
     local q = fill.store_queue[turret_id]
     if q == nil or #q == 0 then
-        fill.store_queue[turret_id] = nil
-        fill.leftover_idle_since[turret_id] = nil
+        fill.clear_store_queue(turret_id)
         return
     end
     if fill.send_jobs[turret_id] ~= nil
@@ -5174,13 +5248,12 @@ function fill.step_one_leftover_turret(turret_id, t, shared)
     end
     local turret_item = q[1].turret_item
     if turret_item == nil or is_entity_removed(turret_item) then
-        fill.store_queue[turret_id] = nil
-        fill.leftover_idle_since[turret_id] = nil
+        fill.clear_store_queue(turret_id)
         return
     end
     local any_eligible = false
     for pos = 1, #q do
-        if q[pos].leftover_given_up ~= true and not fill.is_store_waiting(q[pos], t) then
+        if q[pos].leftover_given_up ~= true and not fill.is_store_waiting(turret_id, q[pos], t) then
             any_eligible = true
             break
         end
@@ -5209,7 +5282,7 @@ function fill.step_one_leftover_turret(turret_id, t, shared)
         local can_go, obj_mgr = fill.can_leftover_entry_go(entry, turret_item, t, shared.turret_cache)
         if can_go then
             local bot = entry.removed_by
-            local chosen_item, target_container = fill.choose_store_container(entry, turret_item, bot)
+            local chosen_item, target_container = fill.choose_store_container(turret_id, entry, turret_item, bot)
             if chosen_item ~= nil and target_container ~= nil then
                 table.remove(q, pos)
                 if #q == 0 then
@@ -5224,8 +5297,7 @@ function fill.step_one_leftover_turret(turret_id, t, shared)
                 end
                 return
             end
-            fill.call_store_item_once(bot, entry)
-            fill.defer_store(entry, t)
+            fill.wait_for_room(turret_id, entry, bot, t)
         end
     end
 end
