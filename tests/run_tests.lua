@@ -1249,9 +1249,10 @@ local function setup_stubs(opts)
             end
         end,
         MakeFieldAccessible = function(desc, member)
-            if opts.fail_load_item == "field_derived" and type(desc) == "table"
-                and desc.type_name == "Barotrauma.AIObjectiveLoadItem" then
-                error("field only on base")
+            -- As LuaCs does (FindFieldRecursively looks with BindingFlags.NonPublic): public and unknown fields throw.
+            -- The only non-public field the mod unlocks is AIObjectiveLoadItem.targetItem.
+            if member ~= "targetItem" or opts.fail_load_item == "field" then
+                error("tried to make field '" .. tostring(member) .. "' accessible, but the field doesn't exist.")
             end
             if type(desc) == "table" then
                 desc._fields = desc._fields or {}
@@ -1328,7 +1329,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.5.0)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.5.1)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -1749,6 +1750,8 @@ print = real_print
 check("abandon logged",
     has_line(printed, "[TurretAmmoOrders] swap abandoned (objective abandoned): Chaingun"), table.concat(printed, "|"))
 check("back-off logged", has_line(printed, "[TurretAmmoOrders] back-off: Chaingun"), table.concat(printed, "|"))
+check("nuclear hint: not logged for ordinary ammo", not has_line(printed, "Nuclear ammo not loaded"),
+    table.concat(printed, "|"))
 -- During 30 s back-off (21..51), chaingun gets no new objective.
 clock = 40.0
 local pt_bo = { character = gunner.clone(9002), objective = make_operate_objective(gunner), PreventExecution = false }
@@ -4323,6 +4326,12 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("R9: a bot on its way with the shell uses is swapping to",
         status_of(empty_refill_entry({ pending_bot = "Bob" })),
         "Bob is swapping to Nuclear Railgun Shell | orange")
+    eq("nuclear hint: the row says so while it waits",
+        status_of(refill_entry({ backoff_seconds = 12.4, has_nuclear_failure = true })),
+        "Nuclear ammo not loaded, retrying in 13 s | orange")
+    check("nuclear hint: gone once the wait is over",
+        string.find(status_of(refill_entry({ backoff_seconds = 0, has_nuclear_failure = true })), "Nuclear ammo not", 1,
+            true) == nil)
     eq("R9: a back-off counts down", status_of(refill_entry({ backoff_seconds = 12.4 })), "Retrying in 13 s | orange")
     eq("R9: without a choice bots reload as usual", status_of(refill_entry({ wanted = false, wanted_name = false })),
         "No choice: bots reload as usual | grey")
@@ -4488,7 +4497,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.5.0")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.5.1")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -10478,6 +10487,34 @@ end)()
     kd_wait(retry_seconds() + 3)
     eq("retry: Send is offered again once the first box may be tried", tube_status(), "Send a bot: Explosive Torpedo")
 
+    -- A bot that gives up on nuclear ammo: the row and the footer point at the setting that can cause it.
+    commands["turretammo"].fn({ "set", "4", "nucleardepthcharge" })
+    local function dc_entry()
+        local _, data = TurretAmmoOrders.list_data()
+        return data.turrets[4]
+    end
+    local function send_nuke()
+        local before = #constructed_moves
+        commands["turretammo"].fn({ "send", "Artie", "4" })
+        eq("nuclear hint: Send starts a move", #constructed_moves, before + 1)
+        eq("nuclear hint: a new swap starts without it", dc_entry().has_nuclear_failure, false)
+        return constructed_moves[#constructed_moves]
+    end
+    send_nuke().Abandon = true
+    kd_wait(3)
+    eq("nuclear hint: a given-up nuclear Send is marked", dc_entry().has_nuclear_failure, true)
+    check("nuclear hint: the footer names the setting",
+        string.find(kd_footer_text(), "Bots load nuclear ammo", 1, true) ~= nil, kd_footer_text())
+    eq("nuclear hint: the row says it was not loaded", #kd_find("TextBlock", function(w)
+        return string.find(tostring(w.Text), "Nuclear ammo not loaded, retrying in ", 1, true) == 1
+    end), 1)
+    commands["turretammo"].fn({ "set", "4", "nucleardepthcharge" })
+    send_nuke()
+    kd_wait(62)
+    eq("nuclear hint: a timed-out nuclear Send is not marked", dc_entry().has_nuclear_failure, false)
+    commands["turretammo"].fn({ "clear", "4" })
+    kd_wait(2)
+
     -- O2: type mode. One click sets every Depth Charge Tube, the next one clears them all.
     local function mode_button()
         return kd_find("Button", function(w) return string.sub(tostring(w.Text), 1, 8) == "Change: " end)[1]
@@ -13057,11 +13094,15 @@ end)()
         check("R13 (" .. kind .. "): crew_ai_operate is still on",
             has_line(st_data.patches, "crew_ai_operate=on"), table.concat(st_data.patches, ", "))
     end
-    start({ fail_load_item = "field_derived" })
-    local _, st_fb = TurretAmmoOrders.status_data()
-    check("R13: character field falls back to Barotrauma.AIObjective descriptor",
-        has_line(st_fb.patches, "load_item=on"), table.concat(st_fb.patches, ", "))
-    check("R13: Barotrauma.AIObjective was registered on fallback", registered_types["Barotrauma.AIObjective"] == true)
+    -- The public field AIObjective.character must not be unlocked: LuaCs throws, which switched steering off.
+    for _, kind in ipairs({ "none", "field" }) do
+        start({ fail_load_item = kind })
+        local _, st_field = TurretAmmoOrders.status_data()
+        check("R13 (" .. kind .. "): Load Items steering registers with LuaCs's non-public field rule",
+            has_line(st_field.patches, "load_item=on"), table.concat(st_field.patches, ", "))
+        check("R13 (" .. kind .. "): the steering patch is installed",
+            patches["turretammo.loaditem.isvalidcontainable.after"] ~= nil)
+    end
     round_end_cb()
 end)()
 

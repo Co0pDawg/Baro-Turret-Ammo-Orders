@@ -23,7 +23,7 @@ if not ok_scan or type(scan) ~= "table" then
     return
 end
 
-local VERSION = "0.5.0"
+local VERSION = "0.5.1"
 local GUNNER_SCAN_MAX_AGE = 2.0
 -- S3: a loader the mod acts on (single-slot or multi-slot railgun) is checked the moment it runs dry, which may be
 -- long after its last scan. The published count of the boxes aboard is then good for this long; a new one is asked for
@@ -107,7 +107,6 @@ local reorder = {
 -- Re-entrancy guard and per-objective / per-loader caches for AIObjectiveLoadItem.IsValidContainable.
 local load_item = {
     CLASS = "Barotrauma.AIObjectiveLoadItem",
-    BASE_CLASS = "Barotrauma.AIObjective",
     TYPES = { "Barotrauma.Item" },
     PATCH_ID = "turretammo.loaditem.isvalidcontainable.after",
     CACHE_TTL = 1.0,
@@ -1502,6 +1501,7 @@ local function begin_swap(
     local turret_name = item_display_name(turret_item)
     local bot_name = tostring(bot.Name or "bot")
     local loader_mode = get_loader_mode(loader_item, get_component(loader_item, "ItemContainer"))
+    state.nuclear_failures[turret_id] = nil
     logic.start_pending_swap(state, turret_id, t, {
         turret_name = turret_name,
         wanted = wanted,
@@ -1663,6 +1663,11 @@ local function poll_turret_pending(turret_id, t)
         release_pending_swap(turret_id, t, reason, false, false)
     elseif outcome == "abandoned" then
         release_pending_swap(turret_id, t, "objective abandoned", true, true)
+        if logic.is_nuclear_name(entry.wanted) or has_item_tag(entry.box, "nuclearexplosive") then
+            state.nuclear_failures[turret_id] = entry.wanted
+            -- Last, so the panel's footer shows this line and not the back-off.
+            log_event(t, "nuclear", logic.NUCLEAR_HINT)
+        end
     elseif outcome == "timeout" then
         release_pending_swap(turret_id, t, string.format("timeout %d s", logic.SWAP_TIMEOUT), true, true)
     end
@@ -2549,6 +2554,7 @@ local function build_turret_list_entry(
         manned_by = detect_turret_gunner(turret_item, turret_comp, bots),
         pending_bot = pending_entry ~= nil and pending_entry.bot_name or nil,
         backoff_seconds = retry_seconds,
+        has_nuclear_failure = turret_id ~= nil and wanted ~= nil and state.nuclear_failures[turret_id] == wanted,
     }
 end
 
@@ -3817,15 +3823,8 @@ local registrations = {
             LuaUserData.MakePropertyAccessible(load_desc, "Container")
             LuaUserData.MakePropertyAccessible(load_desc, "ItemContainer")
             LuaUserData.MakeMethodAccessible(load_desc, "IsValidContainable")
+            -- Private fields only: MakeFieldAccessible throws for a public one (such as character, readable as it is).
             pcall(LuaUserData.MakeFieldAccessible, load_desc, "targetItem")
-            local ok_ch = pcall(LuaUserData.MakeFieldAccessible, load_desc, "character")
-            if not ok_ch then
-                local base_desc = load_item.get_descriptor(load_item.BASE_CLASS)
-                if base_desc == nil then
-                    error("could not get descriptor for " .. load_item.BASE_CLASS)
-                end
-                LuaUserData.MakeFieldAccessible(base_desc, "character")
-            end
             Hook.Patch(
                 load_item.PATCH_ID,
                 load_item.CLASS,

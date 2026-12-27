@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (Barotrauma 1.15.41.0)
+
+- **Load Items steering works:** in 0.5.0 it never started in the game (`could not register load_item ... Load Items steering is off` in F3), so helper bots kept the game's own choice. The mod asked LuaCs to unlock a field that is already public, which LuaCs refuses. Gunner swaps and **Send** were not affected.
+- **Nuclear ammo message:** when a bot gives up loading nuclear ammo, the turret's row says `Nuclear ammo not loaded, retrying in <n> s`, and the panel's footer and F3 point to **Bots load nuclear ammo** in Kubek's Advanced AI, which is off by default and stops bots loading it even on your orders.
+
 ## 0.5.0 (Barotrauma 1.15.41.0)
 
 - **Most-used box first:** every bot that loads a turret with a chosen ammo (gunner swaps, **Send**, and Load Items helpers) now picks the eligible spare with the lowest `ConditionPercentage` above 0 (falling back to `Condition` if unreadable, with no lower limit, including in combat), then nearest to the loader, then lowest entity ID (between equally used boxes a Load Items helper keeps the game's own choice). A loaded usable box of the chosen type stays until it runs empty. Single-slot loaders with a pick get the same dry-loader watch, ended-swap settling, and, once they run dry, the same 2-minute-old count (renewed every 15 seconds) as railgun loaders so same-type reloads run before vanilla's reload and pick the most-used box first (except when there is no box count yet or it is over 2 minutes old: vanilla then reloads first); turrets with no pick are untouched.
