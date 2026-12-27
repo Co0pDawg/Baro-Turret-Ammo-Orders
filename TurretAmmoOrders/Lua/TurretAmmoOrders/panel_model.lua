@@ -14,6 +14,10 @@ M.NO_TURRETS_TEXT = "No turrets found on main submarine."
 M.STATUS_NO_CHOICE = "No choice: bots reload as usual"
 M.CHOSEN_TOOLTIP_SUFFIX = "Click again to clear"
 M.IN_LOADER_TOOLTIP = " in the loader"
+M.MODE_FILL_TEXT = "Mode: Fill"
+M.MODE_ONE_TEXT = "Mode: Load one"
+M.MODE_BUTTON_TOOLTIP = "Fill: load every slot with your chosen shell when there is no target, or with one Send.\n"
+    .. "Load one: keep only one shell of your choice as the next shot."
 
 local function non_empty(value)
     return type(value) == "string" and value ~= ""
@@ -297,9 +301,10 @@ function M.build_tiles(entry)
     return tiles
 end
 
--- U4 & M8: Send is offered for a turret the mod acts on with no bot gunner, a chosen type not currently held by
--- its loader (whether or not other shells are in a refill loader), and at least one spare box/shell of that type
--- aboard.
+-- Send is offered for a turret the mod acts on with no bot gunner and a chosen type:
+--   Fill (default for refill): while a Send job is running (disabled) or fewer usable shells of the choice than
+--                              Capacity are loaded and a spare is aboard;
+--   Load one / single-slot:    while the loader holds no usable box/shell of the choice and a spare is aboard.
 function M.is_send_offered(entry, manned_kind)
     local mode = M.get_loader_mode(entry)
     if not logic.is_loader_mode_acted_on(mode) then
@@ -312,13 +317,23 @@ function M.is_send_offered(entry, manned_kind)
     if wanted == nil then
         return false
     end
+    if mode == logic.LOADER_REFILL and entry.load_mode ~= logic.LOAD_MODE_ONE then
+        if non_empty(entry.send_job_bot) then
+            return true
+        end
+        local cap = type(entry.capacity) == "number" and entry.capacity or 0
+        if logic.count_usable_wanted(wanted, entry.contained or {}) >= cap then
+            return false
+        end
+        return spare_count_for(entry, wanted) > 0
+    end
     if logic.has_wanted_loaded(wanted, entry.contained or {}) then
         return false
     end
     return spare_count_for(entry, wanted) > 0
 end
 
--- M1 & M8: status text and colour ("grey" | "orange" | "green" | "red") in exact M8 precedence order.
+-- Status text and colour ("grey" | "orange" | "green" | "red") in exact precedence order.
 -- For a refill loader, Ready requires the next shell (lowest occupied slot) to be a usable shell of the pick.
 function M.format_status(entry, manned_text, manned_kind)
     if not M.has_usable_loader(entry) then
@@ -333,7 +348,16 @@ function M.format_status(entry, manned_text, manned_kind)
         return M.STATUS_NO_CHOICE, "grey"
     end
     local ammo_name = resolve_ammo_name(entry, wanted)
+    local is_fill = mode == logic.LOADER_REFILL and entry.load_mode ~= logic.LOAD_MODE_ONE
+    local cap = type(entry.capacity) == "number" and entry.capacity or 0
+    local wanted_count = is_fill and logic.count_usable_wanted(wanted, entry.contained or {}) or 0
+    if is_fill and non_empty(entry.send_job_bot) then
+        return string.format("%s is filling %s (%d/%d)", entry.send_job_bot, ammo_name, wanted_count, cap), "orange"
+    end
     if non_empty(entry.pending_bot) then
+        if is_fill and entry.pending_is_top_up == true then
+            return string.format("%s is filling %s (%d/%d)", entry.pending_bot, ammo_name, wanted_count, cap), "orange"
+        end
         return entry.pending_bot .. " is swapping to " .. ammo_name, "orange"
     end
     if type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0 then
@@ -350,6 +374,9 @@ function M.format_status(entry, manned_text, manned_kind)
         is_ready = logic.has_wanted_loaded(wanted, entry.contained or {})
     end
     if is_ready then
+        if is_fill and cap > 0 and wanted_count < cap then
+            return string.format("Ready: %s (%d/%d)", ammo_name, wanted_count, cap), "green"
+        end
         return "Ready: " .. ammo_name, "green"
     end
     if logic.has_wanted_loaded(wanted, entry.contained or {}) then
@@ -365,7 +392,7 @@ function M.format_status(entry, manned_text, manned_kind)
     return "Send a bot: " .. ammo_name, "orange"
 end
 
--- M1-M8, Q7, Q8: builds one UI row model from a turret entry, sorted {id, name, label} bots, and optional display name.
+-- Builds one UI row model from a turret entry, sorted {id, name, label} bots, and optional display name.
 function M.build_row(entry, sorted_bots, display_name)
     local bots = type(sorted_bots) == "table" and sorted_bots or {}
     local index = entry.index
@@ -375,12 +402,22 @@ function M.build_row(entry, sorted_bots, display_name)
     local crew_text, manned_kind = M.format_manned(entry.manned_by)
     local wanted = logic.normalize_identifier(entry.wanted)
     local loader_mode = M.get_loader_mode(entry)
+    local is_refill = loader_mode == logic.LOADER_REFILL
+    local load_mode = is_refill
+        and (entry.load_mode == logic.LOAD_MODE_ONE and logic.LOAD_MODE_ONE or logic.LOAD_MODE_FILL)
+        or nil
+    local show_mode_btn = is_refill
+    local mode_btn_text = show_mode_btn
+        and (load_mode == logic.LOAD_MODE_ONE and M.MODE_ONE_TEXT or M.MODE_FILL_TEXT)
+        or nil
+    local mode_btn_tooltip = show_mode_btn and M.MODE_BUTTON_TOOLTIP or nil
     local is_multi_slot = loader_mode == logic.LOADER_MULTI
     local show_tiles = logic.is_loader_mode_acted_on(loader_mode)
     local tiles = M.build_tiles(entry)
     local tile_layout = M.compute_tile_layout(#tiles)
     local status_text, status_color = M.format_status(entry, crew_text, manned_kind)
     local is_swapping = non_empty(entry.pending_bot)
+        or (is_refill and load_mode == logic.LOAD_MODE_FILL and non_empty(entry.send_job_bot))
     local is_backed_off = type(entry.backoff_seconds) == "number" and entry.backoff_seconds > 0
     local show_send = M.is_send_offered(entry, manned_kind)
     local send_bots = {}
@@ -399,6 +436,10 @@ function M.build_row(entry, sorted_bots, display_name)
         manned_kind = manned_kind,
         wanted = wanted,
         loader_mode = loader_mode,
+        load_mode = load_mode,
+        show_mode_btn = show_mode_btn,
+        mode_btn_text = mode_btn_text,
+        mode_btn_tooltip = mode_btn_tooltip,
         is_multi_slot = is_multi_slot,
         show_tiles = show_tiles,
         tiles = tiles,
@@ -524,6 +565,9 @@ function M.is_same_row_structure(a, b)
         return false
     end
     if (a.show_send == true) ~= (b.show_send == true) then
+        return false
+    end
+    if (a.show_mode_btn == true) ~= (b.show_mode_btn == true) then
         return false
     end
     local t_a = a.tiles or {}

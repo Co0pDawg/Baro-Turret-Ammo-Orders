@@ -4,10 +4,15 @@
 local M = {}
 
 M.TAG_PREFIX = "ammowant:"
+M.LOAD_MODE_PREFIX = "ammoload:"
+M.LOAD_MODE_FILL = "fill"
+M.LOAD_MODE_ONE = "one"
+M.LOAD_MODE_ONE_TAG = "ammoload:one"
 M.CACHE_TTL = 1.0
 M.NO_CANDIDATE_CACHE_TTL = 5.0
 M.SWAP_TIMEOUT = 60.0
 M.BACKOFF_SECONDS = 30.0
+M.TOPUP_WAIT_SECONDS = 30.0
 M.BOX_EXCLUSION_SECONDS = 180.0
 -- O1: how often a manned turret's loader is read for callouts, how long its last type is remembered while no bot
 -- mans it, and how long a callout waits for a fresh count of the boxes aboard.
@@ -133,6 +138,80 @@ function M.replace_wanted_in_tags(tags, new_identifier)
     return kept, removed, added_tag
 end
 
+function M.normalize_load_mode(mode)
+    local norm = M.normalize_identifier(mode)
+    if norm == M.LOAD_MODE_FILL or norm == M.LOAD_MODE_ONE then
+        return norm
+    end
+    return nil
+end
+
+function M.parse_load_mode_tag(tag)
+    if type(tag) ~= "string" then
+        return nil
+    end
+    local trimmed = M.trim(tag)
+    local prefix_len = #M.LOAD_MODE_PREFIX
+    if string.lower(string.sub(trimmed, 1, prefix_len)) ~= M.LOAD_MODE_PREFIX then
+        return nil
+    end
+    local rest = M.normalize_identifier(string.sub(trimmed, prefix_len + 1))
+    if rest == nil or string.find(rest, "[,%s]") ~= nil then
+        return nil
+    end
+    return rest
+end
+
+function M.get_load_mode_from_tags(tags)
+    local list = type(tags) == "string" and M.split_tags(tags) or tags
+    if type(list) ~= "table" then
+        return M.LOAD_MODE_FILL
+    end
+    for _, tag in ipairs(list) do
+        if M.parse_load_mode_tag(tag) == M.LOAD_MODE_ONE then
+            return M.LOAD_MODE_ONE
+        end
+    end
+    return M.LOAD_MODE_FILL
+end
+
+-- Replaces all existing ammoload:* tags: writes ammoload:one for "one", writes no tag for "fill".
+-- Preserves ammowant:* and all other tags. Returns: new_tags, removed_tags, added_tag.
+function M.replace_load_mode_in_tags(tags, mode)
+    local norm = M.normalize_load_mode(mode)
+    if norm == nil then
+        return nil, nil, nil
+    end
+    local list = type(tags) == "string" and M.split_tags(tags) or (tags or {})
+    local added_tag = norm == M.LOAD_MODE_ONE and M.LOAD_MODE_ONE_TAG or nil
+    local kept = {}
+    local kept_count = 0
+    local removed = {}
+    local removed_count = 0
+    local seen = {}
+    for _, raw in ipairs(list) do
+        local tag = M.trim(tostring(raw))
+        if tag ~= "" then
+            if M.parse_load_mode_tag(tag) ~= nil then
+                removed_count = removed_count + 1
+                removed[removed_count] = tag
+            else
+                local low = string.lower(tag)
+                if not seen[low] then
+                    seen[low] = true
+                    kept_count = kept_count + 1
+                    kept[kept_count] = tag
+                end
+            end
+        end
+    end
+    if added_tag ~= nil then
+        kept_count = kept_count + 1
+        kept[kept_count] = added_tag
+    end
+    return kept, removed, added_tag
+end
+
 function M.first_usable_item(contained_items)
     if type(contained_items) ~= "table" then
         return nil
@@ -171,18 +250,23 @@ function M.is_next_shell_wanted(wanted_id, contained_items)
         and M.normalize_identifier(first.identifier) == wanted
 end
 
-function M.has_wanted_loaded(wanted_id, contained_items)
+function M.count_usable_wanted(wanted_id, contained_items)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil or type(contained_items) ~= "table" then
-        return false
+        return 0
     end
+    local count = 0
     for _, item in ipairs(contained_items) do
         if item ~= nil and type(item.condition) == "number" and item.condition > 0
             and M.normalize_identifier(item.identifier) == wanted then
-            return true
+            count = count + 1
         end
     end
-    return false
+    return count
+end
+
+function M.has_wanted_loaded(wanted_id, contained_items)
+    return M.count_usable_wanted(wanted_id, contained_items) > 0
 end
 
 -- S1: the usable (Condition > 0) items of a loader grouped by type, in the order the types first appear, so the type
@@ -245,12 +329,15 @@ function M.is_loader_mode_acted_on(mode)
     return mode == M.LOADER_SINGLE or mode == M.LOADER_REFILL
 end
 
--- Behaviour 3 (pre-search fetch check): wanted set, and
---   single / refill: no usable contained item of the wanted identifier (for a refill loader, a usable pick shell
---                    already in the loader is reordered in place rather than fetched);
+-- Pre-search fetch check: wanted set, and
+--   single:          no usable contained item of the wanted identifier;
+--   refill (one):    no usable contained item of the wanted identifier (reordered in place when present);
+--   refill (fill):   fewer usable contained items of the wanted identifier than Capacity ("mismatch" when 0,
+--                    "top_up" when at least 1 is loaded but not full);
 --   multi:           never.
 -- loader_mode is optional: without it a loader with more than one slot counts as "multi".
-function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
+-- load_mode is optional for refill loaders and defaults to "fill".
+function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode, load_mode)
     local wanted = M.normalize_identifier(wanted_id)
     if wanted == nil then
         return false, "no_want"
@@ -261,6 +348,19 @@ function M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loa
     local mode = loader_mode or M.loader_mode(loader_capacity, false)
     if mode == M.LOADER_MULTI then
         return false, "multi_slot"
+    end
+    if mode == M.LOADER_REFILL then
+        local usable_wanted = M.count_usable_wanted(wanted, contained_items)
+        if usable_wanted == 0 then
+            return true, "mismatch"
+        end
+        if load_mode == M.LOAD_MODE_ONE then
+            return false, "already_loaded"
+        end
+        if usable_wanted >= loader_capacity then
+            return false, "already_loaded"
+        end
+        return true, "top_up"
     end
     if M.has_wanted_loaded(wanted, contained_items) then
         return false, "already_loaded"
@@ -358,14 +458,19 @@ function M.choose_candidate(candidates, wanted_id, loader_x, loader_y)
     return best
 end
 
--- Behaviour 3: full needs-swap decision (pure logic).
-function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate, loader_mode)
-    local mismatched, reason = M.is_loader_mismatched(wanted_id, loader_capacity, contained_items, loader_mode)
+-- Full needs-swap decision (pure logic).
+function M.is_swap_needed(wanted_id, loader_capacity, contained_items, candidate, loader_mode, load_mode)
+    local mismatched, reason = M.is_loader_mismatched(
+        wanted_id, loader_capacity, contained_items, loader_mode, load_mode
+    )
     if not mismatched then
         return false, reason
     end
     if candidate == nil then
         return false, "no_candidate"
+    end
+    if reason == "top_up" then
+        return true, "needs_top_up"
     end
     return true, "needs_swap"
 end
@@ -477,12 +582,13 @@ function M.is_nuclear_name(identifier)
     return id ~= nil and (string.find(id, "nuclear", 1, true) ~= nil or string.find(id, "nuke", 1, true) ~= nil)
 end
 
--- Per-round state (cache, pending swaps, back-offs, abandoned-box exclusions, last 10 events).
+-- Per-round state (cache, pending swaps, back-offs, top-up waits, abandoned-box exclusions, last 10 events).
 function M.new_state()
     return {
         cache = {},
         pending = {},
         backoffs = {},
+        topup_waits = {},
         excluded_boxes = {},
         nuclear_failures = {}, -- turret id -> nuclear ammo a bot gave up loading; cleared by the turret's next swap
         events = {},
@@ -526,6 +632,8 @@ function M.set_cached_decision(state, turret_id, bot_id, now, decision)
         loader_container = decision.loader_container,
         loader_ids = decision.loader_ids,
         is_refill = decision.is_refill == true,
+        load_mode = decision.load_mode,
+        is_top_up = decision.is_top_up == true,
         watch_container = decision.watch_container,
     }
 end
@@ -564,6 +672,9 @@ function M.start_pending_swap(state, turret_id, now, info)
         turret_item = info.turret_item,
         loader_item = info.loader_item,
         is_refill = info.is_refill == true,
+        is_top_up = info.is_top_up == true,
+        source_container_item = info.source_container_item,
+        before_items = info.before_items,
     }
 end
 
@@ -620,6 +731,38 @@ end
 
 function M.clear_backoff(state, turret_id)
     state.backoffs[turret_id] = nil
+end
+
+function M.is_topup_waiting(state, turret_id, now)
+    if type(state) ~= "table" or type(state.topup_waits) ~= "table" then
+        return false, 0
+    end
+    local until_time = state.topup_waits[turret_id]
+    if until_time == nil then
+        return false, 0
+    end
+    if now < until_time then
+        return true, until_time - now
+    end
+    state.topup_waits[turret_id] = nil
+    return false, 0
+end
+
+function M.set_topup_wait(state, turret_id, now, duration)
+    if type(state) ~= "table" then
+        return
+    end
+    if state.topup_waits == nil then
+        state.topup_waits = {}
+    end
+    state.topup_waits[turret_id] = now + (duration or M.TOPUP_WAIT_SECONDS)
+end
+
+function M.clear_topup_wait(state, turret_id)
+    if type(state) ~= "table" or type(state.topup_waits) ~= "table" then
+        return
+    end
+    state.topup_waits[turret_id] = nil
 end
 
 function M.exclude_box(state, turret_id, box_id, now, duration)
@@ -693,9 +836,45 @@ end
 
 -- Classifies one pending swap without mutating state.
 -- Returns: "none"|"completed"|"completed_lost"|"externally_satisfied"|"interrupted"|"abandoned"|"timeout"|"pending".
-function M.classify_pending_swap(entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive)
+-- For a top-up trip (entry.is_top_up == true), completion requires its own shell in the loader
+-- (own_shell_in_loader) and early satisfaction requires every slot to hold a usable shell of the choice
+-- (loader_full_of_wanted); loader_has_wanted alone does not end a top-up.
+function M.classify_pending_swap(
+    entry, now, loader_has_wanted, obj_completed, obj_abandoned, is_attached, bot_alive,
+    own_shell_in_loader, loader_full_of_wanted
+)
     if entry == nil then
         return "none"
+    end
+    if entry.is_top_up == true then
+        if obj_completed == true then
+            if own_shell_in_loader == true then
+                return "completed"
+            end
+            if loader_full_of_wanted == true then
+                return "externally_satisfied"
+            end
+            return "completed_lost"
+        end
+        if own_shell_in_loader == true then
+            return "completed"
+        end
+        if loader_full_of_wanted == true then
+            return "externally_satisfied"
+        end
+        if bot_alive == false then
+            return "interrupted"
+        end
+        if obj_abandoned == true then
+            return "abandoned"
+        end
+        if is_attached == false then
+            return "interrupted"
+        end
+        if (now - entry.started_at) >= M.SWAP_TIMEOUT then
+            return "timeout"
+        end
+        return "pending"
     end
     if obj_completed == true then
         if loader_has_wanted == true then
@@ -834,6 +1013,19 @@ function M.parse_command(tokens)
             return { cmd = "error", message = "invalid turret index: " .. cleaned[2] }
         end
         return { cmd = "clear", index = index, all = false }
+    elseif sub == "mode" then
+        if count ~= 3 then
+            return { cmd = "error", message = "usage: turretammo mode <index> <fill|one>" }
+        end
+        local index = parse_positive_int(cleaned[2])
+        if index == nil then
+            return { cmd = "error", message = "invalid turret index: " .. cleaned[2] }
+        end
+        local mode = M.normalize_load_mode(cleaned[3])
+        if mode == nil then
+            return { cmd = "error", message = "invalid load mode: " .. cleaned[3] .. " (use fill or one)" }
+        end
+        return { cmd = "mode", index = index, mode = mode }
     elseif sub == "send" then
         if count < 3 then
             return { cmd = "error", message = "usage: turretammo send <bot name> <turret index>" }
@@ -936,8 +1128,9 @@ function M.format_list_entry(entry)
     if entry.loader_name == nil then
         loader_text = "none"
     elseif is_refill then
+        local mode_label = entry.load_mode == M.LOAD_MODE_ONE and "Load one" or "Fill"
         loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity)
-            .. ", choice is swapped in as the next shot)"
+            .. ", mode: " .. mode_label .. ")"
     elseif type(entry.capacity) == "number" and entry.capacity > 1 then
         loader_text = entry.loader_name .. " (cap " .. tostring(entry.capacity) .. ", multi-slot: not yet)"
     else

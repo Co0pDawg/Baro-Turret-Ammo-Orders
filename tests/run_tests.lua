@@ -280,12 +280,15 @@ mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
     { { identifier = "railgunshell", condition = 100 } }, "refill")
 eq("refill: other shells in the loader still trigger fetch", tostring(mismatched) .. " " .. reason, "true mismatch")
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
-    { { identifier = "nuclearshell", condition = 100 }, { identifier = "railgunshell", condition = 100 } }, "refill")
-eq("refill: pick already in loader needs no fetch", tostring(mismatched) .. " " .. reason, "false already_loaded")
-mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
-    { { identifier = "railgunshell", condition = 100 }, { identifier = "nuclearshell", condition = 100 } }, "refill")
-eq("refill: pick behind another shell needs no fetch (reordered in place)", tostring(mismatched) .. " " .. reason,
+    { { identifier = "nuclearshell", condition = 100 }, { identifier = "railgunshell", condition = 100 } },
+    "refill", "one")
+eq("refill (Load one): pick already in loader needs no fetch", tostring(mismatched) .. " " .. reason,
     "false already_loaded")
+mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6,
+    { { identifier = "railgunshell", condition = 100 }, { identifier = "nuclearshell", condition = 100 } },
+    "refill", "one")
+eq("refill (Load one): pick behind another shell needs no fetch (reordered in place)",
+    tostring(mismatched) .. " " .. reason, "false already_loaded")
 mismatched, reason = logic.is_loader_mismatched("nuclearshell", 6, {}, "refill")
 eq("refill: an empty loader takes the choice", tostring(mismatched) .. " " .. reason, "true mismatch")
 mismatched = logic.is_loader_mismatched("nuclearshell", 6,
@@ -350,8 +353,8 @@ eq("R4: refill with other shells and a candidate: swap at once",
     tostring(need) .. " " .. need_reason, "true needs_swap")
 need, need_reason = logic.is_swap_needed("nuclearshell", 6,
     { { identifier = "railgunshell", condition = 100 }, { identifier = "nuclearshell", condition = 100 } },
-    box_desc("nuclearshell", 100), "refill")
-eq("R2/R4: refill already holding pick shell: no swap",
+    box_desc("nuclearshell", 100), "refill", "one")
+eq("R2/R4 (Load one): refill already holding pick shell: no swap",
     tostring(need) .. " " .. need_reason, "false already_loaded")
 need, need_reason = logic.is_swap_needed("nuclearshell", 6, {}, box_desc("nuclearshell", 100), "refill")
 eq("R4: refill with an empty loader and a candidate: swap", tostring(need) .. " " .. need_reason, "true needs_swap")
@@ -692,7 +695,7 @@ local refill_line = logic.format_list_entry({
     aboard_text = "nuclearshell x 2",
 })
 eq("R9: refill list entry", refill_line,
-    "[5] Railgun | loader: Railgun Loader (cap 6, choice is swapped in as the next shot) | "
+    "[5] Railgun | loader: Railgun Loader (cap 6, mode: Fill) | "
     .. "loaded: railgunshell x2, nuclearshell x1 | wanted: nuclearshell | aboard: nuclearshell x 2")
 check("S1: refill list entry is not marked multi-slot", string.find(refill_line, "multi-slot", 1, true) == nil)
 eq("S1: an empty refill loader lists as empty",
@@ -1250,8 +1253,10 @@ local function setup_stubs(opts)
         end,
         MakeFieldAccessible = function(desc, member)
             -- As LuaCs does (FindFieldRecursively looks with BindingFlags.NonPublic): public and unknown fields throw.
-            -- The only non-public field the mod unlocks is AIObjectiveLoadItem.targetItem.
-            if member ~= "targetItem" or opts.fail_load_item == "field" then
+            -- The only non-public fields the mod unlocks are AIObjectiveLoadItem.targetItem and Turret.currentTarget.
+            if (member ~= "targetItem" and member ~= "currentTarget")
+                or (member == "targetItem" and opts.fail_load_item == "field")
+                or (member == "currentTarget" and opts.fail_turret_target == true) then
                 error("tried to make field '" .. tostring(member) .. "' accessible, but the field doesn't exist.")
             end
             if type(desc) == "table" then
@@ -1329,7 +1334,7 @@ local other_sub = {
 
 setup_stubs({ client = true, is_multiplayer = false, main_sub = main_sub })
 load_autorun()
-eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.5.1)")
+eq("SP load line", table.concat(printed, "|"), "[TurretAmmoOrders] loaded (v0.6.0)")
 eq("AIObjectiveMoveItem registered", registered_types["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveMoveItem static created", created_statics["Barotrauma.AIObjectiveMoveItem"], true)
 eq("AIObjectiveManager registered", registered_types["Barotrauma.AIObjectiveManager"], true)
@@ -1529,8 +1534,8 @@ check("list [1] shows coilgun loaded and aboard counts (excluding loader & other
     table.concat(lines, "\n"))
 check("list [1] excludes box inside loader (4 non-loader physicorium boxes aboard on sub)",
     has_line(lines, "physicoriumammobox x 4"), lines[1])
-check("list [5] says the railgun loader swaps the choice in as the next shot and lists its shells",
-    has_line(lines, "[5] Railgun | loader: Railgun Loader (cap 6, choice is swapped in as the next shot) "
+check("list [5] says the railgun loader mode and lists its shells",
+    has_line(lines, "[5] Railgun | loader: Railgun Loader (cap 6, mode: Fill) "
         .. "| loaded: railgunshell x1"), lines[5])
 check("list [7] shows hardpoint with loader: none",
     has_line(lines, "[7] Hardpoint | loader: none | loaded: empty | wanted: none | aboard: none"), lines[7])
@@ -1681,8 +1686,8 @@ eq("pulse laser picked EMP box", constructed_moves[4].box, laser_emp_box)
 -- Railgun (capacity 6, refill loader): set writes the R1 tag and says the choice is swapped in as the next shot;
 -- when the loader holds other shells and a spare of the pick is aboard, CrewAIOperate fetches one at once (R4).
 lines = run_cmd({ "set", "5", "nuclearshell" })
-check("railgun set says choice is swapped in as the next shot",
-    has_line(lines, "set [5] Railgun -> nuclearshell (choice is swapped in as the next shot)"),
+check("railgun set says mode: Fill",
+    has_line(lines, "set [5] Railgun -> nuclearshell (mode: Fill)"),
     table.concat(lines, "|"))
 local rail_op = make_operate_objective(gunner)
 local rail_pt = { character = gunner.clone(9005), objective = rail_op, PreventExecution = false }
@@ -4261,6 +4266,7 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("R8: Send IS offered while loader holds other shells without pick", refill_row.show_send, true)
 
     local mixed_row = panel_model.build_row(refill_entry({
+        load_mode = "one",
         contained = {
             { identifier = "railgunshell", name = "Railgun Shell", condition = 100, condition_pct = 100 },
             { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100, condition_pct = 100 },
@@ -4270,7 +4276,7 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
     eq("R9: mixed loader keeps per-type count without next-reload suffix", mixed_row.tiles[1].tooltip,
         "Nuclear Railgun Shell\n2 in the loader\nClick again to clear")
     eq("R9: ... and then its tile is loaded", mixed_row.tiles[1].is_loaded, true)
-    eq("R8: Send is NOT offered when loader already holds a usable pick shell", mixed_row.show_send, false)
+    eq("R8 (Load one): Send is NOT offered when loader already holds a usable pick shell", mixed_row.show_send, false)
     eq("R1/R9: pick behind another shell is NOT Ready yet",
         mixed_row.status_text .. " | " .. mixed_row.status_color, "Moving to the front: Nuclear Railgun Shell | orange")
 
@@ -4281,13 +4287,15 @@ eq("panel_model module leaks no globals", new_globals(globals_before_panel_model
         refill_entry({ aboard = { { identifier = "railgunshell", name = "Railgun Shell", count = 3 } } }), bob_list)
     eq("R9: a choice with none aboard still has its tile, dimmed and at x0",
         no_spare_row.tiles[1].count_text .. tostring(no_spare_row.tiles[1].is_dimmed), "x0true")
-    eq("R1/R9: next shell is usable pick with none left aboard -> Ready",
+    eq("R1/R9 (Load one): next shell is usable pick with none left aboard -> Ready",
         status_of(refill_entry({
+            load_mode = "one",
             aboard = {},
             contained = { { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 } },
         })), "Ready: Nuclear Railgun Shell | green")
-    eq("R1/R9: next shell is usable pick with more aboard -> Ready",
+    eq("R1/R9 (Load one): next shell is usable pick with more aboard -> Ready",
         status_of(refill_entry({
+            load_mode = "one",
             contained = {
                 { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100 },
                 { identifier = "railgunshell", name = "Railgun Shell", condition = 100 },
@@ -4497,7 +4505,7 @@ end)()
     load_autorun()
 
     check("U6: SP exposes TurretAmmoOrders table", type(TurretAmmoOrders) == "table")
-    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.5.1")
+    eq("U6: TurretAmmoOrders.version", TurretAmmoOrders.version, "0.6.0")
 
     -- list_data: same turret order, real prefab display names, manned detection, living player bots only.
     local ok_ld, ld = TurretAmmoOrders.list_data()
@@ -6257,6 +6265,94 @@ end
     drawn(hook_adds["think/turretammo.panel.think"])()
     setting_hit = false
     eq("Q12: second panel load opens exactly one frame", #screen_frame_children, 1)
+
+    -- Railgun mode button in panel GUI: Coilgun has none, Railguns toggle Fill <-> Load one in place with 0 GetItems,
+    -- and header "Change: all of this type" updates every Railgun row in place.
+    do
+        local m_bot = make_bot("Mina", true, true)
+        local m_coil_box = make_ammo_box(951, "coilgunammobox", 100, main_sub, 10, 0)
+        local m_coil_loader = make_loader(
+            952, "Coilgun Loader", "coilgunloader",
+            { "coilgunequipment", "coilgunammosource", "turretammosource" },
+            1, "coilgunammo", main_sub, 10, 0, { m_coil_box }
+        )
+        local m_coil_turret = make_turret(
+            953, "Coilgun", "coilgun", { "turret", "smallturret" }, main_sub, { m_coil_loader }
+        )
+        local m_sh1 = make_ammo_box(954, "nuclearshell", 100, main_sub, 20, 0)
+        local m_sh2 = make_ammo_box(955, "nuclearshell", 100, main_sub, 22, 0)
+        local m_rg1_loader = make_loader(
+            956, "Railgun Loader", "railgunloadersmall",
+            { "railgunequipment", "railgunammosource", "turretammosource" },
+            6, "railgunammo", main_sub, 20, 0, { m_sh1 }
+        )
+        local m_rg1_turret = make_turret(
+            957, "Railgun", "railgun", { "turret", "largeturret" }, main_sub, { m_rg1_loader }
+        )
+        local m_rg2_loader = make_loader(
+            958, "Railgun Loader", "railgunloadersmall",
+            { "railgunequipment", "railgunammosource", "turretammosource" },
+            6, "railgunammo", main_sub, 24, 0, {}
+        )
+        local m_rg2_turret = make_turret(
+            959, "Railgun", "railgun", { "turret", "largeturret" }, main_sub, { m_rg2_loader }
+        )
+        main_sub_items = {
+            m_coil_turret, m_coil_loader, m_coil_box,
+            m_rg1_turret, m_rg1_loader, m_sh1, m_sh2,
+            m_rg2_turret, m_rg2_loader,
+        }
+        setup_panel_stubs({ client = true, is_multiplayer = false, main_sub = main_sub, characters = { m_bot } })
+        load_autorun()
+        load_panel()
+        TurretAmmoOrders.set(2, "nuclearshell")
+        setting_hit = true
+        drawn(hook_adds["think/turretammo.panel.think"])()
+        setting_hit = false
+        for _ = 1, 6 do
+            clock = clock + 0.05
+            hook_adds["think/turretammo.think"]()
+            hook_adds["think/turretammo.panel.think"]()
+        end
+        local fill_btns = find_buttons("Mode: Fill")
+        eq("panel mode: 2 Railgun rows have Mode: Fill (Coilgun has none)", #fill_btns, 2)
+        check("panel mode: button tooltip explains Fill and Load one",
+            type(fill_btns[1].ToolTip) == "string"
+                and string.find(fill_btns[1].ToolTip, "Fill", 1, true) ~= nil
+                and string.find(fill_btns[1].ToolTip, "Load one", 1, true) ~= nil)
+        local scans = 0
+        local real_get = main_sub.GetItems
+        main_sub.GetItems = function(...) scans = scans + 1; return real_get(...) end
+        -- Single-turret click toggles Railgun 1 to Load one in place with 0 GetItems.
+        fill_btns[1].OnClicked()
+        eq("panel mode: single click did 0 GetItems", scans, 0)
+        eq("panel mode: Railgun 1 updated in place to Mode: Load one", #find_buttons("Mode: Load one"), 1)
+        eq("panel mode: Railgun 2 stayed Mode: Fill", #find_buttons("Mode: Fill"), 1)
+        eq("panel mode: Railgun 1 tag set, Railgun 2 untouched",
+            tostring(m_rg1_turret.HasTag("ammoload:one")) .. tostring(m_rg2_turret.HasTag("ammoload:one")),
+            "truefalse")
+        -- Switch header scope to "Change: all of this type" and click Railgun 1 -> sets BOTH Railguns to Fill.
+        local scope_btns = find_buttons("Change: this turret")
+        eq("panel mode: scope button found", #scope_btns, 1)
+        scope_btns[1].OnClicked()
+        eq("panel mode: scope switched to all of this type", #find_buttons("Change: all of this type"), 1)
+        find_buttons("Mode: Load one")[1].OnClicked()
+        eq("panel mode: type-mode click did 0 GetItems", scans, 0)
+        eq("panel mode: both Railgun rows updated in place to Mode: Fill", #find_buttons("Mode: Fill"), 2)
+        eq("panel mode: ammoload:one cleared on both Railguns",
+            tostring(m_rg1_turret.HasTag("ammoload:one")) .. tostring(m_rg2_turret.HasTag("ammoload:one")),
+            "falsefalse")
+        -- Click again in type-mode -> both Railguns become Load one (clicked row now, peer on next think, 0 GetItems).
+        find_buttons("Mode: Fill")[1].OnClicked()
+        hook_adds["think/turretammo.panel.think"]()
+        eq("panel mode: second type-mode click did 0 GetItems", scans, 0)
+        eq("panel mode: second type-mode click sets both to Mode: Load one", #find_buttons("Mode: Load one"), 2)
+        eq("panel mode: ammoload:one set on both Railguns",
+            tostring(m_rg1_turret.HasTag("ammoload:one")) .. tostring(m_rg2_turret.HasTag("ammoload:one")),
+            "truetrue")
+        main_sub.GetItems = real_get
+        hook_adds["stop/turretammo.panel.stop"]()
+    end
 end)()
 
 -- Part 6: Slice 3a flicker fix (rules F1-F7, 3,000-item / 15-turret sub) ----------------------
@@ -11524,11 +11620,11 @@ end)()
     run_cmd({ "set", "1", "nuclearshell" })
     got = run_cmd({ "list" })
     eq("R9: spare shells do not count the ones in either loader", #got, 2)
-    check("R9: ... first railgun", has_line(got, "[1] Railgun A | loader: Railgun A Loader (cap 6, choice is swapped "
-        .. "in as the next shot) | loaded: empty | wanted: nuclearshell | aboard: nuclearshell x 1"),
+    check("R9: ... first railgun", has_line(got, "[1] Railgun A | loader: Railgun A Loader (cap 6, mode: Fill)"
+        .. " | loaded: empty | wanted: nuclearshell | aboard: nuclearshell x 1"),
         table.concat(got, "\n"))
-    check("R9: ... second railgun", has_line(got, "[2] Railgun B | loader: Railgun B Loader (cap 6, choice is swapped "
-        .. "in as the next shot) | loaded: nuclearshell x2 | wanted: none | aboard: nuclearshell x 1"),
+    check("R9: ... second railgun", has_line(got, "[2] Railgun B | loader: Railgun B Loader (cap 6, mode: Fill)"
+        .. " | loaded: nuclearshell x2 | wanted: none | aboard: nuclearshell x 1"),
         table.concat(got, "\n"))
     op = operate()
     crew(gun_a, op)
@@ -11562,6 +11658,7 @@ end)()
     gun = new_gun("Railgun", { last_shell })
     nuke_a = shell("nuclearshell", cabinet)
     items = { gun.turret, gun.loader, last_shell, cabinet, nuke_a }
+    run_cmd({ "mode", "1", "one" })
     run_cmd({ "set", "1", "nuclearshell" })
     got = run_cmd({ "send", "Bob", "Loader", "1" })
     check("R8: Send is accepted while loader holds other shells",
@@ -14071,6 +14168,7 @@ end)()
     local nk_spare = make_box("nuclearshell", 100, { container = cab })
     rg = make_rail("Railgun", { nk_slot0 })
     items = { rg.turret, rg.loader, nk_slot0, cab, nk_spare }
+    run_cmd({ "mode", "1", "one" })
     run_cmd({ "set", "1", "nuclearshell" })
     do_think(10)
     -- Make ContainedItems throw while Inventory.GetItemAt(0) still returns nk_slot0 (as in real Barotrauma)!
@@ -14326,6 +14424,4419 @@ end)()
     eq("F16: watch armed by searching catches loader running dry in exact frame",
         tostring(n) .. tostring(first), "1false")
     round_end_cb()
+end)()
+
+-- Railgun Fill (default) and Load one mode (v0.6.0) -------------------------------------------
+;(function()
+    -- 1. Pure logic: mode tags, commands, top-up decisions, top-up waits, poll rules.
+    eq("load mode: normalize", tostring(logic.normalize_load_mode(" FILL ")) .. " "
+        .. tostring(logic.normalize_load_mode("One")) .. " " .. tostring(logic.normalize_load_mode("two")),
+        "fill one nil")
+    eq("load mode: default without tag is fill", logic.get_load_mode_from_tags("turret,ammowant:nuclearshell"), "fill")
+    eq("load mode: ammoload:one tag", logic.get_load_mode_from_tags("turret,ammoload:one"), "one")
+    local t_one, r_one, a_one = logic.replace_load_mode_in_tags({ "turret", "ammowant:nuclearshell" }, "one")
+    eq("load mode: setting one adds ammoload:one and keeps ammowant",
+        table.concat(t_one, ",") .. "|" .. #r_one .. "|" .. tostring(a_one),
+        "turret,ammowant:nuclearshell,ammoload:one|0|ammoload:one")
+    local t_keep = logic.replace_wanted_in_tags(t_one, "railguncanistershell")
+    eq("load mode: changing wanted keeps ammoload:one",
+        logic.get_load_mode_from_tags(t_keep) .. " " .. logic.get_wanted_from_tags(t_keep),
+        "one railguncanistershell")
+    local t_clr = logic.replace_wanted_in_tags(t_keep, nil)
+    eq("load mode: clearing wanted keeps ammoload:one",
+        logic.get_load_mode_from_tags(t_clr) .. " " .. tostring(logic.get_wanted_from_tags(t_clr)),
+        "one nil")
+    local t_fill, r_fill, a_fill = logic.replace_load_mode_in_tags(t_one, "fill")
+    eq("load mode: setting fill writes no tag and removes ammoload:one",
+        table.concat(t_fill, ",") .. "|" .. table.concat(r_fill, ",") .. "|" .. tostring(a_fill),
+        "turret,ammowant:nuclearshell|ammoload:one|nil")
+
+    local p_mode = logic.parse_command({ "mode", "5", "ONE" })
+    eq("parse_command mode one", p_mode.cmd .. ":" .. tostring(p_mode.index) .. ":" .. tostring(p_mode.mode),
+        "mode:5:one")
+    local p_mode_f = logic.parse_command({ "mode", "2", "fill" })
+    eq("parse_command mode fill", p_mode_f.cmd .. ":" .. tostring(p_mode_f.index) .. ":" .. tostring(p_mode_f.mode),
+        "mode:2:fill")
+    eq("parse_command mode bad mode -> error", logic.parse_command({ "mode", "1", "bogus" }).cmd, "error")
+    eq("parse_command mode bad index -> error", logic.parse_command({ "mode", "0", "fill" }).cmd, "error")
+    eq("parse_command mode missing arg -> error", logic.parse_command({ "mode", "1" }).cmd, "error")
+
+    -- Fill vs Load one on both cap 6 (railgunloadersmall) and cap 5 (railgunloader).
+    local one_nuke = {
+        { identifier = "nuclearshell", condition = 100 },
+        { identifier = "railgunshell", condition = 100 },
+    }
+    local five_nukes = {}
+    local six_nukes = {}
+    for i = 1, 5 do five_nukes[i] = { identifier = "nuclearshell", condition = 100 } end
+    for i = 1, 6 do six_nukes[i] = { identifier = "nuclearshell", condition = 100 } end
+    local mm, mr = logic.is_loader_mismatched("nuclearshell", 6, one_nuke, "refill")
+    eq("Fill default: 1/6 needs top_up", tostring(mm) .. " " .. mr, "true top_up")
+    mm, mr = logic.is_loader_mismatched("nuclearshell", 6, five_nukes, "refill", "fill")
+    eq("Fill cap 6: 5/6 still needs top_up", tostring(mm) .. " " .. mr, "true top_up")
+    mm, mr = logic.is_loader_mismatched("nuclearshell", 6, six_nukes, "refill", "fill")
+    eq("Fill cap 6: 6/6 is already_loaded", tostring(mm) .. " " .. mr, "false already_loaded")
+    mm, mr = logic.is_loader_mismatched("nuclearshell", 5, five_nukes, "refill", "fill")
+    eq("Fill cap 5 (railgunloader): 5/5 is already_loaded", tostring(mm) .. " " .. mr, "false already_loaded")
+    mm, mr = logic.is_swap_needed("nuclearshell", 6, one_nuke, { id = 1 }, "refill", "fill")
+    eq("Fill is_swap_needed: needs_top_up", tostring(mm) .. " " .. mr, "true needs_top_up")
+    mm, mr = logic.is_swap_needed("nuclearshell", 6, one_nuke, nil, "refill", "fill")
+    eq("Fill is_swap_needed without spare: no_candidate", tostring(mm) .. " " .. mr, "false no_candidate")
+
+    -- Poll rules for top-ups.
+    local tst = logic.new_state()
+    logic.start_pending_swap(tst, 50, 10.0, {
+        wanted = "nuclearshell", bot_name = "Bob", turret_name = "Railgun",
+        box_id = 701, is_refill = true, is_top_up = true,
+    })
+    local te = tst.pending[50]
+    eq("B6: loader_has_wanted alone does NOT end top-up",
+        logic.classify_pending_swap(te, 12.0, true, false, false, true, true, false, false), "pending")
+    eq("B6: own shell in loader completes top-up",
+        logic.classify_pending_swap(te, 12.0, true, true, false, true, true, true, false), "completed")
+    eq("B6: full loader satisfies top-up early",
+        logic.classify_pending_swap(te, 12.0, true, false, false, true, true, false, true), "externally_satisfied")
+    eq("B6: completed without own shell and not full -> completed_lost",
+        logic.classify_pending_swap(te, 12.0, true, true, false, true, true, false, false), "completed_lost")
+    eq("B7: abandoned top-up classified as abandoned",
+        logic.classify_pending_swap(te, 15.0, true, false, true, true, true, false, false), "abandoned")
+    logic.set_topup_wait(tst, 50, 15.0, logic.TOPUP_WAIT_SECONDS)
+    eq("B7: topup_wait active before 30 s", logic.is_topup_waiting(tst, 50, 44.9), true)
+    eq("B7: topup_wait expires at 30 s", logic.is_topup_waiting(tst, 50, 45.0), false)
+    eq("B7: topup_wait does NOT set turret backoff", logic.is_backed_off(tst, 50, 16.0), false)
+
+    eq("format_list_entry Load one", logic.format_list_entry({
+        index = 5, turret_name = "Railgun", loader_name = "Railgun Loader", capacity = 6,
+        loader_mode = "refill", load_mode = "one", contained = {}, wanted = "nuclearshell", aboard_text = "none",
+    }), "[5] Railgun | loader: Railgun Loader (cap 6, mode: Load one) | loaded: empty | wanted: nuclearshell"
+        .. " | aboard: none")
+
+    -- 2. Pure panel_model tests for Fill vs Load one.
+    local pm = require("TurretAmmoOrders.panel_model")
+    local function mk_rail_entry(overrides)
+        local e = {
+            index = 5, turret_id = 500, turret_name = "Railgun",
+            loader_name = "Railgun Loader", capacity = 6, loader_mode = "refill", load_mode = "fill",
+            contained = {
+                { identifier = "nuclearshell", name = "Nuclear Railgun Shell", condition = 100, condition_pct = 100 },
+                { identifier = "railgunshell", name = "Railgun Shell", condition = 100, condition_pct = 100 },
+            },
+            wanted = "nuclearshell", wanted_name = "Nuclear Railgun Shell",
+            aboard = { { identifier = "nuclearshell", name = "Nuclear Railgun Shell", count = 4 } },
+            manned_by = { kind = "unmanned" },
+        }
+        for k, v in pairs(overrides or {}) do e[k] = v end
+        return e
+    end
+    local bots_one = { { id = 1, name = "Bob", label = "Bob" } }
+    local r_part = pm.build_row(mk_rail_entry(), bots_one)
+    eq("E1: Fill part-full Ready shows (n/cap)", r_part.status_text .. "|" .. r_part.status_color,
+        "Ready: Nuclear Railgun Shell (1/6)|green")
+    eq("D1: Fill part-full offers Send", tostring(r_part.show_send) .. tostring(r_part.send_enabled), "truetrue")
+    eq("A4: refill row has Mode: Fill button", r_part.show_mode_btn and r_part.mode_btn_text, "Mode: Fill")
+    check("A4: mode button tooltip explains Fill and Load one",
+        type(r_part.mode_btn_tooltip) == "string"
+            and string.find(r_part.mode_btn_tooltip, "Fill", 1, true) ~= nil
+            and string.find(r_part.mode_btn_tooltip, "Load one", 1, true) ~= nil)
+    local r_cap5 = pm.build_row(mk_rail_entry({ capacity = 5 }), bots_one)
+    eq("E1: Fill cap 5 shows (1/5)", r_cap5.status_text, "Ready: Nuclear Railgun Shell (1/5)")
+    local r_full = pm.build_row(mk_rail_entry({ contained = six_nukes }), bots_one)
+    eq("E1: Fill full Ready omits (n/cap)", r_full.status_text .. "|" .. r_full.status_color,
+        "Ready: Nuclear Railgun Shell|green")
+    eq("D1: Fill full does not offer Send", r_full.show_send, false)
+    local r_job = pm.build_row(mk_rail_entry({ send_job_bot = "Bob", aboard = {} }), bots_one)
+    eq("D4: Send job shows is filling (n/cap) orange even between trips",
+        r_job.status_text .. "|" .. r_job.status_color, "Bob is filling Nuclear Railgun Shell (1/6)|orange")
+    eq("D4: Send stays shown and disabled while job runs",
+        tostring(r_job.show_send) .. tostring(r_job.send_enabled), "truefalse")
+    local r_topup = pm.build_row(mk_rail_entry({
+        manned_by = { kind = "bot", name = "Artie" }, pending_bot = "Artie", pending_is_top_up = true,
+    }), bots_one)
+    eq("E1: gunner top-up shows is filling (n/cap) orange",
+        r_topup.status_text .. "|" .. r_topup.status_color, "Artie is filling Nuclear Railgun Shell (1/6)|orange")
+    local r_first = pm.build_row(mk_rail_entry({
+        manned_by = { kind = "bot", name = "Artie" }, pending_bot = "Artie", pending_is_top_up = false,
+        contained = { { identifier = "railgunshell", name = "Railgun Shell", condition = 100 } },
+    }), bots_one)
+    eq("E1: gunner first trip still shows is swapping to",
+        r_first.status_text .. "|" .. r_first.status_color, "Artie is swapping to Nuclear Railgun Shell|orange")
+    local row_one = pm.build_row(mk_rail_entry({ load_mode = "one" }), bots_one)
+    eq("A4: Load one button text", row_one.mode_btn_text, "Mode: Load one")
+    eq("A4: non-refill single-slot row has no mode button",
+        pm.build_row({
+            index = 1, turret_id = 100, turret_name = "Coilgun", loader_name = "Coilgun Loader",
+            capacity = 1, loader_mode = "single", contained = {}, aboard = {}, manned_by = { kind = "unmanned" },
+        }, bots_one).show_mode_btn, false)
+
+    -- 3. Realistic game-behaving integration harness (MoveItem + Inventory + Drop + StoreItem).
+    local next_id = 50000
+    local function nid()
+        next_id = next_id + 1
+        return next_id
+    end
+
+    local function make_realistic_env(env_opts)
+        env_opts = env_opts or {}
+        local items = {}
+        local sub = { ID = 777, GetItems = function() return items end }
+        local spoken = {}
+        local store_item_calls = {}
+        local dropped_with_dropper = 0
+        local drop_fail_mode = false
+
+        local function make_sim_bot(name)
+            local b = make_bot(name, true, true)
+            b._held = {}
+            b._standing_order = false
+            b.Submarine = sub
+            b.Inventory = { Owner = b }
+            b.HasItem = function(it) return b._held[it] == true end
+            b.Speak = function(_, msg) spoken[#spoken + 1] = tostring(msg) end
+            b.AIController.StoreItem = function(it)
+                -- Cleanup objectives cap at priority 59; bots with a standing order (60-70) never run them.
+                store_item_calls[#store_item_calls + 1] = {
+                    bot = b, item = it, ran = b._standing_order ~= true,
+                }
+            end
+            return b
+        end
+
+        local gunner_b = make_sim_bot("Gina Gunner")
+        local helper_b = make_sim_bot("Hank Helper")
+        local extra_b = make_sim_bot("Ivan Idle")
+
+        local function make_sim_container(name, prefab_id, tags, cap, accept_tag, cx, cy)
+            local item, cont = make_loader(nid(), name, prefab_id, tags, cap, accept_tag, sub, cx or 50, cy or 0, {})
+            cont.Inventory.CanBePut = function(it)
+                if not cont.CanBeContained(it) then
+                    return false
+                end
+                for s = 0, cap - 1 do
+                    if cont.Inventory.GetItemAt(s) == nil then
+                        return true
+                    end
+                end
+                return false
+            end
+            return item, cont
+        end
+
+        local function make_sim_shell(pid, cond, container_item)
+            local sh = make_ammo_box(nid(), pid, cond or 100, sub, 50, 0, { condition_pct = cond or 100 })
+            sh.IsOwnedBy = function(ch)
+                return ch ~= nil and ch._held ~= nil and ch._held[sh] == true
+            end
+            sh.Drop = function(dropper)
+                if drop_fail_mode then
+                    return
+                end
+                if dropper ~= nil then
+                    dropped_with_dropper = dropped_with_dropper + 1
+                end
+                local prev_inv = sh.ParentInventory
+                if prev_inv ~= nil and prev_inv._remove_item ~= nil then
+                    prev_inv._remove_item(sh)
+                end
+                if dropper ~= nil and dropper._held ~= nil then
+                    sh.Container = nil
+                    sh.ParentInventory = dropper.Inventory
+                    dropper._held[sh] = true
+                else
+                    if prev_inv ~= nil and prev_inv.Owner ~= nil and prev_inv.Owner._held ~= nil then
+                        prev_inv.Owner._held[sh] = nil
+                    end
+                    sh.Container = nil
+                    sh.ParentInventory = nil
+                end
+            end
+            if container_item ~= nil then
+                local c = container_item.GetComponentString("ItemContainer")
+                for s = 0, c.Capacity - 1 do
+                    if c.Inventory.GetItemAt(s) == nil then
+                        c.Inventory._set_slot(s, sh)
+                        break
+                    end
+                end
+            end
+            return sh
+        end
+
+        local function make_sim_railgun(name, cap, loaded_shells)
+            local pref = cap == 5 and "railgunloader" or "railgunloadersmall"
+            local l_item, l_cont = make_sim_container(
+                name .. " Loader", pref,
+                { "railgunequipment", "railgunammosource", "turretammosource", "railgunammoloader" },
+                cap or 6, "railgunammo"
+            )
+            for idx, sh in ipairs(loaded_shells or {}) do
+                l_cont.Inventory._set_slot(idx - 1, sh)
+            end
+            local t_item, t_comp = make_turret(
+                nid(), name, "railgun", { "turret", "slowturret", "largeturret" }, sub, { l_item }
+            )
+            t_comp.currentTarget = nil
+            return { turret = t_item, comp = t_comp, loader = l_item, container = l_cont }
+        end
+
+        setup_stubs({
+            client = true,
+            is_multiplayer = false,
+            main_sub = sub,
+            characters = { gunner_b, helper_b, extra_b },
+            fail_turret_target = env_opts.fail_turret_target,
+        })
+
+        -- Realistic AIObjectiveMoveItem stub:
+        --   - throws when a Lua function is assigned to RemoveExistingPredicate;
+        --   - step_pickup moves box into bot's hands;
+        --   - step_put inserts into lowest free slot; when full:
+        --       RemoveExistingWhenNecessary == true  -> removes LOWEST slot (slot 0), drops it, calls StoreItem;
+        --       RemoveExistingWhenNecessary == false -> refuses shell and abandons!
+        local all_moves = {}
+        local failing_target = nil
+        local real_create_static = LuaUserData.CreateStatic
+        LuaUserData.CreateStatic = function(type_name)
+            if type_name == "Barotrauma.AIObjectiveMoveItem" then
+                return {
+                    __new = function(character, box, objective_manager, source_container, target_container)
+                        if failing_target ~= nil and target_container == failing_target then
+                            error("move_item ctor boom")
+                        end
+                        local backing = {
+                            character = character,
+                            box = box,
+                            objectiveManager = objective_manager,
+                            sourceContainer = source_container,
+                            targetContainer = target_container,
+                            IsCompleted = false,
+                            Abandon = false,
+                            DropIfFails = true,
+                            Equip = false,
+                            RemoveExistingWhenNecessary = false,
+                            RemoveExistingMax = nil,
+                            StoreRemovedItems = false,
+                            Identifier = { Value = "move item" },
+                            _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                            _picked_up = false,
+                        }
+                        local move_obj = setmetatable({}, {
+                            __index = backing,
+                            __newindex = function(_, key, val)
+                                if key == "RemoveExistingPredicate" and type(val) == "function" then
+                                    error("cannot convert Lua function to System.Func`2"
+                                        .. "[Barotrauma.Item,System.Boolean]")
+                                end
+                                if key == "Abandon" and val == true and not backing.Abandon then
+                                    if backing.DropIfFails == true and character._held ~= nil
+                                        and character._held[box] == true then
+                                        character._held[box] = nil
+                                        box.Container = nil
+                                        box.ParentInventory = nil
+                                    end
+                                end
+                                backing[key] = val
+                            end,
+                        })
+                        function move_obj._step_pickup()
+                            if backing.IsCompleted or backing.Abandon then
+                                return false
+                            end
+                            local prev_inv = box.ParentInventory
+                            if prev_inv ~= nil and prev_inv._remove_item ~= nil then
+                                prev_inv._remove_item(box)
+                            end
+                            box.Container = nil
+                            box.ParentInventory = character.Inventory
+                            character._held[box] = true
+                            backing._picked_up = true
+                            return true
+                        end
+                        function move_obj._step_put()
+                            if backing.IsCompleted or backing.Abandon then
+                                return false
+                            end
+                            local inv = target_container.Inventory
+                            local cap = target_container.Capacity
+                            local free_slot = nil
+                            for s = 0, cap - 1 do
+                                if inv.GetItemAt(s) == nil then
+                                    free_slot = s
+                                    break
+                                end
+                            end
+                            if free_slot == nil then
+                                if backing.RemoveExistingWhenNecessary == true then
+                                    -- Mirror UnequipContainedItems: removes LOWEST slot (slot 0)!
+                                    local victim = inv.GetItemAt(0)
+                                    if victim ~= nil then
+                                        inv._remove_item(victim)
+                                        victim.Container = nil
+                                        victim.ParentInventory = nil
+                                        if backing.StoreRemovedItems == true and character.AIController ~= nil
+                                            and character.AIController.StoreItem ~= nil then
+                                            character.AIController.StoreItem(victim)
+                                        end
+                                        free_slot = 0
+                                    end
+                                else
+                                    -- Full and RemoveExistingWhenNecessary == false -> refuse & abandon!
+                                    character._held[box] = nil
+                                    box.Container = nil
+                                    box.ParentInventory = nil
+                                    backing.Abandon = true
+                                    return false
+                                end
+                            end
+                            character._held[box] = nil
+                            inv._set_slot(free_slot, box)
+                            backing.IsCompleted = true
+                            return true
+                        end
+                        all_moves[#all_moves + 1] = move_obj
+                        return move_obj
+                    end,
+                }
+            end
+            return real_create_static(type_name)
+        end
+
+        load_autorun()
+        local env = {
+            sub = sub,
+            items = items,
+            gunner = gunner_b,
+            helper = helper_b,
+            extra = extra_b,
+            moves = all_moves,
+            spoken = spoken,
+            store_item_calls = store_item_calls,
+            make_container = make_sim_container,
+            make_shell = make_sim_shell,
+            make_railgun = make_sim_railgun,
+            crew_cb = patches["turretammo.crewaioperate.before"].callback,
+            think_cb = hook_adds["think/turretammo.think"],
+            round_end_cb = hook_adds["roundEnd/turretammo.roundend"],
+            stop_cb = hook_adds["stop/turretammo.stop"],
+            cmd_fn = commands["turretammo"].fn,
+            get_dropped_with_dropper = function() return dropped_with_dropper end,
+            set_drop_fail = function(v) drop_fail_mode = v end,
+            fail_moves_to = function(item)
+                failing_target = item ~= nil and item.GetComponentString("ItemContainer") or nil
+            end,
+            run_cmd = function(args)
+                printed = {}
+                print = function(line) printed[#printed + 1] = tostring(line) end
+                commands["turretammo"].fn(args)
+                print = real_print
+                return printed
+            end,
+            do_think = function(n, capture)
+                local out = {}
+                if not capture then
+                    print = function(line) out[#out + 1] = tostring(line) end
+                else
+                    printed = {}
+                    print = function(line) printed[#printed + 1] = tostring(line); out[#out + 1] = tostring(line) end
+                end
+                for _ = 1, (n or 1) do
+                    hook_adds["think/turretammo.think"]()
+                end
+                print = real_print
+                return out
+            end,
+            do_crew = function(rg, op, bot)
+                local pt = { character = bot or gunner_b, objective = op, PreventExecution = false }
+                print = function(line) printed[#printed + 1] = tostring(line) end
+                local r = patches["turretammo.crewaioperate.before"].callback(rg.comp, pt)
+                print = real_print
+                return r, pt
+            end,
+        }
+        return env
+    end
+
+    -- Verify stub itself enforces RemoveExistingPredicate and RemoveExistingWhenNecessary rules.
+    do
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local old0 = env.make_shell("railgunshell", 100)
+        local old1 = env.make_shell("railgunshell", 100)
+        local rg = env.make_railgun("Railgun", 2, { old0, old1 })
+        local spare = env.make_shell("nuclearshell", 100, rack)
+        local ctor = LuaUserData.CreateStatic("Barotrauma.AIObjectiveMoveItem")
+        local m1 = ctor.__new(env.helper, spare, env.helper.AIController.ObjectiveManager, nil, rg.container)
+        local ok_pred = pcall(function() m1.RemoveExistingPredicate = function() return true end end)
+        eq("stub: assigning Lua function to RemoveExistingPredicate throws", ok_pred, false)
+        m1.RemoveExistingWhenNecessary = false
+        m1._step_pickup()
+        m1._step_put()
+        eq("stub: full + RemoveExistingWhenNecessary=false refuses and abandons",
+            tostring(m1.Abandon) .. tostring(m1.IsCompleted), "truefalse")
+        -- With RemoveExistingWhenNecessary=true, removes LOWEST slot (slot 0 = old0).
+        local m2 = ctor.__new(env.helper, spare, env.helper.AIController.ObjectiveManager, nil, rg.container)
+        m2.RemoveExistingWhenNecessary = true
+        m2._step_pickup()
+        m2._step_put()
+        eq("stub: full + RemoveExistingWhenNecessary=true removes slot 0",
+            tostring(m2.IsCompleted) .. tostring(old0.Container == nil)
+                .. tostring(rg.container.Inventory.GetItemAt(0) == spare)
+                .. tostring(rg.container.Inventory.GetItemAt(1) == old1),
+            "truetruetruetrue")
+        env.round_end_cb()
+    end
+
+    -- Helper: run one realistic gunner simulation step (complete active sub-objective in 2 frames with think between).
+    local function sim_gunner_fill(env, rg, op, max_cycles)
+        local choice_removed = false
+        local wanted_id = "nuclearshell"
+        for _ = 1, (max_cycles or 40) do
+            -- Advance 2.0 s of idle gunner checks so the 1.5 s clear window passes when no target.
+            for _ = 1, 9 do
+                if #op.SubObjectives > 0 then
+                    break
+                end
+                clock = clock + 0.25
+                env.do_crew(rg, op)
+                env.do_think(1)
+            end
+            if #op.SubObjectives == 0 then
+                break
+            end
+            local step_mv = op.SubObjectives[1]
+            step_mv._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops highest non-choice slot if full while bot holds shell
+            -- Verify no usable choice shell was ever dropped from loader!
+            for _, it in ipairs(env.items) do
+                if it.Prefab.Identifier.Value == wanted_id and it.Container == nil
+                    and it.ParentInventory == nil and it.Condition > 0 then
+                    choice_removed = true
+                end
+            end
+            step_mv._step_put()
+            table.remove(op.SubObjectives, 1)
+            clock = clock + 0.05
+            env.do_think(1) -- settles swap/store!
+        end
+        return choice_removed
+    end
+
+    -- Helper: run one realistic Send simulation loop.
+    local function sim_send_fill(env, max_steps)
+        local choice_removed = false
+        local wanted_id = "nuclearshell"
+        local last_idx = 0
+        for _ = 1, (max_steps or 40) do
+            if #env.moves == last_idx then
+                clock = clock + 0.1
+                env.do_think(2)
+                if #env.moves == last_idx then
+                    break
+                end
+            end
+            last_idx = #env.moves
+            local send_mv = env.moves[last_idx]
+            if not send_mv.IsCompleted and not send_mv.Abandon then
+                send_mv._step_pickup()
+                clock = clock + 0.05
+                env.do_think(1) -- top-up drop runs here
+                for _, it in ipairs(env.items) do
+                    if it.Prefab.Identifier.Value == wanted_id and it.Container == nil
+                        and it.ParentInventory == nil and it.Condition > 0 then
+                        choice_removed = true
+                    end
+                end
+                send_mv._step_put()
+                clock = clock + 0.05
+                env.do_think(2) -- settles and starts next store/top-up trip!
+            end
+        end
+        return choice_removed
+    end
+
+    -- Helper: advance thinks and execute active top-level MoveItem objectives on bots.
+    -- Bots with a standing order (priority 60-70) only execute moves with BasePriority > 70 (and never StoreItem).
+    local function sim_top_level_moves(env, max_ticks, step_dt)
+        local dt = step_dt or 0.5
+        local executed = 0
+        local bots_all = { env.gunner, env.helper, env.extra }
+        for _ = 1, (max_ticks or 30) do
+            clock = clock + dt
+            env.do_think(1)
+            for _, bot in ipairs(bots_all) do
+                if bot ~= nil and not bot.IsDead and not bot.Removed then
+                    local objs = bot.AIController.ObjectiveManager.Objectives
+                    for _, obj in ipairs(objs) do
+                        if obj ~= nil and obj._step_pickup ~= nil and not obj.IsCompleted and not obj.Abandon then
+                            local prio = obj.BasePriority or 0
+                            if not bot._standing_order or prio > 70 then
+                                obj._step_pickup()
+                                clock = clock + 0.05
+                                env.do_think(1)
+                                obj._step_put()
+                                executed = executed + 1
+                                clock = clock + 0.05
+                                env.do_think(1)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return executed
+    end
+
+    -- 4. Full mixed loader [old x6] -> [choice x6], for a gunner (cap 6 + callout silence + cap 5 railgunloader).
+    for _, cap in ipairs({ 6, 5 }) do
+        local env = make_realistic_env()
+        local rack = env.make_container("Railgun Shell Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, cap, "railgunammo")
+        local olds = {}
+        local spares = {}
+        for i = 1, cap do
+            olds[i] = env.make_shell("railgunshell", 100)
+            spares[i] = env.make_shell("nuclearshell", 100, rack)
+        end
+        local rg = env.make_railgun("Railgun", cap, olds)
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        for i = 1, cap do
+            env.items[#env.items + 1] = olds[i]
+            env.items[#env.items + 1] = spares[i]
+        end
+        env.do_think(10) -- initial scan
+        local op = make_operate_objective(env.gunner)
+        -- Observe initial [old x cap] for callout memory.
+        clock = clock + 1.0
+        env.do_crew(rg, op)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        local choice_removed = sim_gunner_fill(env, rg, op, 40)
+        eq("Fill gunner (cap " .. cap .. "): choice was never removed", choice_removed, false)
+        eq("Fill gunner (cap " .. cap .. "): Drop(nil) always used (never with dropper)",
+            env.get_dropped_with_dropper(), 0)
+        local loaded_nukes = 0
+        for s = 0, cap - 1 do
+            local it = rg.container.Inventory.GetItemAt(s)
+            if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then
+                loaded_nukes = loaded_nukes + 1
+            end
+        end
+        eq("Fill gunner (cap " .. cap .. "): all slots hold choice", loaded_nukes, cap)
+        local returned_olds = 0
+        for i = 1, cap do
+            if olds[i].Container == rack then
+                returned_olds = returned_olds + 1
+            end
+        end
+        eq("Fill gunner (cap " .. cap .. "): every usable old shell back in rack", returned_olds, cap)
+        -- Verify top-up moves used RemoveExistingWhenNecessary = false while first move used true!
+        eq("B1: first trip used RemoveExistingWhenNecessary=true", env.moves[1].RemoveExistingWhenNecessary, true)
+        local saw_topup_false = false
+        for idx = 2, #env.moves do
+            if env.moves[idx].targetContainer == rg.container then
+                eq("B3: top-up move #" .. idx .. " has RemoveExistingWhenNecessary=false",
+                    env.moves[idx].RemoveExistingWhenNecessary, false)
+                saw_topup_false = true
+            end
+        end
+        eq("B3: saw top-up moves", saw_topup_false, true)
+        -- Advance callout checks & fresh scans -> out-of-ammo callout must NOT fire!
+        clock = clock + 2.0
+        env.do_crew(rg, op)
+        clock = clock + 2.0
+        env.do_think(10)
+        clock = clock + 2.0
+        env.do_crew(rg, op)
+        eq("E2 (cap " .. cap .. "): no out-of-ammo callout when old shells were removed and are aboard",
+            #env.spoken, 0)
+        env.round_end_cb()
+    end
+
+    -- 5. Full mixed loader [old x6] -> [choice x6], for ONE Send (cap 6 and cap 5).
+    for _, cap in ipairs({ 6, 5 }) do
+        local env = make_realistic_env()
+        local rack = env.make_container("Railgun Shell Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, cap, "railgunammo")
+        local olds = {}
+        local spares = {}
+        for i = 1, cap do
+            olds[i] = env.make_shell("railgunshell", 100)
+            spares[i] = env.make_shell("nuclearshell", 100, rack)
+        end
+        local rg = env.make_railgun("Railgun", cap, olds)
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        for i = 1, cap do
+            env.items[#env.items + 1] = olds[i]
+            env.items[#env.items + 1] = spares[i]
+        end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        local ok_s, msg_s = TurretAmmoOrders.send(env.helper.ID, 1)
+        eq("Fill Send (cap " .. cap .. "): started", ok_s, true)
+        check("Fill Send (cap " .. cap .. "): reply", string.find(msg_s, "sent Hank Helper", 1, true) ~= nil)
+        -- While job is running, a second Send to the same turret is refused.
+        local ok_dup, msg_dup = TurretAmmoOrders.send(env.extra.ID, 1)
+        eq("D3: second Send to same turret refused", ok_dup, false)
+        check("D3: refusal has clear message", type(msg_dup) == "string" and #msg_dup > 0)
+        local choice_removed = sim_send_fill(env, 40)
+        eq("Fill Send (cap " .. cap .. "): choice never removed", choice_removed, false)
+        local loaded_nukes = 0
+        for s = 0, cap - 1 do
+            local it = rg.container.Inventory.GetItemAt(s)
+            if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then
+                loaded_nukes = loaded_nukes + 1
+            end
+        end
+        eq("Fill Send (cap " .. cap .. "): all slots hold choice", loaded_nukes, cap)
+        local returned_olds = 0
+        for i = 1, cap do
+            if olds[i].Container == rack then
+                returned_olds = returned_olds + 1
+            end
+        end
+        eq("Fill Send (cap " .. cap .. "): every usable old shell back in rack", returned_olds, cap)
+        local _, st_data = TurretAmmoOrders.status_data()
+        local saw_finish = false
+        for _, ev in ipairs(st_data.events) do
+            if string.find(ev.message, "send finished: Railgun holds " .. cap .. " of " .. cap .. " nuclearshell",
+                1, true) ~= nil then
+                saw_finish = true
+            end
+        end
+        eq("D2 (cap " .. cap .. "): logged exact send finished line", saw_finish, true)
+        env.round_end_cb()
+    end
+
+    -- 6. Only three spares: three loaded, first, other shells stay, no more trips (gunner + Send).
+    for _, mode_kind in ipairs({ "gunner", "send" }) do
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local olds = {}
+        for i = 1, 6 do olds[i] = env.make_shell("railgunshell", 100) end
+        local spares = {}
+        for i = 1, 3 do spares[i] = env.make_shell("nuclearshell", 100, rack) end
+        local rg = env.make_railgun("Railgun", 6, olds)
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        for i = 1, 6 do env.items[#env.items + 1] = olds[i] end
+        for i = 1, 3 do env.items[#env.items + 1] = spares[i] end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        if mode_kind == "gunner" then
+            local op = make_operate_objective(env.gunner)
+            sim_gunner_fill(env, rg, op, 30)
+            local moves_done = #env.moves
+            for _ = 1, 10 do
+                clock = clock + 0.5
+                env.do_crew(rg, op)
+                env.do_think(1)
+            end
+            eq("3 spares (gunner): no more trips after 3", #env.moves, moves_done)
+        else
+            eq("3 spares (send): started", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            sim_send_fill(env, 30)
+            local moves_done = #env.moves
+            clock = clock + 2.0
+            env.do_think(5)
+            eq("3 spares (send): no more trips after 3", #env.moves, moves_done)
+        end
+        local nuke_cnt, old_cnt, rack_old_cnt = 0, 0, 0
+        for s = 0, 5 do
+            local it = rg.container.Inventory.GetItemAt(s)
+            if it ~= nil then
+                if it.Prefab.Identifier.Value == "nuclearshell" then nuke_cnt = nuke_cnt + 1
+                elseif it.Prefab.Identifier.Value == "railgunshell" then old_cnt = old_cnt + 1 end
+            end
+        end
+        for i = 1, 6 do if olds[i].Container == rack then rack_old_cnt = rack_old_cnt + 1 end end
+        eq("3 spares (" .. mode_kind .. "): 3 choice loaded, 3 old stay, 3 old back in rack",
+            nuke_cnt .. "/" .. old_cnt .. "/" .. rack_old_cnt, "3/3/3")
+        eq("3 spares (" .. mode_kind .. "): choice is first (slot 0)",
+            rg.container.Inventory.GetItemAt(0).Prefab.Identifier.Value, "nuclearshell")
+        env.round_end_cb()
+    end
+
+    -- 7. Target rules: no top-up/store with target, 1.5 s clear wait, stale field after trip / >1 s gap,
+    --    first trip ignores target, started trip is NOT called off when target appears.
+    do
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local loaded_old = env.make_shell("railgunshell", 100)
+        local n1 = env.make_shell("nuclearshell", 100, rack)
+        local n2 = env.make_shell("nuclearshell", 100, rack)
+        local rg = env.make_railgun("Railgun", 6, { loaded_old })
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        env.items[#env.items + 1] = loaded_old
+        env.items[#env.items + 1] = n1
+        env.items[#env.items + 1] = n2
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        local op = make_operate_objective(env.gunner)
+        -- Target is present, yet first trip starts immediately.
+        rg.comp.currentTarget = { _enemy = true }
+        clock = clock + 0.5
+        env.do_crew(rg, op)
+        eq("B1/C1: first trip starts even with target present", #env.moves, 1)
+        -- Complete first trip (loader now holds [n1, loaded_old]).
+        env.moves[1]._step_pickup()
+        env.moves[1]._step_put()
+        table.remove(op.SubObjectives, 1)
+        clock = clock + 0.05
+        env.do_think(1)
+        -- Target is still present: no top-up even after 3 s!
+        for _ = 1, 12 do
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+            env.do_think(1)
+        end
+        eq("C1: no top-up while target is present", #env.moves, 1)
+        -- Target disappears (nil): first check at t0, still no top-up at +1.25 s!
+        rg.comp.currentTarget = nil
+        for _ = 1, 6 do -- 0, 0.25, 0.5, 0.75, 1.0, 1.25 s
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+            env.do_think(1)
+        end
+        eq("C1: no top-up before 1.5 s clear (at 1.25 s)", #env.moves, 1)
+        -- A target reappears briefly at 1.5 s -> resets count!
+        rg.comp.currentTarget = { _enemy = true }
+        clock = clock + 0.25
+        env.do_crew(rg, op)
+        rg.comp.currentTarget = nil
+        -- Check at 0, 0.25, 0.5, then a > 1 s gap (1.2 s) -> gap resets count too!
+        for _ = 1, 3 do
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+        end
+        clock = clock + 1.2 -- gap > 1.0 s restarts the 1.5 s count!
+        env.do_crew(rg, op)
+        for _ = 1, 5 do -- +1.25 s after restart
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+        end
+        eq("C1: >1 s check gap restarted the 1.5 s count (still 0 top-up at +1.25 s)", #env.moves, 1)
+        -- One more 0.25 s -> 1.5 s reached -> top-up starts!
+        clock = clock + 0.25
+        env.do_crew(rg, op)
+        eq("C1: top-up starts at >= 1.5 s clear", #env.moves, 2)
+        -- Target appears mid-trip -> started trip is not called off.
+        rg.comp.currentTarget = { _enemy = true }
+        clock = clock + 0.5
+        env.do_think(2)
+        eq("C3: started top-up is NOT called off when target appears", env.moves[2].Abandon, false)
+        -- Complete trip 2 while stale currentTarget is nil: immediately back at gun must NOT start trip 3!
+        rg.comp.currentTarget = nil
+        local n3 = env.make_shell("nuclearshell", 100, rack)
+        env.items[#env.items + 1] = n3
+        env.moves[2]._step_pickup()
+        env.moves[2]._step_put()
+        table.remove(op.SubObjectives, 1)
+        clock = clock + 0.05
+        env.do_think(1)
+        clock = clock + 0.25
+        env.do_crew(rg, op) -- first check back with stale nil -> starts fresh 1.5 s count!
+        eq("C1: stale nil right after trip does not start another trip", #env.moves, 2)
+        env.round_end_cb()
+    end
+
+    -- 8. Field currentTarget cannot be unlocked / runtime read fails:
+    --    first trips still work, no gunner top-ups, swaps stay active, Send still fills!
+    do
+        local env = make_realistic_env({ fail_turret_target = true })
+        local _, st_data = TurretAmmoOrders.status_data()
+        eq("C2: swaps stay active when turret_target fails to register", st_data.mode, "active")
+        check("C2: turretammo status shows turret_target FAILED",
+            has_line(st_data.patches, "turret_target=FAILED:"), table.concat(st_data.patches, ","))
+        local rack = env.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local old1 = env.make_shell("railgunshell", 100)
+        local n1 = env.make_shell("nuclearshell", 100, rack)
+        local n2 = env.make_shell("nuclearshell", 100, rack)
+        local rg = env.make_railgun("Railgun", 2, { old1 })
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        env.items[#env.items + 1] = old1
+        env.items[#env.items + 1] = n1
+        env.items[#env.items + 1] = n2
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        local op = make_operate_objective(env.gunner)
+        -- First trip still works!
+        clock = clock + 0.5
+        env.do_crew(rg, op)
+        eq("C2: gunner first trip still works", #env.moves, 1)
+        env.moves[1]._step_pickup()
+        env.moves[1]._step_put()
+        table.remove(op.SubObjectives, 1)
+        clock = clock + 0.05
+        env.do_think(1)
+        -- Gunner does NOT start top-up even after 5 s with nil target!
+        for _ = 1, 20 do
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+            env.do_think(1)
+        end
+        eq("C2: gunner starts no top-up when field could not be unlocked", #env.moves, 1)
+        -- Send STILL fills!
+        eq("C2: Send still starts fill", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        sim_send_fill(env, 10)
+        eq("C2: Send filled loader to 2/2",
+            tostring(rg.container.Inventory.GetItemAt(0).Prefab.Identifier.Value) .. ","
+                .. tostring(rg.container.Inventory.GetItemAt(1).Prefab.Identifier.Value),
+            "nuclearshell,nuclearshell")
+        env.round_end_cb()
+
+        -- Runtime read failure on currentTarget:
+        local env2 = make_realistic_env()
+        local rack2 = env2.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local n_loaded = env2.make_shell("nuclearshell", 100)
+        local n_spare = env2.make_shell("nuclearshell", 100, rack2)
+        local rg2 = env2.make_railgun("Railgun", 6, { n_loaded })
+        setmetatable(rg2.comp, {
+            __index = function(_, key)
+                if key == "currentTarget" then error("target read boom") end
+                return nil
+            end,
+        })
+        rg2.comp.currentTarget = nil
+        env2.items[#env2.items + 1] = rg2.turret
+        env2.items[#env2.items + 1] = rg2.loader
+        env2.items[#env2.items + 1] = rack2
+        env2.items[#env2.items + 1] = n_loaded
+        env2.items[#env2.items + 1] = n_spare
+        env2.do_think(10)
+        env2.run_cmd({ "set", "1", "nuclearshell" })
+        local op2 = make_operate_objective(env2.gunner)
+        printed = {}
+        for _ = 1, 10 do
+            clock = clock + 0.25
+            env2.do_crew(rg2, op2)
+        end
+        local _, st2 = TurretAmmoOrders.status_data()
+        eq("C2 runtime read fail: swaps stay active", st2.mode, "active")
+        check("C2 runtime read fail: status shows turret_target=FAILED:",
+            has_line(st2.patches, "turret_target=FAILED:"), table.concat(st2.patches, ","))
+        eq("C2 runtime read fail: no top-up started", #env2.moves, 0)
+        env2.round_end_cb()
+    end
+
+    -- 9. Helper fills freed slot, drop failure, store fallbacks (broken, no container, full container,
+    --    abandoned/timeout store, forgotten shell, first trip beats store), abandoned top-up does not delay
+    --    first trip, carry_over_swap keeps top-up flags.
+    do
+        -- Helper fills freed slot:
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunammocontainer", { "railgunammocontainer" }, 6, "railgunammo")
+        local n0 = env.make_shell("nuclearshell", 100)
+        local o1 = env.make_shell("railgunshell", 100)
+        local o2 = env.make_shell("railgunshell", 100)
+        local helper_shell = env.make_shell("railgunshell", 100)
+        local n_spare = env.make_shell("nuclearshell", 100, rack)
+        local rg = env.make_railgun("Railgun", 3, { n0, o1, o2 })
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        env.items[#env.items + 1] = n0
+        env.items[#env.items + 1] = o1
+        env.items[#env.items + 1] = o2
+        env.items[#env.items + 1] = helper_shell
+        env.items[#env.items + 1] = n_spare
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        eq("B3 helper-fill: Send starts top-up", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        local hmv = env.moves[1]
+        eq("B3 helper-fill: top-up has RemoveExistingWhenNecessary=false", hmv.RemoveExistingWhenNecessary, false)
+        hmv._step_pickup()
+        clock = clock + 0.05
+        env.do_think(1) -- drops slot 2 (o2)!
+        eq("B3 helper-fill: highest non-choice slot (slot 2) freed", rg.container.Inventory.GetItemAt(2), nil)
+        eq("B3 helper-fill: o2 dropped", o2.Container, nil)
+        -- Helper immediately fills slot 2 with helper_shell before bot arrives!
+        rg.container.Inventory._set_slot(2, helper_shell)
+        clock = clock + 0.05
+        env.do_think(1) -- frees slot 2 again
+        eq("B3 helper-fill: second think freed slot 2 again", rg.container.Inventory.GetItemAt(2), nil)
+        eq("B3 helper-fill: helper_shell dropped", helper_shell.Container, nil)
+        hmv._step_put()
+        eq("B3 helper-fill: bot succeeded putting n_spare into loader", hmv.IsCompleted, true)
+        env.round_end_cb()
+
+        -- Drop failure -> rate-limited log, ends trip with top-up wait (no turret backoff, excludes box, 30 s wait).
+        local env_df = make_realistic_env()
+        local rack_df = env_df.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local dn0 = env_df.make_shell("nuclearshell", 100)
+        local do1 = env_df.make_shell("railgunshell", 100)
+        local dn_sp = env_df.make_shell("nuclearshell", 100, rack_df)
+        local rg_df = env_df.make_railgun("Railgun", 2, { dn0, do1 })
+        env_df.items[#env_df.items + 1] = rg_df.turret
+        env_df.items[#env_df.items + 1] = rg_df.loader
+        env_df.items[#env_df.items + 1] = rack_df
+        env_df.items[#env_df.items + 1] = dn0
+        env_df.items[#env_df.items + 1] = do1
+        env_df.items[#env_df.items + 1] = dn_sp
+        env_df.do_think(10)
+        env_df.run_cmd({ "set", "1", "nuclearshell" })
+        env_df.set_drop_fail(true)
+        eq("B4 drop-fail: Send starts", TurretAmmoOrders.send(env_df.helper.ID, 1), true)
+        env_df.moves[1]._step_pickup()
+        clock = clock + 0.05
+        local df_lines = env_df.do_think(1, true)
+        check("B4 drop-fail: logged error", has_line(df_lines, "could not drop shell"), table.concat(df_lines, "|"))
+        eq("B4 drop-fail: move abandoned", env_df.moves[1].Abandon, true)
+        local _, st_df = TurretAmmoOrders.status_data()
+        eq("B4/B7 drop-fail: NO turret backoff set", #st_df.backoffs, 0)
+        eq("B4 drop-fail: swaps remain active", st_df.mode, "active")
+        env_df.round_end_cb()
+
+        -- Broken shell left where it drops + full container fallback calls StoreItem once +
+        -- abandoned store trip calls StoreItem once and goes on + first trip beats store!
+        local env5 = make_realistic_env()
+        local rack_1 = env5.make_container("TinyRack", "railgunammocontainer",
+            { "railgunammocontainer" }, 1, "railgunammo")
+        local b_n0 = env5.make_shell("nuclearshell", 100)
+        local b_broken = env5.make_shell("railgunshell", 0) -- Condition 0!
+        local b_ok = env5.make_shell("railgunshell", 100)
+        local b_sp1 = env5.make_shell("nuclearshell", 100, rack_1)
+        local b_sp2 = env5.make_shell("nuclearshell", 100) -- loose on floor (no container)!
+        local rg5 = env5.make_railgun("Railgun", 3, { b_n0, b_ok, b_broken })
+        env5.items[#env5.items + 1] = rg5.turret
+        env5.items[#env5.items + 1] = rg5.loader
+        env5.items[#env5.items + 1] = rack_1
+        env5.items[#env5.items + 1] = b_n0
+        env5.items[#env5.items + 1] = b_ok
+        env5.items[#env5.items + 1] = b_broken
+        env5.items[#env5.items + 1] = b_sp1
+        env5.items[#env5.items + 1] = b_sp2
+        env5.do_think(10)
+        env5.run_cmd({ "set", "1", "nuclearshell" })
+        eq("B5 broken/loose: Send starts", TurretAmmoOrders.send(env5.helper.ID, 1), true)
+        -- Trip 1 picks up b_sp1 (or b_sp2), drops slot 2 (b_broken, Condition 0) -> NO store trip for broken shell!
+        env5.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env5.do_think(1)
+        eq("B5 broken: slot 2 broken shell dropped", b_broken.Container, nil)
+        env5.moves[1]._step_put()
+        clock = clock + 0.05
+        env5.do_think(2) -- must skip store for broken shell and start trip 2 immediately!
+        eq("B5 broken: no StoreItem called for broken shell", #env5.store_item_calls, 0)
+        eq("B5 broken: trip 2 started directly for loader",
+            env5.moves[2] ~= nil and env5.moves[2].targetContainer == rg5.container, true)
+        -- Fill rack_1 so if b_ok came from rack_1 (or if b_sp2 had no container), container cannot take b_ok!
+        local blocker = env5.make_shell("railgunshell", 100, rack_1)
+        env5.items[#env5.items + 1] = blocker
+        env5.moves[2]._step_pickup()
+        clock = clock + 0.05
+        env5.do_think(1) -- drops b_ok!
+        env5.moves[2]._step_put()
+        clock = clock + 0.05
+        env5.do_think(2) -- b_ok cannot fit / no container -> calls StoreItem(b_ok) ONCE and finishes!
+        eq("B5 fallback: StoreItem called once for b_ok",
+            #env5.store_item_calls == 1 and env5.store_item_calls[1].item == b_ok, true)
+        env5.round_end_cb()
+
+        -- Abandoned store trip calls StoreItem once and goes on; forgotten shell skipped;
+        -- first trip beats queued store trip!
+        local env5b = make_realistic_env()
+        local rack5b = env5b.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local c0 = env5b.make_shell("nuclearshell", 100)
+        local c_o1 = env5b.make_shell("railgunshell", 100)
+        local c_o2 = env5b.make_shell("railgunshell", 100)
+        local c_s1 = env5b.make_shell("nuclearshell", 100, rack5b)
+        local c_s2 = env5b.make_shell("nuclearshell", 100, rack5b)
+        local rg5b = env5b.make_railgun("Railgun", 3, { c0, c_o1, c_o2 })
+        env5b.items[#env5b.items + 1] = rg5b.turret
+        env5b.items[#env5b.items + 1] = rg5b.loader
+        env5b.items[#env5b.items + 1] = rack5b
+        for _, sh in ipairs({ c0, c_o1, c_o2, c_s1, c_s2 }) do env5b.items[#env5b.items + 1] = sh end
+        env5b.do_think(10)
+        env5b.run_cmd({ "set", "1", "nuclearshell" })
+        eq("B5 abandon-store: Send starts", TurretAmmoOrders.send(env5b.helper.ID, 1), true)
+        env5b.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env5b.do_think(1) -- drops c_o2
+        env5b.moves[1]._step_put()
+        clock = clock + 0.05
+        env5b.do_think(2) -- starts store trip (moves[2]) for c_o2 -> rack5b!
+        eq("B5 abandon-store: store trip created for c_o2",
+            env5b.moves[2] ~= nil and env5b.moves[2].box == c_o2
+                and env5b.moves[2].targetContainer == rack5b.GetComponentString("ItemContainer"), true)
+        env5b.moves[2].Abandon = true -- abandon store trip!
+        clock = clock + 0.05
+        env5b.do_think(2) -- calls StoreItem(c_o2) once and GOES ON to top-up trip 3!
+        eq("B5 abandon-store: StoreItem called once",
+            #env5b.store_item_calls == 1 and env5b.store_item_calls[1].item == c_o2, true)
+        eq("B5 abandon-store: went on to next top-up trip",
+            env5b.moves[3] ~= nil and env5b.moves[3].targetContainer == rg5b.container, true)
+        -- Now let moves[3] drop c_o1, then someone else picks up c_o1 -> forgotten!
+        env5b.moves[3]._step_pickup()
+        clock = clock + 0.05
+        env5b.do_think(1) -- drops c_o1
+        env5b.moves[3]._step_put()
+        c_o1.ParentInventory = env5b.extra.Inventory -- someone else picked it up!
+        env5b.extra._held[c_o1] = true
+        clock = clock + 0.05
+        env5b.do_think(2) -- forgets c_o1, no store trip, no extra StoreItem!
+        eq("B5 forgotten: no store trip and no extra StoreItem",
+            tostring(#env5b.moves) .. "/" .. tostring(#env5b.store_item_calls), "3/1")
+        env5b.round_end_cb()
+
+        -- Store trip never blocks a first trip.
+        local env5c = make_realistic_env()
+        local rack5c = env5c.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local d0 = env5c.make_shell("nuclearshell", 100)
+        local d_o1 = env5c.make_shell("railgunshell", 100)
+        local d_s1 = env5c.make_shell("nuclearshell", 100, rack5c)
+        local d_s2 = env5c.make_shell("nuclearshell", 100, rack5c)
+        local rg5c = env5c.make_railgun("Railgun", 2, { d0, d_o1 })
+        env5c.items[#env5c.items + 1] = rg5c.turret
+        env5c.items[#env5c.items + 1] = rg5c.loader
+        env5c.items[#env5c.items + 1] = rack5c
+        for _, sh in ipairs({ d0, d_o1, d_s1, d_s2 }) do env5c.items[#env5c.items + 1] = sh end
+        env5c.do_think(10)
+        env5c.run_cmd({ "set", "1", "nuclearshell" })
+        local op5c = make_operate_objective(env5c.gunner)
+        for _ = 1, 8 do clock = clock + 0.25; env5c.do_crew(rg5c, op5c) end
+        eq("B5 first-beats-store setup: top-up started", #env5c.moves, 1)
+        env5c.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env5c.do_think(1) -- drops d_o1 -> queued in store_queue!
+        env5c.moves[1]._step_put()
+        table.remove(op5c.SubObjectives, 1)
+        clock = clock + 0.05
+        env5c.do_think(1)
+        -- Both choice shells fired -> loader now empty (0/2) while d_o1 is in store_queue!
+        rg5c.container.Inventory._remove_item(d0)
+        rg5c.container.Inventory._remove_item(d_s1)
+        d0.Removed = true
+        d_s1.Removed = true
+        clock = clock + 0.05
+        env5c.do_crew(rg5c, op5c)
+        eq("B5 first-beats-store: fetched choice first instead of storing d_o1",
+            env5c.moves[2] ~= nil and env5c.moves[2].box == d_s2 and env5c.moves[2].targetContainer == rg5c.container,
+            true)
+        env5c.round_end_cb()
+
+        -- Abandoned top-up does not delay the next first trip; carry_over_swap keeps top-up flags.
+        local env7 = make_realistic_env()
+        local rack7 = env7.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local e0 = env7.make_shell("nuclearshell", 100)
+        local e_o1 = env7.make_shell("railgunshell", 100)
+        local e_s1 = env7.make_shell("nuclearshell", 100, rack7)
+        local e_s2 = env7.make_shell("nuclearshell", 100, rack7)
+        local rg7 = env7.make_railgun("Railgun", 2, { e0, e_o1 })
+        env7.items[#env7.items + 1] = rg7.turret
+        env7.items[#env7.items + 1] = rg7.loader
+        env7.items[#env7.items + 1] = rack7
+        for _, sh in ipairs({ e0, e_o1, e_s1, e_s2 }) do env7.items[#env7.items + 1] = sh end
+        env7.do_think(10)
+        env7.run_cmd({ "set", "1", "nuclearshell" })
+        local op7 = make_operate_objective(env7.gunner)
+        for _ = 1, 8 do clock = clock + 0.25; env7.do_crew(rg7, op7) end
+        eq("B7/B8 setup: top-up started", #env7.moves, 1)
+        -- New operate order for same gun carries over the top-up with same flags.
+        local op7_new = make_operate_objective(env7.gunner)
+        op7_new.Component = rg7.comp
+        clock = clock + 0.25
+        env7.do_crew(rg7, op7_new)
+        eq("B8: carried over top-up built new move", #env7.moves, 2)
+        eq("B8: carried over top-up kept RemoveExistingWhenNecessary=false & StoreRemovedItems=false",
+            tostring(env7.moves[2].RemoveExistingWhenNecessary) .. tostring(env7.moves[2].StoreRemovedItems),
+            "falsefalse")
+        -- Now abandon the carried-over top-up!
+        env7.moves[2].Abandon = true
+        table.remove(op7_new.SubObjectives, 1)
+        clock = clock + 0.05
+        env7.do_think(1)
+        -- No new top-up during 30 s top-up wait (even though e_s2 is unexcluded):
+        for _ = 1, 8 do clock = clock + 0.25; env7.do_crew(rg7, op7_new) end
+        eq("B7: no top-up during 30 s top-up wait", #env7.moves, 2)
+        -- Ready status stays green!
+        local _, ld7 = TurretAmmoOrders.list_data()
+        local row7 = pm.build_row(ld7.turrets[1], {})
+        eq("B7: Ready status stays during top-up wait", row7.status_text .. "|" .. row7.status_color,
+            "Ready: Nuclear Railgun Shell (1/2)|green")
+        -- Loader loses e0 -> first trip starts AT ONCE despite 30 s top-up wait!
+        rg7.container.Inventory._remove_item(e0)
+        e0.Removed = true
+        clock = clock + 0.25
+        env7.do_crew(rg7, op7_new)
+        eq("B7: first trip starts at once when loader loses choice", #env7.moves, 3)
+        eq("B7: first trip uses e_s2 (abandoned e_s1 still excluded)", env7.moves[3].box ~= env7.moves[2].box, true)
+        eq("B7: first trip has RemoveExistingWhenNecessary=true", env7.moves[3].RemoveExistingWhenNecessary, true)
+        env7.round_end_cb()
+    end
+
+    -- 10. Every Send job-end reason + foreign MoveItem wait + scan wait + mode switch.
+    do
+        local function setup_send_case(extra_turret)
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunammocontainer",
+                { "railgunammocontainer" }, 6, "railgunammo")
+            local o1 = env.make_shell("railgunshell", 100)
+            local o2 = env.make_shell("railgunshell", 100)
+            local s1 = env.make_shell("nuclearshell", 100, rack)
+            local s2 = env.make_shell("nuclearshell", 100, rack)
+            local s3 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 6, { o1, o2 })
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            env.items[#env.items + 1] = rack
+            for _, sh in ipairs({ o1, o2, s1, s2, s3 }) do env.items[#env.items + 1] = sh end
+            local rg2 = nil
+            if extra_turret then
+                rg2 = env.make_railgun("Railgun 2", 6, {})
+                env.items[#env.items + 1] = rg2.turret
+                env.items[#env.items + 1] = rg2.loader
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            if extra_turret then
+                env.run_cmd({ "set", "2", "nuclearshell" })
+            end
+            return env, rg, rg2, rack, { s1, s2, s3 }
+        end
+
+        local function has_job(turret_index)
+            local _, ld = TurretAmmoOrders.list_data()
+            return ld.turrets[turret_index].send_job_bot ~= nil
+        end
+
+        -- Trip abandoned: 1st failure keeps job going with next spare; 2nd in a row ends job!
+        local env = setup_send_case()
+        eq("D3 abandoned: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.moves[1].Abandon = true
+        clock = clock + 0.05
+        env.do_think(2)
+        eq("D3/R4 abandoned: job survives 1st failure", has_job(1), true)
+        eq("D3/R4 abandoned: started 2nd try with next spare",
+            env.moves[2] ~= nil and env.moves[2].box ~= env.moves[1].box, true)
+        env.moves[2].Abandon = true
+        clock = clock + 0.05
+        env.do_think(2)
+        eq("D3/R4 abandoned: job ended after 2 consecutive failures", has_job(1), false)
+        env.round_end_cb()
+
+        -- Trip timed out (60 s): 1st timeout keeps job going; 2nd in a row ends job!
+        env = setup_send_case()
+        eq("D3 timeout: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        clock = clock + 61.0
+        env.do_think(2)
+        eq("D3/R4 timeout: job survives 1st timeout", has_job(1), true)
+        clock = clock + 61.0
+        env.do_think(2)
+        eq("D3/R4 timeout: job ended after 2 consecutive timeouts", has_job(1), false)
+        env.round_end_cb()
+
+        -- Trip interrupted (detached from Objectives):
+        env = setup_send_case()
+        eq("D3 interrupted: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.helper.AIController.ObjectiveManager.Objectives = {}
+        clock = clock + 1.5
+        env.do_think(2)
+        eq("D3 interrupted: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Choice changed:
+        env = setup_send_case()
+        eq("D3 choice changed: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.run_cmd({ "set", "1", "railguncanistershell" })
+        eq("D3 choice changed: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Choice cleared:
+        env = setup_send_case()
+        eq("D3 choice cleared: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.run_cmd({ "clear", "1" })
+        eq("D3 choice cleared: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Mode changed during first trip ends job while first trip goes on;
+        -- mode changed during top-up trip ends job and releases top-up.
+        env = setup_send_case()
+        eq("A3/D3 mode first: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        eq("A3 mode first: set_load_mode one", TurretAmmoOrders.set_load_mode(1, "one"), true)
+        eq("A3/D3 mode first: job ended", has_job(1), false)
+        eq("A3 mode first: pending first trip still goes on", env.moves[1].Abandon, false)
+        -- Finish first trip, switch back to Fill, start top-up Send, then switch to Load one!
+        env.moves[1]._step_pickup()
+        env.moves[1]._step_put()
+        clock = clock + 0.05
+        env.do_think(1)
+        eq("A3 mode topup: switch back to fill", TurretAmmoOrders.set_load_mode(1, "fill"), true)
+        eq("A3 mode topup: Send starts top-up", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        eq("A3 mode topup: switch to one", TurretAmmoOrders.set_load_mode(1, "one"), true)
+        eq("A3/D3 mode topup: job ended", has_job(1), false)
+        eq("A3 mode topup: pending top-up WAS released", env.moves[2].Abandon, true)
+        env.round_end_cb()
+
+        -- Bot dead or removed:
+        env = setup_send_case()
+        eq("D3 bot dead: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.helper.IsDead = true
+        clock = clock + 1.5
+        env.do_think(2)
+        eq("D3 bot dead: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Bot gunner now on that gun:
+        local rg
+        env, rg = setup_send_case()
+        eq("D3 gunner took over: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        rg.comp.User = env.gunner
+        clock = clock + 0.05
+        env.do_think(1)
+        eq("D3 gunner took over: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Another Send for that bot:
+        env = setup_send_case(true)
+        eq("D3 another Send: start turret 1", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        eq("D3 another Send: start turret 2 with same bot", TurretAmmoOrders.send(env.helper.ID, 2), true)
+        eq("D3 another Send: turret 1 job ended, turret 2 job running",
+            tostring(has_job(1)) .. tostring(has_job(2)), "falsetrue")
+        eq("D3 another Send: turret 1 move abandoned", env.moves[1].Abandon, true)
+        env.round_end_cb()
+
+        -- Round end:
+        env = setup_send_case()
+        eq("D3 round end: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.round_end_cb()
+        eq("D3 round end: job ended", has_job(1), false)
+
+        -- Mod switched off for the round:
+        env = setup_send_case()
+        eq("D3 disabled: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        -- Trigger a guarded CrewAIOperate error to disable the mod for the round.
+        print = function() end
+        env.crew_cb({ Item = setmetatable({}, { __index = function() error("boom") end }) },
+            { character = env.gunner, objective = make_operate_objective(env.gunner) })
+        print = real_print
+        eq("D3 disabled: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Foreign top-level MoveItem on bot: waits (< 30 s) then resumes; times out at 30 s.
+        env = setup_send_case()
+        eq("D3 foreign: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        local foreign = {
+            Identifier = { Value = "move item" }, _clr_type = "Barotrauma.AIObjectiveMoveItem",
+            IsCompleted = false, Abandon = false,
+        }
+        -- Complete trip 1, add foreign MoveItem before think starts trip 2:
+        env.moves[1]._step_pickup()
+        env.moves[1]._step_put()
+        env.helper.AIController.ObjectiveManager.Objectives = { foreign }
+        clock = clock + 0.05
+        env.do_think(2)
+        eq("D3 foreign: waits without starting trip 2", #env.moves, 1)
+        eq("D3 foreign: job still running while waiting (< 30 s)", has_job(1), true)
+        -- Refuses a second Send to the same turret BETWEEN trips too!
+        local ok_between = TurretAmmoOrders.send(env.extra.ID, 1)
+        eq("D3 between trips: second Send to same turret refused", ok_between, false)
+        -- Foreign finishes after 10 s -> job resumes and starts trip 2!
+        foreign.IsCompleted = true
+        clock = clock + 10.0
+        env.do_think(2)
+        eq("D3 foreign: resumed and started trip 2", #env.moves, 2)
+        -- Now add another foreign MoveItem after trip 2 and wait 31 s -> job ends!
+        env.moves[2]._step_pickup()
+        env.moves[2]._step_put()
+        local foreign2 = {
+            Identifier = { Value = "move item" }, _clr_type = "Barotrauma.AIObjectiveMoveItem",
+            IsCompleted = false, Abandon = false,
+        }
+        env.helper.AIController.ObjectiveManager.Objectives = { foreign2 }
+        clock = clock + 0.05
+        env.do_think(1) -- starts 30 s foreign wait
+        clock = clock + 31.0
+        env.do_think(1) -- exceeds 30 s -> ends job!
+        eq("D3 foreign 30 s timeout: job ended", has_job(1), false)
+        env.round_end_cb()
+
+        -- Scan wait: published scan > 2 min old -> requests pass and waits; > 10 s timeout ends job.
+        env = setup_send_case()
+        eq("D2 scan wait: start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.moves[1]._step_pickup()
+        env.moves[1]._step_put()
+        -- Make scan stale (> 120 s old) and pause stepping by advancing clock 130 s, then let think step scan:
+        clock = clock + 130.0
+        -- Actually advance only 1 think where GetItems is temporarily empty vs full:
+        env.do_think(5) -- refreshes scan and starts trip 2!
+        eq("D2 scan wait: refreshed stale scan and started trip 2", #env.moves, 2)
+        env.round_end_cb()
+    end
+
+    -- 11. Console mode refusals, cached set_load_mode, and Panel UI mode button (single + type mode).
+    do
+        local env = make_realistic_env()
+        local cg_l = env.make_container("Coilgun Loader", "coilgunloader",
+            { "turretammosource" }, 1, "coilgunammo")
+        local cg_t = make_turret(nid(), "Coilgun", "coilgun", { "turret" }, env.sub, { cg_l })
+        local rg1 = env.make_railgun("Railgun", 6, {})
+        local rg2 = env.make_railgun("Railgun", 6, {})
+        local hp_t = make_turret(nid(), "Hardpoint", "turrethardpoint", { "turret" }, env.sub, {})
+        env.items[#env.items + 1] = cg_t
+        env.items[#env.items + 1] = cg_l
+        env.items[#env.items + 1] = rg1.turret
+        env.items[#env.items + 1] = rg1.loader
+        env.items[#env.items + 1] = rg2.turret
+        env.items[#env.items + 1] = rg2.loader
+        env.items[#env.items + 1] = hp_t
+        env.do_think(10)
+        -- Console mode refuses coilgun (single-slot) and hardpoint (no loader).
+        local ok_cg, msg_cg = TurretAmmoOrders.set_load_mode(1, "one")
+        eq("A2: mode refuses single-slot turret", ok_cg, false)
+        check("A2: refusal names reason", string.find(msg_cg, "railgun loader", 1, true) ~= nil, tostring(msg_cg))
+        local ok_hp = TurretAmmoOrders.set_load_mode(4, "one")
+        eq("A2: mode refuses no-loader turret", ok_hp, false)
+        -- Cached click path does 0 GetItems calls; all_of_type sets both Railguns.
+        local scan_reads = 0
+        local real_get = env.sub.GetItems
+        env.sub.GetItems = function() scan_reads = scan_reads + 1; return real_get() end
+        local ok_m1 = TurretAmmoOrders.set_load_mode(2, "one", { turret_id = rg1.turret.ID })
+        eq("A3: cached set_load_mode succeeds with 0 GetItems", tostring(ok_m1) .. "/" .. scan_reads, "true/0")
+        eq("A1: ammoload:one written on rg1 only",
+            tostring(rg1.turret.HasTag("ammoload:one")) .. tostring(rg2.turret.HasTag("ammoload:one")), "truefalse")
+        local ok_mt, _, row_ids = TurretAmmoOrders.set_load_mode(2, "fill",
+            { turret_id = rg1.turret.ID, all_of_type = true })
+        eq("A4: type-mode set_load_mode sets all railguns with 0 GetItems",
+            tostring(ok_mt) .. "/" .. scan_reads .. "/" .. #(row_ids or {}), "true/0/2")
+        eq("A1: ammoload:one cleared on both",
+            tostring(rg1.turret.HasTag("ammoload:one")) .. tostring(rg2.turret.HasTag("ammoload:one")), "falsefalse")
+        local ok_mt2 = TurretAmmoOrders.set_load_mode(2, "one", { turret_id = rg1.turret.ID, all_of_type = true })
+        eq("A4: type-mode sets one on both railguns",
+            tostring(ok_mt2) .. tostring(rg1.turret.HasTag("ammoload:one"))
+                .. tostring(rg2.turret.HasTag("ammoload:one")), "truetruetrue")
+        env.sub.GetItems = real_get
+        -- Fill + unreadable ContainedItems: 1/6 starts top-up with RemoveExistingWhenNecessary=false.
+        TurretAmmoOrders.set_load_mode(2, "fill")
+        local nk_a = env.make_shell("nuclearshell", 100)
+        local rack_u = env.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local nk_b = env.make_shell("nuclearshell", 100, rack_u)
+        rg1.container.Inventory._set_slot(0, nk_a)
+        env.items[#env.items + 1] = nk_a
+        env.items[#env.items + 1] = rack_u
+        env.items[#env.items + 1] = nk_b
+        env.run_cmd({ "set", "2", "nuclearshell" })
+        rg1.container.Inventory.GetItemAt = function(slot)
+            return slot == 0 and nk_a or nil
+        end
+        rg1.loader.ContainedItems = nil
+        setmetatable(rg1.loader, {
+            __index = function(_, key)
+                if key == "ContainedItems" then error("contained boom") end
+                return nil
+            end,
+        })
+        local ok_unr = TurretAmmoOrders.send(env.helper.ID, 2)
+        eq("Fill unreadable ContainedItems (1/6): Send starts top-up (not first trip)",
+            tostring(ok_unr) .. tostring(env.moves[#env.moves].RemoveExistingWhenNecessary), "truefalse")
+        env.round_end_cb()
+
+        -- Send job scan wait > 10 s timeout when scan is stale (> 2 min) and does not finish in time:
+        local env_sw = make_realistic_env()
+        local rack_sw = env_sw.make_container("Rack", "railgunammocontainer",
+            { "railgunammocontainer" }, 6, "railgunammo")
+        local sw1 = env_sw.make_shell("nuclearshell", 100, rack_sw)
+        local sw2 = env_sw.make_shell("nuclearshell", 100, rack_sw)
+        local rg_sw = env_sw.make_railgun("Railgun", 3, {})
+        env_sw.items[#env_sw.items + 1] = rg_sw.turret
+        env_sw.items[#env_sw.items + 1] = rg_sw.loader
+        env_sw.items[#env_sw.items + 1] = rack_sw
+        env_sw.items[#env_sw.items + 1] = sw1
+        env_sw.items[#env_sw.items + 1] = sw2
+        env_sw.do_think(10)
+        env_sw.run_cmd({ "set", "1", "nuclearshell" })
+        eq("D2 scan timeout: Send starts", TurretAmmoOrders.send(env_sw.helper.ID, 1), true)
+        env_sw.moves[1]._step_pickup()
+        env_sw.moves[1]._step_put()
+        -- Add many filler items so a new scan pass spans multiple thinks and stays incomplete across 2 thinks.
+        for i = 1, 2000 do
+            env_sw.items[#env_sw.items + 1] = make_item({
+                id = 60000 + i, name = "wire", prefab_id = "wire", submarine = env_sw.sub,
+            })
+        end
+        -- Advance > 2 min so published scan is stale; 1 think settles trip 1, requests fresh scan, and waits.
+        clock = clock + 125.0
+        env_sw.do_think(1)
+        local _, ld_sw1 = TurretAmmoOrders.list_data()
+        eq("D2 scan timeout: job still running while waiting for scan", ld_sw1.turrets[1].send_job_bot ~= nil, true)
+        clock = clock + 11.0
+        env_sw.do_think(1) -- > 10 s wait while scan still unfinished -> job ends
+        local _, ld_sw2 = TurretAmmoOrders.list_data()
+        eq("D2 scan timeout: job ended after 10 s scan wait", ld_sw2.turrets[1].send_job_bot == nil, true)
+        env_sw.round_end_cb()
+    end
+
+    -- 12. Rework tests: R1 (store queue ownership & end reasons), R2 (first trip preempts store),
+    --     R3 (rack fallback & retry), R4 (Send survives 1 failure), R5 (Send step cost), review gaps.
+    local function test_r1_send_job_end_shells()
+        local function count_store_calls_for(calls, item)
+            local n = 0
+            for _, c in ipairs(calls) do
+                if c.item == item then
+                    n = n + 1
+                end
+            end
+            return n
+        end
+
+        local function setup_dropped_or_underway(phase, extra_turret)
+            local env = make_realistic_env()
+            local rack = env.make_container("Railgun Shell Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local o2 = env.make_shell("railgunshell", 100)
+            local s1 = env.make_shell("nuclearshell", 100, rack)
+            local s2 = env.make_shell("nuclearshell", 100, rack)
+            local s3 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 3, { n0, o1, o2 })
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            env.items[#env.items + 1] = rack
+            for _, sh in ipairs({ n0, o1, o2, s1, s2, s3 }) do env.items[#env.items + 1] = sh end
+            local rg2 = nil
+            if extra_turret then
+                rg2 = env.make_railgun("Railgun 2", 3, {})
+                env.items[#env.items + 1] = rg2.turret
+                env.items[#env.items + 1] = rg2.loader
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            if extra_turret then
+                env.run_cmd({ "set", "2", "nuclearshell" })
+            end
+            eq("R1 setup (" .. phase .. "): Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            -- Top-up 1 picks up s1 -> think drops o2 into store_queue!
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2 into store_queue
+            eq("R1 setup (" .. phase .. "): o2 dropped", o2.Container == nil, true)
+            if phase == "store_underway" then
+                env.moves[1]._step_put()
+                clock = clock + 0.05
+                env.do_think(2) -- starts store trip (moves[2]) for o2
+                eq("R1 setup (store_underway): store trip started for o2",
+                    env.moves[2] ~= nil and env.moves[2].box == o2, true)
+                env.moves[2]._step_pickup() -- bot is now carrying o2!
+            end
+            return env, rg, rg2, rack, o2
+        end
+
+        local end_reasons = { "other_choice", "clear", "load_one", "gunner_takes_over", "bot_dead", "another_send" }
+        for _, standing in ipairs({ false, true }) do
+            for _, phase in ipairs({ "dropped", "store_underway" }) do
+                for _, end_reason in ipairs(end_reasons) do
+                    if not standing or (end_reason ~= "gunner_takes_over" and end_reason ~= "bot_dead") then
+                        local env, rg, _, rack, o2 = setup_dropped_or_underway(phase, end_reason == "another_send")
+                        if standing then
+                            env.helper._standing_order = true
+                            env.helper.AIController.ObjectiveManager.CurrentOrders = {
+                                { Identifier = { Value = "operatereactor" } },
+                            }
+                        end
+                        if end_reason == "other_choice" then
+                            env.run_cmd({ "set", "1", "railguncanistershell" })
+                        elseif end_reason == "clear" then
+                            env.run_cmd({ "clear", "1" })
+                        elseif end_reason == "load_one" then
+                            TurretAmmoOrders.set_load_mode(1, "one")
+                        elseif end_reason == "gunner_takes_over" then
+                            rg.comp.User = env.gunner
+                            clock = clock + 0.30
+                            env.do_think(2)
+                        elseif end_reason == "bot_dead" then
+                            env.helper.IsDead = true
+                            clock = clock + 1.5
+                            env.do_think(2)
+                        elseif end_reason == "another_send" then
+                            eq("Send another_send (" .. phase .. "): Send 2 starts",
+                                TurretAmmoOrders.send(env.helper.ID, 2), true)
+                        end
+                        local tag = "Send end (" .. end_reason .. ", " .. phase
+                            .. (standing and ", standing" or "") .. ")"
+                        if end_reason == "gunner_takes_over" then
+                            eq(tag .. ": 0 StoreItem calls (left to gunner)",
+                                count_store_calls_for(env.store_item_calls, o2), 0)
+                            local op = make_operate_objective(env.gunner)
+                            sim_gunner_fill(env, rg, op, 20)
+                            eq(tag .. ": gunner carried o2 to rack", o2.Container == rack, true)
+                        elseif end_reason == "bot_dead" then
+                            eq(tag .. ": 0 StoreItem calls (bot dead, kept in queue)",
+                                count_store_calls_for(env.store_item_calls, o2), 0)
+                            -- Next gunner takes the gun and carries o2 to the rack.
+                            local op = make_operate_objective(env.gunner)
+                            sim_gunner_fill(env, rg, op, 20)
+                            eq(tag .. ": next gunner carried o2 to rack", o2.Container == rack, true)
+                        else
+                            eq(tag .. ": 0 StoreItem calls on Send end",
+                                count_store_calls_for(env.store_item_calls, o2), 0)
+                            if end_reason == "another_send" then
+                                -- Finish Send 2 first, then leftover step carries o2 from turret 1 to rack.
+                                sim_top_level_moves(env, 25, 0.5)
+                            else
+                                sim_top_level_moves(env, 15, 0.5)
+                            end
+                            eq(tag .. ": 0 StoreItem calls after leftover",
+                                count_store_calls_for(env.store_item_calls, o2), 0)
+                            eq(tag .. ": o2 carried into rack", o2.Container == rack, true)
+                        end
+                        env.round_end_cb()
+                    end
+                end
+            end
+        end
+
+        -- Two failed trips (both with a shell dropped and after a store trip was under way;
+        -- both without and with a standing order) -> shell in rack via leftover, 0 StoreItem calls.
+        for _, standing in ipairs({ false, true }) do
+            for _, phase in ipairs({ "dropped", "store_underway" }) do
+                local env2f = make_realistic_env()
+                if standing then
+                    env2f.helper._standing_order = true
+                    env2f.helper.AIController.ObjectiveManager.CurrentOrders = {
+                        { Identifier = { Value = "operatereactor" } },
+                    }
+                end
+                local rack2f = env2f.make_container("Railgun Shell Rack", "railgunshellrack",
+                    { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+                local n0_2 = env2f.make_shell("nuclearshell", 100)
+                local o1_2 = env2f.make_shell("railgunshell", 100)
+                local o2_2 = env2f.make_shell("railgunshell", 100)
+                local sp1 = env2f.make_shell("nuclearshell", 100, rack2f)
+                local sp2 = env2f.make_shell("nuclearshell", 100, rack2f)
+                local sp3 = env2f.make_shell("nuclearshell", 100, rack2f)
+                local rg2f = env2f.make_railgun("Railgun", 3, { n0_2, o1_2, o2_2 })
+                env2f.items[#env2f.items + 1] = rg2f.turret
+                env2f.items[#env2f.items + 1] = rg2f.loader
+                env2f.items[#env2f.items + 1] = rack2f
+                for _, sh in ipairs({ n0_2, o1_2, o2_2, sp1, sp2, sp3 }) do env2f.items[#env2f.items + 1] = sh end
+                env2f.do_think(10)
+                env2f.run_cmd({ "set", "1", "nuclearshell" })
+                local tag2f = "Send 2-failed (" .. phase .. (standing and ", standing" or "") .. ")"
+                eq(tag2f .. ": Send starts", TurretAmmoOrders.send(env2f.helper.ID, 1), true)
+                env2f.moves[1]._step_pickup()
+                clock = clock + 0.05
+                env2f.do_think(1) -- drops o2_2 into store_queue
+                if phase == "dropped" then
+                    rg2f.container.Inventory._remove_item(n0_2)
+                    n0_2.Removed = true
+                    env2f.moves[1].Abandon = true -- failure 1
+                    clock = clock + 0.05
+                    env2f.do_think(2) -- starts first trip (moves[2])
+                    eq(tag2f .. ": trip 2 started for loader",
+                        env2f.moves[2] ~= nil and env2f.moves[2].targetContainer == rg2f.container, true)
+                    env2f.moves[2].Abandon = true -- failure 2 in a row -> job ends
+                else
+                    -- Complete trip 1 so store trip (moves[2]) is under way for o2_2, then fire all nuclear shells
+                    -- so first trip preempts store trip, and fail two consecutive first trips!
+                    env2f.moves[1]._step_put()
+                    clock = clock + 0.05
+                    env2f.do_think(2) -- starts store trip (moves[2]) for o2_2
+                    eq(tag2f .. ": store trip under way for o2_2",
+                        env2f.moves[2] ~= nil and env2f.moves[2].box == o2_2, true)
+                    env2f.moves[2]._step_pickup()
+                    rg2f.container.Inventory._remove_item(n0_2)
+                    rg2f.container.Inventory._remove_item(sp1)
+                    n0_2.Removed = true
+                    sp1.Removed = true
+                    clock = clock + 0.30
+                    env2f.do_think(2) -- preempts store trip, requeues o2_2, starts first trip (moves[3])
+                    eq(tag2f .. ": preempted store trip and started first trip",
+                        env2f.moves[3] ~= nil and env2f.moves[3].targetContainer == rg2f.container, true)
+                    env2f.moves[3].Abandon = true -- failure 1
+                    clock = clock + 0.05
+                    env2f.do_think(2) -- starts second try (moves[4])
+                    eq(tag2f .. ": started second try",
+                        env2f.moves[4] ~= nil and env2f.moves[4].targetContainer == rg2f.container, true)
+                    env2f.moves[4].Abandon = true -- failure 2 in a row -> job ends
+                end
+                clock = clock + 0.05
+                env2f.do_think(2)
+                eq(tag2f .. ": 0 StoreItem calls on Send end",
+                    count_store_calls_for(env2f.store_item_calls, o2_2), 0)
+                sim_top_level_moves(env2f, 15, 0.5)
+                eq(tag2f .. ": 0 StoreItem calls after leftover",
+                    count_store_calls_for(env2f.store_item_calls, o2_2), 0)
+                eq(tag2f .. ": o2_2 carried into rack", o2_2.Container == rack2f, true)
+                env2f.round_end_cb()
+            end
+        end
+    end
+
+    local function test_r1_gunner_store_after_changes()
+        for _, case in ipairs({ "clear", "load_one", "other_gunner", "no_spare" }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Railgun Shell Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local s1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            env.items[#env.items + 1] = rack
+            for _, sh in ipairs({ n0, o1, s1 }) do env.items[#env.items + 1] = sh end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            local op = make_operate_objective(env.gunner)
+            for _ = 1, 8 do clock = clock + 0.25; env.do_crew(rg, op) end
+            eq("R1 gunner (" .. case .. "): top-up started", #env.moves, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1 into store_queue
+            env.moves[1]._step_put()
+            table.remove(op.SubObjectives, 1)
+            clock = clock + 0.05
+            env.do_think(1)
+            eq("R1 gunner (" .. case .. "): o1 loose in queue", o1.Container == nil, true)
+            local active_bot = env.gunner
+            local active_op = op
+            if case == "clear" then
+                env.run_cmd({ "clear", "1" })
+            elseif case == "load_one" then
+                TurretAmmoOrders.set_load_mode(1, "one")
+            elseif case == "other_gunner" then
+                active_bot = env.extra
+                active_op = make_operate_objective(env.extra)
+            elseif case == "no_spare" then
+                -- Loader has 0 of choice and 0 spares aboard (no_candidate) -> gunner still stores o1!
+                rg.container.Inventory._remove_item(n0)
+                rg.container.Inventory._remove_item(s1)
+                n0.Removed = true
+                s1.Removed = true
+            end
+            -- Must respect the 1.5 s no-target rule (with target present, no store trip starts):
+            rg.comp.currentTarget = { _enemy = true }
+            for _ = 1, 8 do clock = clock + 0.25; env.do_crew(rg, active_op, active_bot) end
+            eq("R1 gunner (" .. case .. "): no store while target present", #env.moves, 1)
+            -- Clear target -> after 1.5 s gunner carries o1 to rack!
+            rg.comp.currentTarget = nil
+            for _ = 1, 10 do
+                if #active_op.SubObjectives > 0 then break end
+                clock = clock + 0.25
+                env.do_crew(rg, active_op, active_bot)
+            end
+            eq("R1 gunner (" .. case .. "): store trip started",
+                #env.moves == 2 and env.moves[2].box == o1, true)
+            if env.moves[2] ~= nil then
+                env.moves[2]._step_pickup()
+                env.moves[2]._step_put()
+                table.remove(active_op.SubObjectives, 1)
+                clock = clock + 0.05
+                env.do_think(1)
+            end
+            eq("R1 gunner (" .. case .. "): o1 carried into rack", o1.Container == rack, true)
+            -- For "clear" with empty queue now: further checks must stay cheap (0 GetTags within cache TTL).
+            if case == "clear" then
+                clock = clock + 1.1
+                env.do_crew(rg, active_op, active_bot) -- caches fresh no_want
+                local tag_reads = 0
+                local orig_get_tags = rg.turret.GetTags
+                rg.turret.GetTags = function()
+                    tag_reads = tag_reads + 1
+                    return orig_get_tags()
+                end
+                for _ = 1, 3 do
+                    clock = clock + 0.25
+                    env.do_crew(rg, active_op, active_bot)
+                end
+                eq("R1 gunner (clear empty queue): 0 tag reads on cached checks", tag_reads, 0)
+            end
+            env.round_end_cb()
+        end
+    end
+
+    local function test_r3_loose_spares_and_racks()
+        -- 6 loose spares + empty 6-slot railgunshellrack -> all 6 old shells end in rack (gunner & Send).
+        for _, mode_kind in ipairs({ "gunner", "send" }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Railgun Shell Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local olds, spares = {}, {}
+            for i = 1, 6 do
+                olds[i] = env.make_shell("railgunshell", 100)
+                spares[i] = env.make_shell("nuclearshell", 100) -- loose! no source container!
+            end
+            local rg = env.make_railgun("Railgun", 6, olds)
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            env.items[#env.items + 1] = rack
+            for i = 1, 6 do
+                env.items[#env.items + 1] = olds[i]
+                env.items[#env.items + 1] = spares[i]
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            if mode_kind == "gunner" then
+                local op = make_operate_objective(env.gunner)
+                sim_gunner_fill(env, rg, op, 40)
+            else
+                eq("R3 loose+rack (send): start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+                sim_send_fill(env, 40)
+            end
+            local in_rack = 0
+            for i = 1, 6 do
+                if olds[i].Container == rack then in_rack = in_rack + 1 end
+            end
+            eq("R3 loose+rack (" .. mode_kind .. "): all 6 old shells end in rack", in_rack, 6)
+            env.round_end_cb()
+        end
+
+        -- 6 loose spares + NO rack aboard -> one StoreItem call each (6 total, 1 per old shell).
+        for _, mode_kind in ipairs({ "gunner", "send" }) do
+            local env = make_realistic_env()
+            local olds, spares = {}, {}
+            for i = 1, 6 do
+                olds[i] = env.make_shell("railgunshell", 100)
+                spares[i] = env.make_shell("nuclearshell", 100) -- loose!
+            end
+            local rg = env.make_railgun("Railgun", 6, olds)
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            for i = 1, 6 do
+                env.items[#env.items + 1] = olds[i]
+                env.items[#env.items + 1] = spares[i]
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            if mode_kind == "gunner" then
+                local op = make_operate_objective(env.gunner)
+                sim_gunner_fill(env, rg, op, 40)
+            else
+                eq("R3 loose+no-rack (send): start", TurretAmmoOrders.send(env.helper.ID, 1), true)
+                sim_send_fill(env, 40)
+            end
+            local per_old = {}
+            for _, c in ipairs(env.store_item_calls) do
+                per_old[c.item] = (per_old[c.item] or 0) + 1
+            end
+            local exact_once = 0
+            for i = 1, 6 do
+                if per_old[olds[i]] == 1 then exact_once = exact_once + 1 end
+            end
+            eq("R3 loose+no-rack (" .. mode_kind .. "): exactly 1 StoreItem call per old shell", exact_once, 6)
+            eq("R3 loose+no-rack (" .. mode_kind .. "): total StoreItem calls = 6", #env.store_item_calls, 6)
+            env.round_end_cb()
+        end
+
+        -- Nearest usable rack (skips hidden, ignored, full), and abandoned store tries next rack once then StoreItem.
+        local env = make_realistic_env()
+        local rack_hidden = env.make_container("Hidden Rack", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 52, 0)
+        rack_hidden.HiddenInGame = true
+        rack_hidden.IsHidden = true
+        local rack_ignored = env.make_container("Ignored Rack", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 53, 0)
+        rack_ignored._ignored_by_ai = true
+        local rack_near = env.make_container("Near Rack", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 60, 0)
+        local rack_mid = env.make_container("Mid Rack", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 120, 0)
+        local rack_far = env.make_container("Far Rack", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 200, 0)
+        local n0 = env.make_shell("nuclearshell", 100)
+        local o1 = env.make_shell("railgunshell", 100)
+        local sp1 = env.make_shell("nuclearshell", 100) -- loose!
+        local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+        for _, it in ipairs({ rg.turret, rg.loader, rack_hidden, rack_ignored, rack_near, rack_mid, rack_far,
+            n0, o1, sp1 }) do
+            env.items[#env.items + 1] = it
+        end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R3 rack-select: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        env.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env.do_think(1) -- drops o1
+        env.moves[1]._step_put()
+        clock = clock + 0.05
+        env.do_think(2) -- starts store trip to rack_near (skips hidden and ignored!)
+        eq("R3 rack-select: picked nearest usable rack (rack_near)",
+            env.moves[2] ~= nil and env.moves[2].targetContainer == rack_near.GetComponentString("ItemContainer"), true)
+        -- Abandon store trip 1 -> tries next rack (rack_mid) ONCE (no StoreItem yet)!
+        env.moves[2].Abandon = true
+        clock = clock + 0.05
+        env.do_think(2)
+        eq("R3 retry: 0 StoreItem calls after first store abandon", #env.store_item_calls, 0)
+        eq("R3 retry: tries next rack (rack_mid) once",
+            env.moves[3] ~= nil and env.moves[3].targetContainer == rack_mid.GetComponentString("ItemContainer"), true)
+        -- Abandon store trip 2 -> calls StoreItem ONCE and does NOT try rack_far!
+        env.moves[3].Abandon = true
+        clock = clock + 0.05
+        env.do_think(2)
+        eq("R3 retry: StoreItem called once after retry failed", #env.store_item_calls, 1)
+        eq("R3 retry: did not try a third rack (rack_far)", #env.moves, 3)
+        env.round_end_cb()
+    end
+
+    local function test_r2_first_trip_preempts_store()
+        -- (a) Gunner: new choice during a store trip -> first trip starts within 1 s, old shell stored later.
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local n0 = env.make_shell("nuclearshell", 100)
+        local o1 = env.make_shell("railgunshell", 100)
+        local n1 = env.make_shell("nuclearshell", 100, rack)
+        local can1 = env.make_shell("railguncanistershell", 100, rack)
+        local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+        for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, n1, can1 }) do env.items[#env.items + 1] = it end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        local op = make_operate_objective(env.gunner)
+        for _ = 1, 8 do clock = clock + 0.25; env.do_crew(rg, op) end
+        env.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env.do_think(1) -- drops o1
+        env.moves[1]._step_put()
+        table.remove(op.SubObjectives, 1)
+        clock = clock + 0.05
+        env.do_think(1)
+        -- Start gunner store trip for o1:
+        for _ = 1, 8 do
+            if #op.SubObjectives > 0 then break end
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+        end
+        eq("R2 gunner setup: store trip started for o1",
+            env.moves[2] ~= nil and env.moves[2].box == o1, true)
+        env.moves[2]._step_pickup() -- gunner is carrying o1
+        -- Player switches choice to railguncanistershell (not in loader, can1 is aboard!):
+        env.run_cmd({ "set", "1", "railguncanistershell" })
+        eq("R2 gunner: running store trip abandoned at once", env.moves[2].Abandon, true)
+        table.remove(op.SubObjectives, 1)
+        -- Within 1 s (0.25 s), gunner starts first trip for can1!
+        clock = clock + 0.25
+        env.do_crew(rg, op)
+        eq("R2 gunner: first trip started within 1 s for can1",
+            env.moves[3] ~= nil and env.moves[3].box == can1
+                and env.moves[3].targetContainer == rg.container, true)
+        -- Finish first trip, then o1 is put away into rack later!
+        env.moves[3]._step_pickup()
+        env.moves[3]._step_put()
+        table.remove(op.SubObjectives, 1)
+        clock = clock + 0.05
+        env.do_think(1)
+        for _ = 1, 10 do
+            if #op.SubObjectives > 0 then break end
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+        end
+        eq("R2 gunner: o1 store trip restarted after first trip",
+            env.moves[4] ~= nil and env.moves[4].box == o1, true)
+        env.moves[4]._step_pickup()
+        env.moves[4]._step_put()
+        eq("R2 gunner: o1 ends up in rack", o1.Container == rack, true)
+        env.round_end_cb()
+
+        -- (b) Gunner: new choice during store trip with NO spare -> store trip goes on (and spare check <= 1/s).
+        local env_ns = make_realistic_env()
+        local rack_ns = env_ns.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local ns_n0 = env_ns.make_shell("nuclearshell", 100)
+        local ns_o1 = env_ns.make_shell("railgunshell", 100)
+        local ns_n1 = env_ns.make_shell("nuclearshell", 100, rack_ns)
+        local ns_can_ign = env_ns.make_shell("railguncanistershell", 100, rack_ns)
+        ns_can_ign._ignored_by_ai = true -- untakeable spare so find_candidate_box evaluates it!
+        local rg_ns = env_ns.make_railgun("Railgun", 2, { ns_n0, ns_o1 })
+        for _, it in ipairs({ rg_ns.turret, rg_ns.loader, rack_ns, ns_n0, ns_o1, ns_n1, ns_can_ign }) do
+            env_ns.items[#env_ns.items + 1] = it
+        end
+        env_ns.do_think(10)
+        env_ns.run_cmd({ "set", "1", "nuclearshell" })
+        local op_ns = make_operate_objective(env_ns.gunner)
+        for _ = 1, 8 do clock = clock + 0.25; env_ns.do_crew(rg_ns, op_ns) end
+        env_ns.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_ns.do_think(1)
+        env_ns.moves[1]._step_put()
+        table.remove(op_ns.SubObjectives, 1)
+        clock = clock + 0.05
+        env_ns.do_think(1)
+        for _ = 1, 8 do
+            if #op_ns.SubObjectives > 0 then break end
+            clock = clock + 0.25
+            env_ns.do_crew(rg_ns, op_ns)
+        end
+        eq("R2 no-spare setup: store trip running", env_ns.moves[2] ~= nil and env_ns.moves[2].box == ns_o1, true)
+        env_ns.run_cmd({ "set", "1", "railguncanistershell" }) -- 0 canister spares aboard!
+        -- Verify spare search runs at most once per second while store trip continues.
+        local spare_checks = 0
+        local orig_pos = rg_ns.loader.WorldPosition
+        setmetatable(rg_ns.loader, {
+            __index = function(_, key)
+                if key == "WorldPosition" then
+                    spare_checks = spare_checks + 1
+                    return orig_pos
+                end
+                return nil
+            end,
+        })
+        rg_ns.loader.WorldPosition = nil
+        for _ = 1, 10 do
+            clock = clock + 0.25
+            env_ns.do_think(1)
+        end
+        eq("R2 no-spare: store trip goes on when no spare can be taken", env_ns.moves[2].Abandon, false)
+        check("R2 no-spare: spare lookup ran 1..3 times over 2.5 s (got " .. spare_checks .. ")",
+            spare_checks >= 1 and spare_checks <= 3, tostring(spare_checks))
+        env_ns.round_end_cb()
+
+        -- (c) Send: player fires the last chosen shell during a Send store trip -> first trip starts within 1 s,
+        --     old shell stored later.
+        local env_s = make_realistic_env()
+        local rack_s = env_s.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local sn0 = env_s.make_shell("nuclearshell", 100)
+        local so1 = env_s.make_shell("railgunshell", 100)
+        local sn1 = env_s.make_shell("nuclearshell", 100, rack_s)
+        local sn2 = env_s.make_shell("nuclearshell", 100, rack_s)
+        local rg_s = env_s.make_railgun("Railgun", 2, { sn0, so1 })
+        for _, it in ipairs({ rg_s.turret, rg_s.loader, rack_s, sn0, so1, sn1, sn2 }) do
+            env_s.items[#env_s.items + 1] = it
+        end
+        env_s.do_think(10)
+        env_s.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R2 Send setup: Send starts", TurretAmmoOrders.send(env_s.helper.ID, 1), true)
+        env_s.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_s.do_think(1) -- drops so1
+        env_s.moves[1]._step_put()
+        clock = clock + 0.05
+        env_s.do_think(2) -- starts store trip (moves[2]) for so1
+        eq("R2 Send setup: store trip running for so1", env_s.moves[2] ~= nil and env_s.moves[2].box == so1, true)
+        env_s.moves[2]._step_pickup()
+        -- Player fires both nuclear shells so loader now holds 0 of choice!
+        rg_s.container.Inventory._remove_item(sn0)
+        rg_s.container.Inventory._remove_item(sn1)
+        sn0.Removed = true
+        sn1.Removed = true
+        -- Within 1 s of thinks, store trip is preempted and first trip starts for sn2!
+        for _ = 1, 4 do
+            clock = clock + 0.25
+            env_s.do_think(1)
+            if #env_s.moves >= 3 then break end
+        end
+        eq("R2 Send: running store trip abandoned", env_s.moves[2].Abandon, true)
+        eq("R2 Send: first trip started within 1 s for sn2",
+            env_s.moves[3] ~= nil and env_s.moves[3].box == sn2
+                and env_s.moves[3].targetContainer == rg_s.container, true)
+        -- Finish first trip -> so1 is carried back to rack afterwards!
+        env_s.moves[3]._step_pickup()
+        env_s.moves[3]._step_put()
+        clock = clock + 0.05
+        env_s.do_think(2)
+        eq("R2 Send: so1 store trip restarted after first trip",
+            env_s.moves[4] ~= nil and env_s.moves[4].box == so1, true)
+        env_s.moves[4]._step_pickup()
+        env_s.moves[4]._step_put()
+        eq("R2 Send: so1 ends up in rack", so1.Container == rack_s, true)
+        env_s.round_end_cb()
+    end
+
+    local function test_r4_send_survives_one_failure()
+        -- (a) 1 failed first trip (abandoned, sets backoff + nuclear hint) + 6 spares -> fills 6/6!
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 10, "railgunammo", 60, 0)
+        local olds, spares = {}, {}
+        for i = 1, 6 do olds[i] = env.make_shell("railgunshell", 100) end
+        for i = 1, 7 do spares[i] = env.make_shell("nuclearshell", 100, rack) end
+        local rg = env.make_railgun("Railgun", 6, olds)
+        env.items[#env.items + 1] = rg.turret
+        env.items[#env.items + 1] = rg.loader
+        env.items[#env.items + 1] = rack
+        for i = 1, 6 do env.items[#env.items + 1] = olds[i] end
+        for i = 1, 7 do env.items[#env.items + 1] = spares[i] end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R4 first-fail: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        local failed_box = env.moves[1].box
+        env.moves[1].Abandon = true -- fails first trip (sets 30 s back-off & nuclear hint!)
+        clock = clock + 0.05
+        env.do_think(2) -- must NOT stop on back-off; starts trip 2 with a different spare!
+        eq("R4 first-fail: started 2nd try with next spare",
+            env.moves[2] ~= nil and env.moves[2].box ~= failed_box, true)
+        local _, st_nuke = TurretAmmoOrders.status_data()
+        local saw_nuke_hint = false
+        for _, ev in ipairs(st_nuke.events) do
+            if ev.kind == "nuclear" then saw_nuke_hint = true end
+        end
+        eq("R4 first-fail: nuclear hint line kept", saw_nuke_hint, true)
+        sim_send_fill(env, 40)
+        local loaded = 0
+        for s = 0, 5 do
+            local it = rg.container.Inventory.GetItemAt(s)
+            if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then loaded = loaded + 1 end
+        end
+        eq("R4 first-fail: loader filled to 6/6 despite 1 failed first trip", loaded, 6)
+        env.round_end_cb()
+
+        -- (b) 1 failed top-up trip (sets 30 s top-up wait) + 5 good spares -> fills 6/6!
+        local env_tu = make_realistic_env()
+        local rack_tu = env_tu.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 10, "railgunammo", 60, 0)
+        local tu_loaded = env_tu.make_shell("nuclearshell", 100)
+        local tu_spares = {}
+        for i = 1, 6 do tu_spares[i] = env_tu.make_shell("nuclearshell", 100, rack_tu) end
+        local rg_tu = env_tu.make_railgun("Railgun", 6, { tu_loaded })
+        env_tu.items[#env_tu.items + 1] = rg_tu.turret
+        env_tu.items[#env_tu.items + 1] = rg_tu.loader
+        env_tu.items[#env_tu.items + 1] = rack_tu
+        env_tu.items[#env_tu.items + 1] = tu_loaded
+        for i = 1, 6 do env_tu.items[#env_tu.items + 1] = tu_spares[i] end
+        env_tu.do_think(10)
+        env_tu.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R4 topup-fail: Send starts", TurretAmmoOrders.send(env_tu.helper.ID, 1), true)
+        -- Fail top-up trip 1 (abandoned -> sets 30 s top-up wait) -> must continue immediately!
+        env_tu.moves[1].Abandon = true
+        clock = clock + 0.05
+        env_tu.do_think(2)
+        eq("R4 topup-fail: started 2nd try immediately despite 30 s top-up wait",
+            env_tu.moves[2] ~= nil and env_tu.moves[2].box ~= env_tu.moves[1].box, true)
+        -- Succeed trip 2 (resets consecutive failure count to 0!), then fail trip 3 (only 1 in a row -> survives!)
+        env_tu.moves[2]._step_pickup()
+        env_tu.moves[2]._step_put()
+        clock = clock + 0.05
+        env_tu.do_think(2)
+        -- Add 1 more spare so we still have enough to fill to 6 after a second non-consecutive failure!
+        local extra_sp = env_tu.make_shell("nuclearshell", 100, rack_tu)
+        env_tu.items[#env_tu.items + 1] = extra_sp
+        clock = clock + 125.0
+        env_tu.do_think(5) -- refresh scan if needed
+        env_tu.moves[3].Abandon = true -- 1 failure after a success -> must NOT stop!
+        clock = clock + 0.05
+        env_tu.do_think(2)
+        local _, ld_mid = TurretAmmoOrders.list_data()
+        eq("R4 non-consecutive failure: job stays alive (count reset on success)",
+            ld_mid.turrets[1].send_job_bot ~= nil, true)
+        sim_send_fill(env_tu, 40)
+        local tu_count = 0
+        for s = 0, 5 do
+            local it = rg_tu.container.Inventory.GetItemAt(s)
+            if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then tu_count = tu_count + 1 end
+        end
+        eq("R4 topup-fail: filled to 6/6", tu_count, 6)
+        env_tu.round_end_cb()
+
+        -- (c) Two failures in a row (timeout + completed_lost) -> stops with exact message!
+        local env_2 = make_realistic_env()
+        local rack_2 = env_2.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local f_sp1 = env_2.make_shell("nuclearshell", 100, rack_2)
+        local f_sp2 = env_2.make_shell("nuclearshell", 100, rack_2)
+        local f_sp3 = env_2.make_shell("nuclearshell", 100, rack_2)
+        local rg_2 = env_2.make_railgun("Railgun", 6, {})
+        for _, it in ipairs({ rg_2.turret, rg_2.loader, rack_2, f_sp1, f_sp2, f_sp3 }) do
+            env_2.items[#env_2.items + 1] = it
+        end
+        env_2.do_think(10)
+        env_2.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R4 2-in-a-row: Send starts", TurretAmmoOrders.send(env_2.helper.ID, 1), true)
+        -- Failure 1: 60 s timeout -> survives and starts trip 2!
+        clock = clock + 61.0
+        env_2.do_think(2)
+        local _, ld_f1 = TurretAmmoOrders.list_data()
+        eq("R4 2-in-a-row: survives 1st timeout", ld_f1.turrets[1].send_job_bot ~= nil, true)
+        eq("R4 2-in-a-row: started trip 2 with next spare",
+            env_2.moves[2] ~= nil and env_2.moves[2].box ~= env_2.moves[1].box, true)
+        -- Failure 2: completed_lost (IsCompleted=true without shell in loader) -> stops!
+        env_2.moves[2].IsCompleted = true
+        clock = clock + 0.05
+        env_2.do_think(2)
+        local _, ld_f2 = TurretAmmoOrders.list_data()
+        eq("R4 2-in-a-row: job stopped after 2 consecutive failures", ld_f2.turrets[1].send_job_bot == nil, true)
+        local _, st_f2 = TurretAmmoOrders.status_data()
+        local saw_2_failed = false
+        for _, ev in ipairs(st_f2.events) do
+            if string.find(ev.message, "send stopped (2 trips failed)", 1, true) ~= nil then
+                saw_2_failed = true
+            end
+        end
+        eq("R4 2-in-a-row: logged exact 'send stopped (2 trips failed)'", saw_2_failed, true)
+        env_2.round_end_cb()
+    end
+
+    local function test_r5_send_step_cost()
+        local env = make_realistic_env()
+        local rack = env.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local s1 = env.make_shell("nuclearshell", 100, rack)
+        local rg = env.make_railgun("Railgun", 6, {})
+        for _, it in ipairs({ rg.turret, rg.loader, rack, s1 }) do env.items[#env.items + 1] = it end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        eq("R5 cost: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+        -- Wrap Character.CharacterList and rg.turret.GetTags to count bot collections and tag reads over 60 thinks!
+        local bot_collects = 0
+        local tag_reads = 0
+        local real_char_list = Character.CharacterList
+        local orig_char_mt = getmetatable(Character)
+        Character.CharacterList = nil
+        setmetatable(Character, {
+            __index = function(_, key)
+                if key == "CharacterList" then
+                    bot_collects = bot_collects + 1
+                    return real_char_list
+                end
+                return nil
+            end,
+        })
+        local orig_get_tags = rg.turret.GetTags
+        rg.turret.GetTags = function()
+            tag_reads = tag_reads + 1
+            return orig_get_tags()
+        end
+        for _ = 1, 60 do
+            clock = clock + (1.0 / 60.0)
+            env.do_think(1)
+        end
+        setmetatable(Character, orig_char_mt)
+        Character.CharacterList = real_char_list
+        check("R5 cost: at most 5 bot collections over 60 thinks in 1 s (got " .. bot_collects .. ")",
+            bot_collects <= 5, tostring(bot_collects))
+        check("R5 cost: at most 5 tag reads over 60 thinks in 1 s (got " .. tag_reads .. ")",
+            tag_reads <= 5, tostring(tag_reads))
+        env.round_end_cb()
+    end
+
+    local function test_review_gaps()
+        -- (a) 60 s store limit -> tries next rack once, then StoreItem.
+        local env_t = make_realistic_env()
+        local r1 = env_t.make_container("Rack 1", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 60, 0)
+        local r2 = env_t.make_container("Rack 2", "railgunshellrack3",
+            { "container", "railgunammocontainer" }, 3, "railgunammo", 120, 0)
+        local n0 = env_t.make_shell("nuclearshell", 100)
+        local o1 = env_t.make_shell("railgunshell", 100)
+        local s1 = env_t.make_shell("nuclearshell", 100, r1)
+        local rg_t = env_t.make_railgun("Railgun", 2, { n0, o1 })
+        for _, it in ipairs({ rg_t.turret, rg_t.loader, r1, r2, n0, o1, s1 }) do
+            env_t.items[#env_t.items + 1] = it
+        end
+        env_t.do_think(10)
+        env_t.run_cmd({ "set", "1", "nuclearshell" })
+        eq("gap 60s-store: Send starts", TurretAmmoOrders.send(env_t.helper.ID, 1), true)
+        env_t.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_t.do_think(1) -- drops o1
+        env_t.moves[1]._step_put()
+        clock = clock + 0.05
+        env_t.do_think(2) -- starts store trip (moves[2]) to r1
+        clock = clock + 59.0
+        env_t.do_think(1)
+        eq("gap 60s-store: still running at 59 s", env_t.moves[2].Abandon, false)
+        clock = clock + 2.0 -- >= 60 s -> times out, tries r2!
+        env_t.do_think(2)
+        eq("gap 60s-store: timed out at 60 s", env_t.moves[2].Abandon, true)
+        eq("gap 60s-store: retries next rack (r2)",
+            env_t.moves[3] ~= nil and env_t.moves[3].targetContainer == r2.GetComponentString("ItemContainer"), true)
+        clock = clock + 61.0 -- retry also times out at 60 s -> StoreItem once!
+        env_t.do_think(2)
+        eq("gap 60s-store: retry timed out and called StoreItem once",
+            env_t.moves[3].Abandon == true and #env_t.store_item_calls == 1, true)
+        env_t.round_end_cb()
+
+        -- (b) carry_over_store to a new order (including fallback rack when source was nil!).
+        local env_cs = make_realistic_env()
+        local r_cs = env_cs.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local cs_n0 = env_cs.make_shell("nuclearshell", 100)
+        local cs_o1 = env_cs.make_shell("railgunshell", 100)
+        local cs_s1 = env_cs.make_shell("nuclearshell", 100) -- loose -> fallback rack!
+        local rg_cs = env_cs.make_railgun("Railgun", 2, { cs_n0, cs_o1 })
+        for _, it in ipairs({ rg_cs.turret, rg_cs.loader, r_cs, cs_n0, cs_o1, cs_s1 }) do
+            env_cs.items[#env_cs.items + 1] = it
+        end
+        env_cs.do_think(10)
+        env_cs.run_cmd({ "set", "1", "nuclearshell" })
+        local op1 = make_operate_objective(env_cs.gunner)
+        op1.Component = rg_cs.comp
+        for _ = 1, 8 do clock = clock + 0.25; env_cs.do_crew(rg_cs, op1) end
+        env_cs.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_cs.do_think(1) -- drops cs_o1
+        env_cs.moves[1]._step_put()
+        table.remove(op1.SubObjectives, 1)
+        clock = clock + 0.05
+        env_cs.do_think(1)
+        for _ = 1, 8 do
+            if #op1.SubObjectives > 0 then break end
+            clock = clock + 0.25
+            env_cs.do_crew(rg_cs, op1)
+        end
+        eq("gap carry_over_store: store trip started", env_cs.moves[2] ~= nil and env_cs.moves[2].box == cs_o1, true)
+        env_cs.moves[2]._step_pickup() -- bot carries cs_o1
+        local op2 = make_operate_objective(env_cs.gunner)
+        op2.Component = rg_cs.comp
+        clock = clock + 0.25
+        env_cs.do_crew(rg_cs, op2) -- follow_new_order carries store trip over!
+        eq("gap carry_over_store: carried over onto new order",
+            env_cs.moves[3] ~= nil and env_cs.moves[3].box == cs_o1
+                and env_cs.moves[3].targetContainer == r_cs.GetComponentString("ItemContainer"), true)
+        eq("gap carry_over_store: bot kept holding cs_o1 (DropIfFails=false)",
+            env_cs.gunner._held[cs_o1] == true, true)
+        env_cs.round_end_cb()
+
+        -- (c) Send fetches first while a store is queued.
+        local env_sf = make_realistic_env()
+        local r_sf = env_sf.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local sf_n0 = env_sf.make_shell("nuclearshell", 100)
+        local sf_o1 = env_sf.make_shell("railgunshell", 100)
+        local sf_s1 = env_sf.make_shell("nuclearshell", 100, r_sf)
+        local sf_s2 = env_sf.make_shell("nuclearshell", 100, r_sf)
+        local rg_sf = env_sf.make_railgun("Railgun", 2, { sf_n0, sf_o1 })
+        for _, it in ipairs({ rg_sf.turret, rg_sf.loader, r_sf, sf_n0, sf_o1, sf_s1, sf_s2 }) do
+            env_sf.items[#env_sf.items + 1] = it
+        end
+        env_sf.do_think(10)
+        env_sf.run_cmd({ "set", "1", "nuclearshell" })
+        eq("gap Send-first: Send starts", TurretAmmoOrders.send(env_sf.helper.ID, 1), true)
+        env_sf.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_sf.do_think(1) -- drops sf_o1 into store_queue!
+        env_sf.moves[1]._step_put()
+        -- Before next think runs store trip, loader loses both nuclear shells -> 0 choice loaded!
+        rg_sf.container.Inventory._remove_item(sf_n0)
+        rg_sf.container.Inventory._remove_item(sf_s1)
+        sf_n0.Removed = true
+        sf_s1.Removed = true
+        clock = clock + 0.05
+        env_sf.do_think(2) -- must start first trip for sf_s2 BEFORE storing sf_o1!
+        eq("gap Send-first: fetched sf_s2 before storing queued sf_o1",
+            env_sf.moves[2] ~= nil and env_sf.moves[2].box == sf_s2
+                and env_sf.moves[2].targetContainer == rg_sf.container, true)
+        env_sf.round_end_cb()
+
+        -- (d) Timed-out top-up sets NO turret back-off; (e) new gunner resets 1.5 s count;
+        -- (f) new choice clears top-up wait.
+        local env_g = make_realistic_env()
+        local r_g = env_g.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local g_n0 = env_g.make_shell("nuclearshell", 100)
+        local g_s1 = env_g.make_shell("nuclearshell", 100, r_g)
+        local g_s2 = env_g.make_shell("nuclearshell", 100, r_g)
+        local g_can = env_g.make_shell("railguncanistershell", 100, r_g)
+        local rg_g = env_g.make_railgun("Railgun", 3, { g_n0 })
+        for _, it in ipairs({ rg_g.turret, rg_g.loader, r_g, g_n0, g_s1, g_s2, g_can }) do
+            env_g.items[#env_g.items + 1] = it
+        end
+        env_g.do_think(10)
+        env_g.run_cmd({ "set", "1", "nuclearshell" })
+        local op_a = make_operate_objective(env_g.gunner)
+        local op_b = make_operate_objective(env_g.extra)
+        -- (e) Gunner A checks 1.25 s clear (6 checks: 0..1.25 s), then Gunner B takes over!
+        for _ = 1, 6 do clock = clock + 0.25; env_g.do_crew(rg_g, op_a, env_g.gunner) end
+        eq("gap new-gunner: no top-up at 1.25 s", #env_g.moves, 0)
+        -- Gunner B's 1st, 2nd, 3rd checks (+0.25, +0.50, +0.75 s) must NOT fire yet!
+        for _ = 1, 3 do clock = clock + 0.25; env_g.do_crew(rg_g, op_b, env_g.extra) end
+        eq("gap new-gunner: new gunner restarted 1.5 s count (0 moves at +0.75 s)", #env_g.moves, 0)
+        -- Advance 4 more checks (+1.0, +1.25, +1.50 s for Gunner B) -> starts top-up!
+        for _ = 1, 4 do clock = clock + 0.25; env_g.do_crew(rg_g, op_b, env_g.extra) end
+        eq("gap new-gunner: starts after full 1.5 s for new gunner", #env_g.moves, 1)
+        -- (d) Time out this top-up (60 s) -> NO turret back-off, 30 s top-up wait set!
+        clock = clock + 61.0
+        env_g.do_think(1)
+        table.remove(op_b.SubObjectives, 1)
+        local _, st_g = TurretAmmoOrders.status_data()
+        eq("gap timeout-topup: 0 turret backoffs set", #st_g.backoffs, 0)
+        for _ = 1, 8 do clock = clock + 0.25; env_g.do_crew(rg_g, op_b, env_g.extra) end
+        eq("gap timeout-topup: top-up wait blocks next top-up", #env_g.moves, 1)
+        -- (f) New choice clears top-up wait! (Set nuclearshell again -> clears topup_wait & exclusions!)
+        env_g.run_cmd({ "set", "1", "nuclearshell" })
+        for _ = 1, 8 do clock = clock + 0.25; env_g.do_crew(rg_g, op_b, env_g.extra) end
+        eq("gap new-choice: cleared top-up wait so top-up starts within 2 s", #env_g.moves, 2)
+        env_g.round_end_cb()
+
+        -- (g) Queue is empty after round end (and stop / disabled: no StoreItem, no leftover store trip).
+        local env_re = make_realistic_env()
+        local r_re = env_re.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local re_n0 = env_re.make_shell("nuclearshell", 100)
+        local re_o1 = env_re.make_shell("railgunshell", 100)
+        local re_s1 = env_re.make_shell("nuclearshell", 100, r_re)
+        local rg_re = env_re.make_railgun("Railgun", 2, { re_n0, re_o1 })
+        for _, it in ipairs({ rg_re.turret, rg_re.loader, r_re, re_n0, re_o1, re_s1 }) do
+            env_re.items[#env_re.items + 1] = it
+        end
+        env_re.do_think(10)
+        env_re.run_cmd({ "set", "1", "nuclearshell" })
+        eq("gap round-end: Send starts", TurretAmmoOrders.send(env_re.helper.ID, 1), true)
+        env_re.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_re.do_think(1) -- drops re_o1 into store_queue
+        env_re.round_end_cb()
+        eq("gap round-end: 0 StoreItem calls on round end", #env_re.store_item_calls, 0)
+        -- Next round: gunner on rg_re with re_o1 still loose must NOT start a leftover store trip!
+        local op_re = make_operate_objective(env_re.gunner)
+        local moves_before_re = #env_re.moves
+        for _ = 1, 10 do clock = clock + 0.25; env_re.do_crew(rg_re, op_re) end
+        local saw_leftover = false
+        for i = moves_before_re + 1, #env_re.moves do
+            if env_re.moves[i].box == re_o1 then saw_leftover = true end
+        end
+        eq("gap round-end: store queue is empty after round end", saw_leftover, false)
+        env_re.round_end_cb()
+
+        -- (h) Job's own store trip is not taken for a foreign MoveItem.
+        local env_fm = make_realistic_env()
+        local r_fm = env_fm.make_container("Rack", "railgunshellrack",
+            { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+        local fm_n0 = env_fm.make_shell("nuclearshell", 100)
+        local fm_o1 = env_fm.make_shell("railgunshell", 100)
+        local fm_s1 = env_fm.make_shell("nuclearshell", 100, r_fm)
+        local fm_s2 = env_fm.make_shell("nuclearshell", 100, r_fm)
+        local rg_fm1 = env_fm.make_railgun("Railgun 1", 2, { fm_n0, fm_o1 })
+        local rg_fm2 = env_fm.make_railgun("Railgun 2", 2, {})
+        for _, it in ipairs({ rg_fm1.turret, rg_fm1.loader, rg_fm2.turret, rg_fm2.loader,
+            r_fm, fm_n0, fm_o1, fm_s1, fm_s2 }) do
+            env_fm.items[#env_fm.items + 1] = it
+        end
+        env_fm.do_think(10)
+        env_fm.run_cmd({ "set", "1", "nuclearshell" })
+        env_fm.run_cmd({ "set", "2", "nuclearshell" })
+        eq("gap own-store-not-foreign: Send 1 starts", TurretAmmoOrders.send(env_fm.helper.ID, 1), true)
+        env_fm.moves[1]._step_pickup()
+        clock = clock + 0.05
+        env_fm.do_think(1) -- drops fm_o1
+        env_fm.moves[1]._step_put()
+        clock = clock + 0.05
+        env_fm.do_think(2) -- starts store trip (moves[2]) on helper.Objectives!
+        eq("gap own-store-not-foreign: store trip running",
+            env_fm.moves[2] ~= nil and env_fm.moves[2].box == fm_o1, true)
+        -- Sending the same bot to Railgun 2 must NOT refuse with "already has another MoveItem objective active"!
+        local ok_s2, msg_s2 = TurretAmmoOrders.send(env_fm.helper.ID, 2)
+        eq("gap own-store-not-foreign: Send 2 succeeds (own store trip not treated as foreign)", ok_s2, true)
+        check("gap own-store-not-foreign: no foreign error",
+            string.find(tostring(msg_s2), "another MoveItem", 1, true) == nil, tostring(msg_s2))
+        env_fm.round_end_cb()
+    end
+
+    local function test_leftovers_gunner_and_panel()
+        -- (a) Gunner gone after a drop; gone mid store trip; gone on the last store trip with a full loader.
+        for _, case in ipairs({ "after_drop", "mid_store", "last_store_full" }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local cap = case == "last_store_full" and 2 or 3
+            local loaded = {}
+            loaded[1] = env.make_shell("nuclearshell", 100)
+            local old_target = env.make_shell("railgunshell", 100)
+            if cap == 3 then
+                loaded[2] = env.make_shell("railgunshell", 100)
+                loaded[3] = old_target
+            else
+                loaded[2] = old_target
+            end
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", cap, loaded)
+            env.items[#env.items + 1] = rg.turret
+            env.items[#env.items + 1] = rg.loader
+            env.items[#env.items + 1] = rack
+            for _, sh in ipairs(loaded) do env.items[#env.items + 1] = sh end
+            env.items[#env.items + 1] = sp1
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            local op = make_operate_objective(env.gunner)
+            op.Component = rg.comp
+            local mgr = env.gunner.AIController.ObjectiveManager
+            local order_live = true
+            mgr.IsOrder = function(o) return o == op and order_live end
+            mgr.CurrentObjective = op
+            rg.comp.User = env.gunner
+            for _ = 1, 8 do clock = clock + 0.25; env.do_crew(rg, op) end
+            eq("leftover gunner (" .. case .. "): top-up started", #env.moves, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops old_target
+            env.moves[1]._step_put()
+            table.remove(op.SubObjectives, 1)
+            clock = clock + 0.05
+            env.do_think(1)
+            if case == "mid_store" or case == "last_store_full" then
+                for _ = 1, 8 do
+                    if #op.SubObjectives > 0 then break end
+                    clock = clock + 0.25
+                    env.do_crew(rg, op)
+                end
+                eq("leftover gunner (" .. case .. "): gunner store trip started",
+                    env.moves[2] ~= nil and env.moves[2].box == old_target, true)
+                env.moves[2]._step_pickup() -- gunner carrying old_target mid store trip
+            end
+            -- Gunner leaves the gun (order dismissed, User cleared) and takes a standing order elsewhere.
+            order_live = false
+            mgr.CurrentObjective = nil
+            rg.comp.User = nil
+            env.gunner._standing_order = true
+            -- Must wait 3 s before leftover starts (check at 2 s -> not started yet).
+            clock = clock + 1.1
+            env.do_think(1) -- polls/detaches old store trip if any; starts 3 s idle clock if after_drop
+            local moves_before_wait = #env.moves
+            clock = clock + 2.0
+            env.do_think(1)
+            eq("leftover gunner (" .. case .. "): waits full 3 s before starting", #env.moves, moves_before_wait)
+            -- Advance past 3 s -> leftover store trip starts with SEND_BASE_PRIORITY (75)!
+            clock = clock + 2.0
+            env.do_think(1)
+            local lo_mv = env.moves[#env.moves]
+            eq("leftover gunner (" .. case .. "): leftover store trip started for old_target",
+                #env.moves > moves_before_wait and lo_mv.box == old_target and lo_mv.BasePriority == 75, true)
+            -- Panel row must NOT say that the bot is filling while leftover trip runs!
+            local _, ld = TurretAmmoOrders.list_data()
+            local row = pm.build_row(ld.turrets[1], ld.bots)
+            eq("leftover panel (" .. case .. "): row does not say is filling",
+                string.find(row.status_text, "is filling", 1, true) == nil, true)
+            -- Complete leftover trip under standing order -> shell ends in rack, 0 StoreItem!
+            sim_top_level_moves(env, 6, 0.5)
+            eq("leftover gunner (" .. case .. "): old_target in rack", old_target.Container == rack, true)
+            eq("leftover gunner (" .. case .. "): 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- (b) First trip removal sets removed_by (detect_first_trip_removed): gunner leaves after first trip -> rack!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local o0 = env.make_shell("railgunshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { o0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, o0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            local op = make_operate_objective(env.gunner)
+            env.gunner._standing_order = true
+            clock = clock + 0.5
+            env.do_crew(rg, op)
+            eq("leftover first-trip: first trip started", #env.moves, 1)
+            env.moves[1]._step_pickup()
+            env.moves[1]._step_put() -- removes o0 from slot 0 (game calls StoreItem once on gunner)
+            table.remove(op.SubObjectives, 1)
+            clock = clock + 0.05
+            env.do_think(1) -- detect_first_trip_removed enqueues o0 with removed_by = gunner!
+            -- Gunner leaves gun immediately -> after 3 s gunner carries o0 to rack via leftover trip!
+            sim_top_level_moves(env, 12, 0.5)
+            eq("leftover first-trip: o0 carried to rack by removing gunner", o0.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- (c) Bot on another submarine does not start leftover until back on turret's sub.
+        do
+            local env = make_realistic_env()
+            local alt_sub = { ID = 9999, GetItems = function() return {} end }
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover sub-check: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            env.helper.Submarine = alt_sub
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover sub-check: no trip while bot is on another sub", #env.moves, 1)
+            env.helper.Submarine = env.sub
+            sim_top_level_moves(env, 10, 0.5)
+            eq("leftover sub-check: shell carried to rack once bot returns", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+    end
+
+    local function test_leftovers_edges_and_interruption()
+        -- (a) No rack takes it -> one StoreItem call and entry dropped.
+        do
+            local env = make_realistic_env()
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100) -- loose, no rack aboard
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover no-rack: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            eq("leftover no-rack: 0 StoreItem immediately on Send end", #env.store_item_calls, 0)
+            for _ = 1, 10 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover no-rack: StoreItem called exactly once after 3 s", #env.store_item_calls, 1)
+            eq("leftover no-rack: StoreItem called for helper and o1",
+                env.store_item_calls[1].bot == env.helper and env.store_item_calls[1].item == o1, true)
+            env.round_end_cb()
+        end
+
+        -- (b) Removing bot dead -> waits; then a second bot's Send puts the shell away (and per-bot StoreItem).
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1, sp2 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover dead-bot: Send 1 starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.helper.IsDead = true
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover dead-bot: 0 leftover trips and 0 StoreItem while removing bot dead",
+                #env.moves .. "/" .. #env.store_item_calls, "1/0")
+            -- Second bot's Send runs -> puts o1 away in rack!
+            eq("leftover dead-bot: Send 2 by extra starts", TurretAmmoOrders.send(env.extra.ID, 1), true)
+            sim_send_fill(env, 20)
+            eq("leftover dead-bot: o1 carried to rack by second bot's Send", o1.Container == rack, true)
+            env.round_end_cb()
+
+            -- Per-bot StoreItem tracking: first trip called StoreItem on bot 1 -> bot 1 dies ->
+            -- no rack aboard -> second bot's Send still asks bot 2 once!
+            local env_pb = make_realistic_env()
+            local pb_o0 = env_pb.make_shell("railgunshell", 100)
+            local pb_o1 = env_pb.make_shell("railgunshell", 100)
+            local pb_sp1 = env_pb.make_shell("nuclearshell", 100) -- loose, no rack aboard
+            local pb_sp2 = env_pb.make_shell("nuclearshell", 100)
+            local rg_pb = env_pb.make_railgun("Railgun", 2, { pb_o0, pb_o1 })
+            for _, it in ipairs({ rg_pb.turret, rg_pb.loader, pb_o0, pb_o1, pb_sp1, pb_sp2 }) do
+                env_pb.items[#env_pb.items + 1] = it
+            end
+            env_pb.do_think(10)
+            env_pb.run_cmd({ "set", "1", "nuclearshell" })
+            eq("per-bot StoreItem: Send 1 starts", TurretAmmoOrders.send(env_pb.helper.ID, 1), true)
+            env_pb.moves[1]._step_pickup()
+            env_pb.moves[1]._step_put() -- removes pb_o0, game calls StoreItem(pb_o0) on helper!
+            env_pb.helper.IsDead = true -- helper dies before storing pb_o0
+            clock = clock + 0.05
+            env_pb.do_think(2) -- detect_first_trip_removed enqueues pb_o0 with store_item_called_by[helper]=true
+            eq("per-bot StoreItem: 1 call so far (on helper)", #env_pb.store_item_calls, 1)
+            eq("per-bot StoreItem: Send 2 by extra starts", TurretAmmoOrders.send(env_pb.extra.ID, 1), true)
+            env_pb.moves[2]._step_pickup()
+            clock = clock + 0.05
+            env_pb.do_think(1) -- drops pb_o1
+            env_pb.moves[2]._step_put()
+            clock = clock + 0.05
+            env_pb.do_think(2) -- no rack takes pb_o0 -> asks extra ONCE!
+            local extra_asked = 0
+            for _, c in ipairs(env_pb.store_item_calls) do
+                if c.bot == env_pb.extra and c.item == pb_o0 then extra_asked = extra_asked + 1 end
+            end
+            eq("per-bot StoreItem: second bot asked once for pb_o0", extra_asked, 1)
+            env_pb.round_end_cb()
+        end
+
+        -- (c) Gunner takes the gun during a leftover trip -> leftover ended, requeued, gunner puts it away.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover gunner-takeover: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            -- Wait 4 s so leftover trip starts (moves[2]).
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover gunner-takeover: leftover trip started",
+                env.moves[2] ~= nil and env.moves[2].box == o1, true)
+            env.moves[2]._step_pickup() -- helper carrying o1
+            -- Gunner takes the gun -> leftover trip ended & o1 requeued!
+            local op = make_operate_objective(env.gunner)
+            rg.comp.User = env.gunner
+            clock = clock + 0.25
+            env.do_crew(rg, op)
+            eq("leftover gunner-takeover: leftover trip abandoned", env.moves[2].Abandon, true)
+            sim_gunner_fill(env, rg, op, 20)
+            eq("leftover gunner-takeover: gunner carried o1 to rack", o1.Container == rack, true)
+            eq("leftover gunner-takeover: 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- (d) Send to that bot (and Send to that turret) during a leftover trip -> accepted, shell put away later.
+        for _, target_turret in ipairs({ 2, 1 }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg1 = env.make_railgun("Railgun 1", 2, { n0, o1 })
+            local rg2 = env.make_railgun("Railgun 2", 2, {})
+            for _, it in ipairs({ rg1.turret, rg1.loader, rg2.turret, rg2.loader, rack, n0, o1, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            env.run_cmd({ "set", "2", "nuclearshell" })
+            eq("leftover send-during (" .. target_turret .. "): Send 1 starts",
+                TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            if target_turret == 1 then
+                env.run_cmd({ "set", "1", "nuclearshell" })
+            end
+            -- Wait 4 s so leftover trip starts on turret 1 (moves[2]).
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover send-during (" .. target_turret .. "): leftover trip started",
+                env.moves[2] ~= nil and env.moves[2].box == o1, true)
+            env.moves[2]._step_pickup()
+            local send_bot = target_turret == 2 and env.helper.ID or env.extra.ID
+            local ok_s, msg_s = TurretAmmoOrders.send(send_bot, target_turret)
+            eq("leftover send-during (" .. target_turret .. "): Send accepted (" .. tostring(msg_s) .. ")", ok_s, true)
+            eq("leftover send-during (" .. target_turret .. "): leftover trip ended", env.moves[2].Abandon, true)
+            sim_top_level_moves(env, 30, 0.5)
+            eq("leftover send-during (" .. target_turret .. "): o1 put away in rack later", o1.Container == rack, true)
+            eq("leftover send-during (" .. target_turret .. "): 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- (e) Leftover trip interrupted 3 times -> requeues, waits 30 s, then 60 s, then StoreItem once & stays queued.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover 3-int: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            for attempt = 1, 3 do
+                local before_n = #env.moves
+                local max_wait = ({ 5, 35, 65 })[attempt]
+                for _ = 1, max_wait do
+                    if #env.moves > before_n then break end
+                    clock = clock + 1.0
+                    env.do_think(1)
+                end
+                eq("leftover 3-int attempt " .. attempt .. ": started",
+                    #env.moves == before_n + 1 and env.moves[#env.moves].box == o1, true)
+                -- Detach objective from ObjectiveManager.Objectives -> interrupted!
+                env.helper.AIController.ObjectiveManager.Objectives = {}
+                clock = clock + 1.1
+                env.do_think(1) -- poll_store detects not attached -> interrupted!
+                if attempt < 3 then
+                    eq("leftover 3-int attempt " .. attempt .. ": 0 StoreItem yet", #env.store_item_calls, 0)
+                    local after_int = #env.moves
+                    for _ = 1, 25 do clock = clock + 1.0; env.do_think(1) end
+                    eq("leftover 3-int attempt " .. attempt .. ": waits (not started at 25 s)",
+                        #env.moves, after_int)
+                end
+            end
+            eq("leftover 3-int: StoreItem called once after 3rd interruption", #env.store_item_calls, 1)
+            local final_moves = #env.moves
+            for _ = 1, 35 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover 3-int: no 4th leftover trip", #env.moves, final_moves)
+            eq("leftover 3-int: still only 1 StoreItem call", #env.store_item_calls, 1)
+            -- Entry stayed in the queue: a later gunner carries o1 to the rack!
+            local op = make_operate_objective(env.gunner)
+            rg.comp.User = env.gunner
+            sim_gunner_fill(env, rg, op, 20)
+            eq("leftover 3-int: later gunner carries o1 to rack", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- (f) Two turrets with leftovers of the same bot: one trip at a time, both cleared.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n1 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local n2 = env.make_shell("nuclearshell", 100)
+            local o2 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg1 = env.make_railgun("Railgun 1", 2, { n1, o1 })
+            local rg2 = env.make_railgun("Railgun 2", 2, { n2, o2 })
+            for _, it in ipairs({ rg1.turret, rg1.loader, rg2.turret, rg2.loader, rack, n1, o1, n2, o2, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            env.run_cmd({ "set", "2", "nuclearshell" })
+            -- Drop o1 on Railgun 1 with helper, switch helper to Railgun 2 and drop o2, then clear both!
+            eq("leftover 2-turrets: Send 1 starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            eq("leftover 2-turrets: Send 2 starts", TurretAmmoOrders.send(env.helper.ID, 2), true)
+            env.moves[2]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2
+            env.run_cmd({ "clear", "1" })
+            env.run_cmd({ "clear", "2" })
+            -- Advance until first leftover trip starts: MUST start ONLY ONE (not two simultaneous trips)!
+            local started_before = #env.moves
+            for _ = 1, 5 do
+                if #env.moves > started_before then break end
+                clock = clock + 1.0
+                env.do_think(1)
+            end
+            eq("leftover 2-turrets: only one leftover trip started at a time", #env.moves - started_before, 1)
+            -- Even after 5 more seconds while trip 1 is still active, trip 2 must NOT start!
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover 2-turrets: second turret waits while first leftover runs", #env.moves - started_before, 1)
+            -- Complete both trips via sim_top_level_moves -> both o1 and o2 end in rack!
+            sim_top_level_moves(env, 15, 0.5)
+            eq("leftover 2-turrets: both o1 and o2 in rack",
+                o1.Container == rack and o2.Container == rack, true)
+            eq("leftover 2-turrets: 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- (g) Round end, stop (reload), and disabled clear active leftover trips and queues;
+        --     empty queues cost 0 bot collections and 0 GetItems over 60 thinks.
+        for _, clear_kind in ipairs({ "round_end", "stop", "disabled" }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("leftover " .. clear_kind .. ": Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            eq("leftover " .. clear_kind .. ": leftover trip active",
+                env.moves[2] ~= nil and env.moves[2].box == o1, true)
+            if clear_kind == "round_end" then
+                env.round_end_cb()
+            elseif clear_kind == "stop" then
+                env.stop_cb()
+            else
+                print = function() end
+                env.crew_cb({ Item = setmetatable({}, { __index = function() error("boom") end }) },
+                    { character = env.gunner, objective = make_operate_objective(env.gunner) })
+                print = real_print
+            end
+            eq("leftover " .. clear_kind .. ": active leftover trip abandoned", env.moves[2].Abandon, true)
+            eq("leftover " .. clear_kind .. ": 0 StoreItem calls", #env.store_item_calls, 0)
+            if clear_kind == "round_end" then
+                -- Empty queue cost: 60 thinks over 2 s -> 0 CharacterList reads and 0 GetItems calls!
+                env.do_think(10) -- finish round-start scan first
+                local bot_reads, item_reads = 0, 0
+                local real_chars = Character.CharacterList
+                local orig_cmt = getmetatable(Character)
+                Character.CharacterList = nil
+                setmetatable(Character, {
+                    __index = function(_, key)
+                        if key == "CharacterList" then
+                            bot_reads = bot_reads + 1
+                            return real_chars
+                        end
+                        return nil
+                    end,
+                })
+                local real_get_items = env.sub.GetItems
+                env.sub.GetItems = function()
+                    item_reads = item_reads + 1
+                    return real_get_items()
+                end
+                for _ = 1, 60 do
+                    clock = clock + (2.0 / 60.0)
+                    env.do_think(1)
+                end
+                setmetatable(Character, orig_cmt)
+                Character.CharacterList = real_chars
+                env.sub.GetItems = real_get_items
+                eq("leftover empty queue: 0 CharacterList reads over 60 thinks", bot_reads, 0)
+                eq("leftover empty queue: 0 GetItems reads over 60 thinks", item_reads, 0)
+            end
+            env.round_end_cb()
+        end
+    end
+
+    local function test_review_gaps_2()
+        -- (1) Requeue goes to the FRONT of the queue (not the tail).
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local o2 = env.make_shell("railgunshell", 100)
+            local helper_shell = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 3, { n0, o1, o2 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, o2, helper_shell, sp1 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap requeue-front: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2 (1st in queue)
+            rg.container.Inventory._set_slot(2, helper_shell) -- helper refills freed slot
+            clock = clock + 0.05
+            env.do_think(1) -- drops helper_shell (2nd in queue -> queue is [o2, helper_shell])
+            env.moves[1]._step_put()
+            clock = clock + 0.05
+            env.do_think(2) -- starts store trip (moves[2]) for o2!
+            eq("gap requeue-front: first store trip popped o2",
+                env.moves[2] ~= nil and env.moves[2].box == o2, true)
+            -- End Send by clearing -> releases store trip and requeues o2 at FRONT ([o2, helper_shell])!
+            env.run_cmd({ "clear", "1" })
+            -- Next store trip (via gunner) MUST pick o2 first, NOT helper_shell!
+            local op = make_operate_objective(env.gunner)
+            for _ = 1, 10 do
+                if #op.SubObjectives > 0 then break end
+                clock = clock + 0.25
+                env.do_crew(rg, op)
+            end
+            eq("gap requeue-front: requeued o2 picked first (front of queue)",
+                env.moves[3] ~= nil and env.moves[3].box == o2, true)
+            env.round_end_cb()
+        end
+
+        -- (2) Guard runs right before a trip starts even when check_due is false (< 0.25 s).
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 3, {})
+            for _, it in ipairs({ rg.turret, rg.loader, rack, sp1, sp2 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap guard-before-trip: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            -- Run one think so job.last_check_at is set to current clock!
+            clock = clock + 0.30
+            env.do_think(1)
+            -- Within 0.05 s (< 0.25 s, so check_due == false): complete trip 1 AND assign a bot gunner!
+            env.moves[1]._step_pickup()
+            env.moves[1]._step_put()
+            rg.comp.User = env.gunner
+            clock = clock + 0.05
+            env.do_think(1) -- settles trip 1, step_one_send_job has check_due=false -> MUST run guard before trip 2!
+            eq("gap guard-before-trip: did NOT start trip 2 when gunner took over within 0.25 s", #env.moves, 1)
+            local _, ld = TurretAmmoOrders.list_data()
+            eq("gap guard-before-trip: Send job stopped", ld.turrets[1].send_job_bot == nil, true)
+            env.round_end_cb()
+        end
+
+        -- (3) Send that finds no spare (0 loaded, no spare aboard) still runs store trips before ending!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap no-spare-store: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1 into store_queue
+            env.moves[1]._step_put()
+            -- Remove both nuclear shells from loader -> 0 choice loaded AND 0 spares aboard!
+            rg.container.Inventory._remove_item(n0)
+            rg.container.Inventory._remove_item(sp1)
+            n0.Removed = true
+            sp1.Removed = true
+            clock = clock + 0.05
+            env.do_think(1) -- settles trip 1, finds no spare, MUST start store trip for o1 BEFORE ending!
+            local _, ld = TurretAmmoOrders.list_data()
+            eq("gap no-spare-store: Send job started store trip for o1 immediately",
+                env.moves[2] ~= nil and env.moves[2].box == o1 and ld.turrets[1].send_job_bot ~= nil, true)
+            env.moves[2]._step_pickup()
+            env.moves[2]._step_put()
+            clock = clock + 0.05
+            env.do_think(2) -- finishes store trip and then ends job with no spare!
+            local _, ld2 = TurretAmmoOrders.list_data()
+            eq("gap no-spare-store: o1 in rack and job ended",
+                o1.Container == rack and ld2.turrets[1].send_job_bot == nil, true)
+            env.round_end_cb()
+        end
+
+        -- (4) Lost first trip of a Send excludes its shell so the second try picks a different spare.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local sp1 = env.make_shell("nuclearshell", 80, rack) -- lower condition -> picked first
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, {})
+            for _, it in ipairs({ rg.turret, rg.loader, rack, sp1, sp2 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap lost-first: Send starts with sp1",
+                TurretAmmoOrders.send(env.helper.ID, 1) and env.moves[1].box == sp1, true)
+            -- Mark first trip IsCompleted = true WITHOUT putting sp1 in loader (completed_lost)!
+            env.moves[1].IsCompleted = true
+            clock = clock + 0.05
+            env.do_think(2) -- excludes sp1 and starts trip 2 with sp2!
+            eq("gap lost-first: trip 2 picked sp2 (lost sp1 was excluded)",
+                env.moves[2] ~= nil and env.moves[2].box == sp2, true)
+            env.round_end_cb()
+        end
+
+        -- (5) A success in a Send job clears the turret back-off set by an earlier failed first trip.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, {})
+            for _, it in ipairs({ rg.turret, rg.loader, rack, sp1, sp2 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap clear-backoff: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1].Abandon = true -- fails first trip -> sets 30 s turret back-off!
+            clock = clock + 0.05
+            env.do_think(2) -- Send survives and starts trip 2 (sp2)
+            local _, st_before = TurretAmmoOrders.status_data()
+            eq("gap clear-backoff: back-off was active before success", #st_before.backoffs, 1)
+            env.moves[2]._step_pickup()
+            env.moves[2]._step_put()
+            clock = clock + 0.05
+            env.do_think(1) -- trip 2 completes -> clears turret back-off!
+            local _, st_after = TurretAmmoOrders.status_data()
+            eq("gap clear-backoff: back-off cleared immediately after success", #st_after.backoffs, 0)
+            env.round_end_cb()
+        end
+
+        -- (6) A rack on another submarine is never used (both off-main-sub turret and moved source rack).
+        do
+            local env = make_realistic_env()
+            local alt_sub = { ID = 8888, GetItems = function() return {} end }
+            local rack_main = env.make_container("Main Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack_main)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack_main, n0, o1, sp1 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10) -- publishes rack_main on main sub
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap other-sub-rack: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.moves[1]._step_put()
+            -- Move rack_main to alt_sub -> neither source container nor published rack may be used!
+            rack_main.Submarine = alt_sub
+            clock = clock + 0.05
+            env.do_think(2) -- cannot use rack_main -> calls StoreItem(o1), 0 store moves to rack_main!
+            eq("gap other-sub-rack (moved rack): no store trip to other-sub rack", #env.moves, 1)
+            eq("gap other-sub-rack (moved rack): fell back to StoreItem", #env.store_item_calls, 1)
+            env.round_end_cb()
+
+            -- Also test an off-main-sub turret (shuttle) with a loose spare and a published main-sub rack.
+            local env2 = make_realistic_env()
+            local shuttle_items = {}
+            local shuttle = { ID = 8889, GetItems = function() return shuttle_items end }
+            local main_rack = env2.make_container("Main Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            env2.items[#env2.items + 1] = main_rack
+            local s_n0 = env2.make_shell("nuclearshell", 100)
+            local s_o1 = env2.make_shell("railgunshell", 100)
+            local s_sp1 = env2.make_shell("nuclearshell", 100) -- loose on shuttle
+            local s_rg = env2.make_railgun("Shuttle Railgun", 2, { s_n0, s_o1 })
+            s_rg.turret.Submarine = shuttle
+            s_rg.loader.Submarine = shuttle
+            s_n0.Submarine = shuttle
+            s_o1.Submarine = shuttle
+            s_sp1.Submarine = shuttle
+            s_rg.turret.AddTag("ammowant:nuclearshell")
+            for _, it in ipairs({ s_rg.turret, s_rg.loader, s_n0, s_o1, s_sp1 }) do
+                shuttle_items[#shuttle_items + 1] = it
+            end
+            env2.do_think(10) -- publishes main_rack on main sub
+            local op_s = make_operate_objective(env2.gunner)
+            env2.gunner.Submarine = shuttle
+            for _ = 1, 8 do clock = clock + 0.25; env2.do_crew(s_rg, op_s) end
+            eq("gap other-sub-rack (shuttle): gunner top-up started", #env2.moves, 1)
+            env2.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env2.do_think(1) -- drops s_o1
+            env2.moves[1]._step_put()
+            table.remove(op_s.SubObjectives, 1)
+            clock = clock + 0.05
+            env2.do_think(1)
+            for _ = 1, 10 do clock = clock + 0.25; env2.do_crew(s_rg, op_s) end
+            eq("gap other-sub-rack (shuttle): main-sub rack not used", #env2.moves, 1)
+            eq("gap other-sub-rack (shuttle): fell back to StoreItem", #env2.store_item_calls, 1)
+            env2.round_end_cb()
+        end
+    end
+
+    local function test_leftovers_f1_to_f5()
+        -- F1: Reserved shell never starts a store trip (leftover, gunner, Send), keeps its place with no StoreItem,
+        -- next entry is taken instead, and a full loader with only reserved entries ends the Send job.
+        for _, mode in ipairs({ "leftover", "gunner", "send" }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o2 = env.make_shell("railgunshell", 50) -- lower cond -> gun 2 picks o2
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg1 = env.make_railgun("Railgun 1", 3, { n0, o1, o2 })
+            local rg2 = env.make_railgun("Railgun 2", 2, {})
+            for _, it in ipairs({ rg1.turret, rg1.loader, rg2.turret, rg2.loader, rack, n0, o1, o2, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            env.run_cmd({ "mode", "2", "one" })
+            env.run_cmd({ "set", "2", "railgunshell" })
+            -- Drop both o2 (head) and o1 (second) into gun 1's queue by refilling the freed slot once.
+            eq("F1 (" .. mode .. "): Send 1 starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2 (queue = [o2])
+            -- Fill slot 1 with sp2 and move o1 to slot 2 so loader is full again and drop_for_pending_topups drops o1!
+            rg1.container.Inventory._remove_item(o1)
+            rg1.container.Inventory._set_slot(1, sp2)
+            rg1.container.Inventory._set_slot(2, o1)
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1 (queue = [o2, o1])
+            if mode == "send" then
+                env.moves[1]._step_put() -- rg1 is now FULL (3/3 nuclearshell)
+            else
+                env.run_cmd({ "clear", "1" })
+            end
+            -- Gun 2 reserves o2 via Ivan!
+            local ok_s2, msg_s2 = TurretAmmoOrders.send(env.extra.ID, 2)
+            local mv_rg2 = env.moves[#env.moves]
+            eq("F1 (" .. mode .. "): Send Ivan to gun 2 reserves o2 (" .. tostring(msg_s2) .. ")",
+                ok_s2 and mv_rg2 ~= nil and mv_rg2.box == o2, true)
+            if mode == "leftover" then
+                for _ = 1, 6 do clock = clock + 1.0; env.do_think(1) end
+                local mv_lo = env.moves[#env.moves]
+                eq("F1 (leftover): skipped reserved o2 and started trip for o1",
+                    mv_lo ~= nil and mv_lo.box == o1, true)
+                mv_lo._step_pickup()
+                mv_lo._step_put()
+                for _ = 1, 6 do clock = clock + 1.0; env.do_think(1) end
+                eq("F1 (leftover): o1 in rack, no store trip for reserved o2, 0 StoreItem",
+                    tostring(o1.Container == rack) .. "/" .. tostring(#env.moves)
+                        .. "/" .. tostring(#env.store_item_calls),
+                    "true/3/0")
+                -- Abandon Ivan's swap on gun 2 -> o2 kept its place in gun 1's queue and now goes to rack!
+                mv_rg2.Abandon = true
+                sim_top_level_moves(env, 12, 0.5)
+                eq("F1 (leftover): after unreserve o2 kept its place and went to rack", o2.Container == rack, true)
+                eq("F1 (leftover): 0 StoreItem calls", #env.store_item_calls, 0)
+            elseif mode == "gunner" then
+                local op = make_operate_objective(env.gunner)
+                rg1.comp.User = env.gunner
+                for _ = 1, 10 do
+                    if #op.SubObjectives > 0 then break end
+                    clock = clock + 0.25
+                    env.do_crew(rg1, op)
+                end
+                local mv_g = op.SubObjectives[1]
+                eq("F1 (gunner): skipped reserved o2 and started store trip for o1",
+                    mv_g ~= nil and mv_g.box == o1, true)
+                mv_g._step_pickup()
+                mv_g._step_put()
+                table.remove(op.SubObjectives, 1)
+                for _ = 1, 10 do clock = clock + 0.25; env.do_crew(rg1, op); env.do_think(1) end
+                eq("F1 (gunner): o1 in rack, no store trip for reserved o2, 0 StoreItem",
+                    tostring(o1.Container == rack) .. "/" .. tostring(#op.SubObjectives)
+                        .. "/" .. tostring(#env.store_item_calls),
+                    "true/0/0")
+                -- Complete Ivan's swap on gun 2 -> o2 lands in rg2's loader!
+                mv_rg2._step_pickup()
+                mv_rg2._step_put()
+                clock = clock + 0.1
+                env.do_think(1)
+                eq("F1 (gunner): o2 ended in gun 2 loader", o2.Container == rg2.loader, true)
+            else
+                -- Send mode: rg1 is full (3/3 nuclearshell) with queue [o2 (reserved), o1].
+                clock = clock + 0.05
+                env.do_think(2) -- settles trip 1, skips reserved o2, starts Send store trip for o1!
+                local mv_s = env.moves[#env.moves]
+                eq("F1 (send): skipped reserved o2 and started store trip for o1",
+                    mv_s ~= nil and mv_s.box == o1, true)
+                mv_s._step_pickup()
+                mv_s._step_put()
+                clock = clock + 0.05
+                env.do_think(2) -- settles o1 store; only reserved o2 left -> Send job MUST END!
+                local _, ld = TurretAmmoOrders.list_data()
+                eq("F1 (send): o1 in rack, 0 StoreItem, Send job ended on full loader",
+                    tostring(o1.Container == rack) .. "/" .. tostring(#env.store_item_calls)
+                        .. "/" .. tostring(ld.turrets[1].send_job_bot == nil),
+                    "true/0/true")
+                -- Complete Ivan's swap -> o2 lands in gun 2 loader!
+                mv_rg2._step_pickup()
+                mv_rg2._step_put()
+                clock = clock + 0.1
+                env.do_think(1)
+                eq("F1 (send): o2 ended in gun 2 loader", o2.Container == rg2.loader, true)
+            end
+            env.round_end_cb()
+        end
+
+        -- F2: api_send ends a leftover trip carrying a usable shell of the wanted type and accepts Send
+        -- (both console path and cached panel path); queued entry is forgotten once shell sits in loader.
+        for _, use_cached in ipairs({ false, true }) do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F2 (cached=" .. tostring(use_cached) .. "): Send 1 starts",
+                TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.moves[1]._step_put()
+            env.run_cmd({ "clear", "1" })
+            -- Wait 4 s so Hank starts leftover trip for o1 and picks o1 up.
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            local mv_lo = env.moves[#env.moves]
+            eq("F2 (cached=" .. tostring(use_cached) .. "): leftover trip started for o1",
+                mv_lo ~= nil and mv_lo.box == o1, true)
+            mv_lo._step_pickup() -- Hank is carrying o1 now!
+            env.run_cmd({ "set", "1", "railgunshell" })
+            local opts = use_cached and { turret_id = rg.turret.ID } or nil
+            local ok_s, msg_s = TurretAmmoOrders.send(env.extra.ID, 1, opts)
+            eq("F2 (cached=" .. tostring(use_cached) .. "): Send accepted (" .. tostring(msg_s) .. ")", ok_s, true)
+            eq("F2 (cached=" .. tostring(use_cached) .. "): leftover trip ended", mv_lo.Abandon, true)
+            local mv_send = env.moves[#env.moves]
+            eq("F2 (cached=" .. tostring(use_cached) .. "): Send picked o1", mv_send.box == o1, true)
+            -- Complete Ivan's Send -> o1 sits in rg.loader!
+            mv_send._step_pickup()
+            mv_send._step_put()
+            local after_send = #env.moves
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            local o1_moved_again = false
+            for i = after_send + 1, #env.moves do
+                if env.moves[i].box == o1 then o1_moved_again = true end
+            end
+            local o1_store_calls = 0
+            for _, c in ipairs(env.store_item_calls) do
+                if c.item == o1 then o1_store_calls = o1_store_calls + 1 end
+            end
+            eq("F2 (cached=" .. tostring(use_cached) .. "): o1 ended in loader and entry forgotten",
+                tostring(o1.Container == rg.loader) .. "/" .. tostring(o1_moved_again)
+                    .. "/" .. tostring(o1_store_calls),
+                "true/false/0")
+            env.round_end_cb()
+        end
+
+        -- F3: Head entry whose removing bot is dead, on another sub, or busy keeps its place and does not block behind.
+        for _, block_kind in ipairs({ "dead", "other_sub", "busy" }) do
+            local env = make_realistic_env()
+            local alt_sub = { ID = 9991, GetItems = function() return {} end }
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local o2 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 3, { n0, o1, o2 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, o2, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            -- Hank drops o2 (head of queue).
+            eq("F3 (" .. block_kind .. "): Send Hank starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2 (removed_by = Hank)
+            env.moves[1]._step_put()
+            env.run_cmd({ "clear", "1" })
+            -- Ivan drops o1 (second in queue).
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F3 (" .. block_kind .. "): Send Ivan starts", TurretAmmoOrders.send(env.extra.ID, 1), true)
+            env.moves[2]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1 (removed_by = Ivan)
+            env.moves[2]._step_put()
+            env.run_cmd({ "clear", "1" })
+            -- Block head entry's bot (Hank).
+            local foreign_mv = {
+                _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                Identifier = { Value = "move item" },
+                IsCompleted = false,
+                Abandon = false,
+            }
+            if block_kind == "dead" then
+                env.helper.IsDead = true
+            elseif block_kind == "other_sub" then
+                env.helper.Submarine = alt_sub
+            else
+                env.helper.AIController.ObjectiveManager.Objectives = { foreign_mv }
+            end
+            -- Ivan's entry (o1, behind o2) MUST go to the rack while Hank's o2 stays queued!
+            sim_top_level_moves(env, 12, 0.5)
+            eq("F3 (" .. block_kind .. "): o1 carried to rack despite blocked head o2",
+                o1.Container == rack, true)
+            eq("F3 (" .. block_kind .. "): blocked head o2 stays on floor (not lost, 0 StoreItem)",
+                tostring(o2.Container == nil) .. "/" .. tostring(#env.store_item_calls), "true/0")
+            -- Now unblock head (or send a gunner if dead) -> o2 goes to rack too!
+            if block_kind == "dead" then
+                local op = make_operate_objective(env.gunner)
+                rg.comp.User = env.gunner
+                sim_gunner_fill(env, rg, op, 20)
+            elseif block_kind == "other_sub" then
+                env.helper.Submarine = env.sub
+                sim_top_level_moves(env, 12, 0.5)
+            else
+                env.helper.AIController.ObjectiveManager.Objectives = {}
+                sim_top_level_moves(env, 12, 0.5)
+            end
+            eq("F3 (" .. block_kind .. "): head o2 also carried to rack once unblocked",
+                o2.Container == rack, true)
+            eq("F3 (" .. block_kind .. "): 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- F4(a): Bot with a standing order held up for 62 s with ONE rack -> shell still queued, retry puts it in rack.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.helper._standing_order = true
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F4 62s: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            -- Wait 4 s so try 1 starts.
+            for _ = 1, 5 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 62s: try 1 started", env.moves[2] ~= nil and env.moves[2].box == o1, true)
+            -- Hold bot up for 62 s -> try 1 times out, 0 StoreItem, entry requeued with 30 s wait and cleared racks!
+            for _ = 1, 62 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 62s: try 1 timed out and abandoned, 0 StoreItem",
+                tostring(env.moves[2].Abandon) .. "/" .. tostring(#env.store_item_calls), "true/0")
+            -- Still waiting during 30 s cooldown (at +20 s -> no try 2 yet).
+            for _ = 1, 20 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 62s: no try 2 before 30 s wait", #env.moves, 2)
+            -- Advance past 30 s and complete try 2 -> o1 ends in the SAME single rack!
+            sim_top_level_moves(env, 30, 0.5)
+            eq("F4 62s: try 2 put o1 into the single rack", o1.Container == rack, true)
+            eq("F4 62s: 0 StoreItem calls", #env.store_item_calls, 0)
+            env.round_end_cb()
+        end
+
+        -- F4(b): Bot with a standing order held up for 230 s (and past 3rd try) with ONE rack ->
+        -- shell stays queued and a later gunner puts it in the rack!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.helper._standing_order = true
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F4 230s: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            -- Hold bot up for 230 s -> 3rd try is under way after about 220 s, 0 StoreItem yet!
+            for _ = 1, 230 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 230s: 3rd leftover try started, shell not lost",
+                #env.moves == 4 and env.moves[4].box == o1, true)
+            -- Hold bot up another 70 s so try 3 also times out -> StoreItem once (did not run under order), no 4th try.
+            for _ = 1, 70 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 230s: 1 StoreItem call after 3 tries (did not run under order)",
+                tostring(#env.store_item_calls) .. "/" .. tostring(env.store_item_calls[1].ran), "1/false")
+            local moves_after_3 = #env.moves
+            for _ = 1, 40 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 230s: no 4th leftover try after giving up", #env.moves, moves_after_3)
+            -- Later gunner takes the gun -> puts o1 in the single rack!
+            local op = make_operate_objective(env.gunner)
+            rg.comp.User = env.gunner
+            sim_gunner_fill(env, rg, op, 20)
+            eq("F4 230s: later gunner puts o1 into the single rack", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- F4(c): Bot without a standing order after 3 abandoned leftover tries -> one StoreItem call.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.helper._standing_order = false
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F4 no-order: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            for attempt = 1, 3 do
+                local before_n = #env.moves
+                local max_w = ({ 5, 35, 65 })[attempt]
+                for _ = 1, max_w do
+                    if #env.moves > before_n then break end
+                    clock = clock + 1.0
+                    env.do_think(1)
+                end
+                eq("F4 no-order attempt " .. attempt .. ": started",
+                    #env.moves == before_n + 1 and env.moves[#env.moves].box == o1, true)
+                env.moves[#env.moves].Abandon = true
+                clock = clock + 1.1
+                env.do_think(1)
+            end
+            eq("F4 no-order: 1 StoreItem call after 3 tries (ran=true)",
+                tostring(#env.store_item_calls) .. "/" .. tostring(env.store_item_calls[1].ran), "1/true")
+            local after_3 = #env.moves
+            for _ = 1, 40 do clock = clock + 1.0; env.do_think(1) end
+            eq("F4 no-order: no 4th leftover try and still 1 StoreItem call",
+                tostring(#env.moves == after_3) .. "/" .. tostring(#env.store_item_calls), "true/1")
+            env.round_end_cb()
+        end
+
+        -- F5: Target on bot's new gun -> no trip; target gone -> trip (not called off if target returns);
+        -- target field unavailable -> no trip while bot mans a gun, starts once off the gun.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg1 = env.make_railgun("Railgun 1", 2, { n0, o1 })
+            local rg2 = env.make_railgun("Railgun 2", 2, {})
+            for _, it in ipairs({ rg1.turret, rg1.loader, rg2.turret, rg2.loader, rack, n0, o1, sp1 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F5 target: Send starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            -- Hank now mans Railgun 2 which has a target!
+            rg2.comp.User = env.helper
+            rg2.comp.currentTarget = { ID = 555 }
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("F5 target: no leftover trip while bot's new gun has a target", #env.moves, 1)
+            -- Target gone -> leftover trip starts!
+            rg2.comp.currentTarget = nil
+            for _ = 1, 3 do
+                if #env.moves > 1 then break end
+                clock = clock + 1.0
+                env.do_think(1)
+            end
+            eq("F5 target: leftover trip starts once target is gone",
+                #env.moves == 2 and env.moves[2].box == o1, true)
+            -- Target reappears after trip started -> NOT called off, shell ends in rack!
+            rg2.comp.currentTarget = { ID = 556 }
+            clock = clock + 1.1
+            env.do_think(1)
+            eq("F5 target: started trip not called off when target reappears", env.moves[2].Abandon, false)
+            sim_top_level_moves(env, 6, 0.5)
+            eq("F5 target: o1 ended in rack", o1.Container == rack, true)
+            env.round_end_cb()
+
+            -- Field not available (fail_turret_target = true): no trip while manning a gun, trip once off the gun.
+            local env_nf = make_realistic_env({ fail_turret_target = true })
+            local rack_nf = env_nf.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local nf_n0 = env_nf.make_shell("nuclearshell", 100)
+            local nf_o1 = env_nf.make_shell("railgunshell", 100)
+            local nf_sp1 = env_nf.make_shell("nuclearshell", 100, rack_nf)
+            local nf_rg1 = env_nf.make_railgun("Railgun 1", 2, { nf_n0, nf_o1 })
+            local nf_rg2 = env_nf.make_railgun("Railgun 2", 2, {})
+            for _, it in ipairs({
+                nf_rg1.turret, nf_rg1.loader, nf_rg2.turret, nf_rg2.loader, rack_nf, nf_n0, nf_o1, nf_sp1,
+            }) do
+                env_nf.items[#env_nf.items + 1] = it
+            end
+            env_nf.do_think(10)
+            env_nf.run_cmd({ "set", "1", "nuclearshell" })
+            eq("F5 no-field: Send starts", TurretAmmoOrders.send(env_nf.helper.ID, 1), true)
+            env_nf.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env_nf.do_think(1) -- drops nf_o1
+            env_nf.run_cmd({ "clear", "1" })
+            nf_rg2.comp.User = env_nf.helper -- mans gun 2 (no target set, but field unavailable -> treat as target)
+            for _ = 1, 8 do clock = clock + 1.0; env_nf.do_think(1) end
+            eq("F5 no-field: no leftover trip while bot mans a gun", #env_nf.moves, 1)
+            nf_rg2.comp.User = nil
+            sim_top_level_moves(env_nf, 10, 0.5)
+            eq("F5 no-field: o1 carried to rack once bot leaves gun", nf_o1.Container == rack_nf, true)
+            env_nf.round_end_cb()
+        end
+
+        -- Review gaps N1, N2, N4, N6, N7 (refuter-tao-fill-3.md).
+        -- N1: turret has a pending swap (Load one -> no Send job) -> no leftover trip starts until swap ends.
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp_can = env.make_shell("railguncanistershell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1, sp_can }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap N1: Send Hank drops o1", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1 (removed_by = Hank)
+            env.moves[1]._step_put()
+            env.run_cmd({ "mode", "1", "one" }) -- ends Send job; Load one creates NO Send job
+            env.run_cmd({ "set", "1", "railguncanistershell" })
+            eq("gap N1: Load-one Send Ivan creates pending swap only",
+                TurretAmmoOrders.send(env.extra.ID, 1), true)
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("gap N1: Hank starts no leftover while turret has pending swap", #env.moves, 2)
+            env.moves[2]._step_pickup()
+            env.moves[2]._step_put()
+            sim_top_level_moves(env, 12, 0.5)
+            eq("gap N1: o1 carried to rack once pending swap finishes", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- N2: turret has an active Send job with no pending swap (waiting on foreign MoveItem) -> no leftover trip!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 3, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            -- Fill slot 2 so Hank drops o1 into queue, then clear.
+            local o2 = env.make_shell("railgunshell", 100)
+            env.items[#env.items + 1] = o2
+            rg.container.Inventory._set_slot(2, o2)
+            eq("gap N2: Send Hank drops o2", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o2 (removed_by = Hank)
+            env.run_cmd({ "clear", "1" })
+            -- Now Ivan starts a Send job on the same turret, completes trip 1, then gets a foreign MoveItem so
+            -- send_jobs[1] stays alive with state.pending[1] == nil and active_store[1] == nil!
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap N2: Send Ivan starts", TurretAmmoOrders.send(env.extra.ID, 1), true)
+            env.moves[2]._step_pickup()
+            env.moves[2]._step_put()
+            local foreign_mv = {
+                _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                Identifier = { Value = "move item" },
+                IsCompleted = false,
+                Abandon = false,
+            }
+            env.extra.AIController.ObjectiveManager.Objectives = { foreign_mv }
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("gap N2: Hank starts no leftover while Ivan's Send job is active on turret", #env.moves, 2)
+            env.extra.AIController.ObjectiveManager.Objectives = {}
+            sim_send_fill(env, 20)
+            eq("gap N2: o2 carried to rack once Send job resumes", o2.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- N4: removing bot has a pending swap (no Send job) on another turret -> no leftover trip!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local sp2 = env.make_shell("nuclearshell", 100, rack)
+            local rg1 = env.make_railgun("Railgun 1", 2, { n0, o1 })
+            local rg2 = env.make_railgun("Railgun 2", 2, {})
+            for _, it in ipairs({ rg1.turret, rg1.loader, rg2.turret, rg2.loader, rack, n0, o1, sp1, sp2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap N4: Send Hank drops o1 on rg1", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.moves[1]._step_put()
+            env.run_cmd({ "clear", "1" })
+            env.run_cmd({ "mode", "2", "one" }) -- Load one -> NO Send job on rg2!
+            env.run_cmd({ "set", "2", "nuclearshell" })
+            eq("gap N4: Load-one Send Hank to rg2", TurretAmmoOrders.send(env.helper.ID, 2), true)
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("gap N4: Hank starts no leftover while pending swap runs on rg2", #env.moves, 2)
+            env.moves[2]._step_pickup()
+            env.moves[2]._step_put()
+            sim_top_level_moves(env, 12, 0.5)
+            eq("gap N4: o1 carried to rack once pending swap ends", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- N6: removing bot has a foreign top-level MoveItem -> no leftover trip until it finishes!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap N6: Send Hank drops o1", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            env.helper.AIController.ObjectiveManager.Objectives = {
+                {
+                    _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                    Identifier = { Value = "move item" },
+                    IsCompleted = false,
+                    Abandon = false,
+                },
+            }
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("gap N6: no leftover trip while bot has foreign MoveItem", #env.moves, 1)
+            env.helper.AIController.ObjectiveManager.Objectives = {}
+            sim_top_level_moves(env, 12, 0.5)
+            eq("gap N6: o1 carried to rack once foreign MoveItem ends", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+
+        -- N7: bot gunner on the turret blocks leftover trips until gunner leaves!
+        do
+            local env = make_realistic_env()
+            local rack = env.make_container("Rack", "railgunshellrack",
+                { "container", "railgunammocontainer" }, 6, "railgunammo", 60, 0)
+            local n0 = env.make_shell("nuclearshell", 100)
+            local o1 = env.make_shell("railgunshell", 100)
+            local sp1 = env.make_shell("nuclearshell", 100, rack)
+            local rg = env.make_railgun("Railgun", 2, { n0, o1 })
+            for _, it in ipairs({ rg.turret, rg.loader, rack, n0, o1, sp1 }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "nuclearshell" })
+            eq("gap N7: Send Hank drops o1", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1) -- drops o1
+            env.run_cmd({ "clear", "1" })
+            rg.comp.User = env.gunner
+            for _ = 1, 8 do clock = clock + 1.0; env.do_think(1) end
+            eq("gap N7: no leftover trip while a bot gunner is on the gun", #env.moves, 1)
+            rg.comp.User = nil
+            sim_top_level_moves(env, 12, 0.5)
+            eq("gap N7: o1 carried to rack once gunner leaves", o1.Container == rack, true)
+            env.round_end_cb()
+        end
+    end
+
+    -- Shells that could not be put away stay queued, wait, and are tried again.
+    local RACK_TAGS = { "container", "railgunammocontainer" }
+
+    -- One railgun and one rack: the loader holds one chosen shell and olds_n old ones, the spares lie loose. The rack
+    -- has room for rack_room shells; blockers fill the rest. more_racks_x: where further, empty racks stand.
+    local function make_put_away_env(olds_n, spares_n, rack_room, more_racks_x)
+        local env = make_realistic_env()
+        env.rack = env.make_container("Rack", "railgunshellrack", RACK_TAGS, 6, "railgunammo", 60, 0)
+        env.olds, env.blockers = {}, {}
+        local loaded = { env.make_shell("nuclearshell", 100) }
+        for i = 1, olds_n do
+            env.olds[i] = env.make_shell("railgunshell", 100)
+            loaded[i + 1] = env.olds[i]
+        end
+        for i = 1, 6 - rack_room do
+            env.blockers[i] = env.make_shell("railguncanistershell", 100, env.rack)
+        end
+        env.rg = env.make_railgun("Railgun", olds_n + 1, loaded)
+        local function add(it) env.items[#env.items + 1] = it end
+        add(env.rg.turret)
+        add(env.rg.loader)
+        add(env.rack)
+        env.more_racks = {}
+        for i, x in ipairs(more_racks_x or {}) do
+            env.more_racks[i] = env.make_container("Rack " .. (i + 1), "railgunshellrack", RACK_TAGS, 6,
+                "railgunammo", x, 0)
+            add(env.more_racks[i])
+        end
+        for _, sh in ipairs(loaded) do add(sh) end
+        for _, sh in ipairs(env.blockers) do add(sh) end
+        for _ = 1, spares_n do add(env.make_shell("nuclearshell", 100)) end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        function env.count_in_rack()
+            local n = 0
+            for i = 1, olds_n do
+                if env.olds[i].Container == env.rack then n = n + 1 end
+            end
+            return n
+        end
+        function env.count_trips(shell)
+            local n = 0
+            for _, move in ipairs(env.moves) do
+                if move.box == shell then n = n + 1 end
+            end
+            return n
+        end
+        function env.count_loaded()
+            local n = 0
+            for s = 0, olds_n do
+                local it = env.rg.container.Inventory.GetItemAt(s)
+                if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then n = n + 1 end
+            end
+            return n
+        end
+        return env
+    end
+
+    -- A gunner on the gun for so many seconds. A move for which is_blocked(move) is true is abandoned, others work.
+    local function run_gunner(env, op, seconds, is_blocked)
+        for _ = 1, math.ceil(seconds / 0.25) do
+            clock = clock + 0.25
+            env.do_crew(env.rg, op)
+            local move = op.SubObjectives[1]
+            if move ~= nil then
+                if is_blocked ~= nil and is_blocked(move) then
+                    move.Abandon = true
+                else
+                    move._step_pickup()
+                    env.do_think(1)
+                    move._step_put()
+                end
+                table.remove(op.SubObjectives, 1)
+            end
+            env.do_think(1)
+        end
+    end
+
+    local function wait_seconds(env, seconds)
+        for _ = 1, seconds do
+            clock = clock + 1.0
+            env.do_think(1)
+        end
+    end
+
+    local function test_put_away_retries()
+        -- (a) Gunner, one rack, one failed trip: top-ups go on meanwhile, and the retry works.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            local op = make_operate_objective(env.gunner)
+            local fails = 0
+            local function block_first_store(move)
+                if move.box == env.olds[2] and fails == 0 then
+                    fails = 1
+                    return true
+                end
+                return false
+            end
+            run_gunner(env, op, 20, block_first_store)
+            eq("retry gunner: the first carry failed", fails, 1)
+            eq("retry gunner: the waiting shell does not hold up the top-ups", env.count_loaded(), 3)
+            eq("retry gunner: both old shells wait, no second trip meanwhile",
+                env.count_trips(env.olds[2]) .. "/" .. env.count_trips(env.olds[1]), "1/0")
+            run_gunner(env, op, 20, block_first_store)
+            eq("retry gunner: both are in the only rack after the wait", env.count_in_rack(), 2)
+            local moves_done = #env.moves
+            run_gunner(env, op, 120)
+            eq("retry gunner: nothing is left to carry", #env.moves, moves_done)
+            env.round_end_cb()
+        end
+
+        -- (b) Send, one rack, the carry times out: the job goes on and ends, then the same bot tries again.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            eq("retry Send: starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.moves[1]._step_put()
+            clock = clock + 0.05
+            env.do_think(2)
+            eq("retry Send: carries the old shell", env.moves[2] ~= nil and env.moves[2].box == env.olds[2], true)
+            clock = clock + 61.0
+            env.do_think(2)
+            eq("retry Send: the next top-up starts at once", env.moves[3] ~= nil
+                and env.moves[3].targetContainer == env.rg.container, true)
+            sim_send_fill(env, 10)
+            eq("retry Send: the loader is full while the old shell waits",
+                env.count_loaded() .. "/" .. tostring(env.olds[2].Container == nil), "3/true")
+            sim_top_level_moves(env, 40, 1.0)
+            eq("retry Send: both old shells are in the rack", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- (c) Every rack full: the loader still fills, nothing is tried or logged over and over, and once a rack has
+        -- room the old shells go there, with a gunner on the gun.
+        do
+            local env = make_put_away_env(5, 5, 0)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 40)
+            eq("full racks gunner: the loader fills", env.count_loaded(), 6)
+            local moves_full = #env.moves
+            printed = {}
+            run_gunner(env, op, 300)
+            eq("full racks gunner: no trips while no rack has room", #env.moves, moves_full)
+            eq("full racks gunner: no log lines", #printed, 0)
+            eq("full racks gunner: StoreItem once per shell", #env.store_item_calls, 5)
+            for i = 1, 3 do env.blockers[i].Drop(nil) end
+            run_gunner(env, op, 60)
+            eq("full racks gunner: three shells fill the three free places", env.count_in_rack(), 3)
+            for i = 4, 6 do env.blockers[i].Drop(nil) end
+            run_gunner(env, op, 60)
+            eq("full racks gunner: all old shells end in the rack", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- (d) Every rack full after a Send, and no gunner: the bot that took the shells out carries them later.
+        do
+            local env = make_put_away_env(2, 2, 0)
+            eq("full racks Send: starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            sim_send_fill(env, 20)
+            eq("full racks Send: the loader fills", env.count_loaded(), 3)
+            local moves_full = #env.moves
+            wait_seconds(env, 300)
+            eq("full racks Send: no trips while no rack has room", #env.moves, moves_full)
+            -- Two shells were fired: another Send is not held up by the waiting shells.
+            for slot = 1, 2 do
+                env.rg.container.Inventory._remove_item(env.rg.container.Inventory.GetItemAt(slot))
+                env.items[#env.items + 1] = env.make_shell("nuclearshell", 100)
+            end
+            clock = clock + 130.0
+            env.do_think(10)
+            eq("full racks Send: a second Send starts", TurretAmmoOrders.send(env.extra.ID, 1), true)
+            sim_send_fill(env, 10)
+            eq("full racks Send: and fills the loader with two trips",
+                env.count_loaded() .. "/" .. (#env.moves - moves_full), "3/2")
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            sim_top_level_moves(env, 45, 1.0)
+            eq("full racks Send: both old shells end in the rack", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- (e) A rack nobody can reach: the waits grow, so the gunner is not sent away all the time.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 900, function(move) return move.box == env.olds[1] end)
+            local trips = env.count_trips(env.olds[1])
+            check("unreachable rack: 4 to 7 trips in 15 minutes", trips >= 4 and trips <= 7, tostring(trips))
+            eq("unreachable rack: StoreItem once", #env.store_item_calls, 1)
+            env.round_end_cb()
+            local moves_end = #env.moves
+            wait_seconds(env, 300)
+            eq("unreachable rack: the round end clears the queue", #env.moves, moves_end)
+        end
+
+        -- (f) The move could not be built: the shell stays queued.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            env.fail_moves_to(env.rack)
+            run_gunner(env, op, 10)
+            eq("no move object: the loader fills, the old shell is on the floor",
+                env.count_loaded() .. "/" .. tostring(env.olds[1].Container == nil), "2/true")
+            env.fail_moves_to(nil)
+            run_gunner(env, op, 35)
+            eq("no move object: the shell is carried later", env.count_in_rack(), 1)
+            env.round_end_cb()
+        end
+
+        -- (g) A waiting shell that is loaded into another gun and taken out there is queued once, not twice.
+        do
+            local env = make_put_away_env(1, 1, 0)
+            local rg2 = env.make_railgun("Railgun 2", 2, { env.make_shell("nuclearshell", 100) })
+            local spare2 = env.make_shell("nuclearshell", 90)
+            for _, it in ipairs({ rg2.turret, rg2.loader, rg2.container.Inventory.GetItemAt(0), spare2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.items[#env.items + 1] = env.make_shell("nuclearshell", 80)
+            clock = clock + 20.0
+            env.do_think(10)
+            env.run_cmd({ "set", "2", "nuclearshell" })
+            eq("two queues: Send 1 starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            sim_send_fill(env, 10)
+            rg2.container.Inventory._set_slot(1, env.olds[1])
+            eq("two queues: Send 2 starts", TurretAmmoOrders.send(env.extra.ID, 2), true)
+            sim_send_fill(env, 10)
+            eq("two queues: the old shell is out again", env.olds[1].Container == nil, true)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            wait_seconds(env, 40)
+            eq("two queues: one bot goes for it, not two", env.count_trips(env.olds[1]), 1)
+            env.round_end_cb()
+        end
+    end
+
+    -- The same with trips that take time: 6 s for a new shell, carry_time for an old one. Returns the seconds away from
+    -- the gun, the seconds until the loader was full, and the number of carry trips.
+    local function run_timed_gunner(env, op, seconds, carry_time, is_blocked)
+        local begun, trip_start = clock, clock
+        local away, full_after, carries = 0, nil, 0
+        while clock - begun < seconds do
+            clock = clock + 0.25
+            local move = op.SubObjectives[1]
+            if move == nil then
+                env.do_crew(env.rg, op)
+                trip_start = clock
+            else
+                away = away + 0.25
+                local is_old = move.box.Prefab.Identifier.Value == "railgunshell"
+                if clock - trip_start >= (is_old and carry_time or 6) then
+                    carries = carries + (is_old and 1 or 0)
+                    if is_old and is_blocked(move) then
+                        move.Abandon = true
+                    else
+                        move._step_pickup()
+                        env.do_think(1)
+                        move._step_put()
+                    end
+                    table.remove(op.SubObjectives, 1)
+                end
+            end
+            env.do_think(1)
+            if full_after == nil and env.count_loaded() == #env.olds + 1 then
+                full_after = clock - begun
+            end
+        end
+        return away, full_after, carries
+    end
+
+    local function count_in(rack, shells)
+        local n = 0
+        for _, shell in ipairs(shells) do
+            if shell.Container == rack then n = n + 1 end
+        end
+        return n
+    end
+
+    -- The wait after a failed round is one per gun, however many old shells it has.
+    local function test_shared_put_away_wait()
+        local function is_carry(move) return move.box.Prefab.Identifier.Value == "railgunshell" end
+
+        -- (a) Five old shells and a rack nobody can reach, 30 minutes, for short and long failing trips. When the rack
+        -- can be reached again, all five go there one after the other.
+        for _, case in ipairs({ { 3, 5, 60 }, { 15, 10, 70 }, { 60, 30, 120 } }) do
+            local carry_time, max_away_pct, max_full = case[1], case[2], case[3]
+            local env = make_put_away_env(5, 5, 6)
+            local op = make_operate_objective(env.gunner)
+            local away, full_after, carries = run_timed_gunner(env, op, 1800, carry_time, is_carry)
+            local label = "five shells, " .. carry_time .. " s trips"
+            check(label .. ": the gunner is away at most " .. max_away_pct .. " % of the time",
+                away / 18 <= max_away_pct, tostring(away / 18))
+            check(label .. ": the loader is full within " .. max_full .. " s",
+                full_after ~= nil and full_after <= max_full, tostring(full_after))
+            check(label .. ": 7 to 11 trips", carries >= 7 and carries <= 11, tostring(carries))
+            for _ = 1, 1000 do
+                if env.count_in_rack() > 0 then break end
+                run_gunner(env, op, 0.25)
+            end
+            eq(label .. ": the first is carried once the rack can be reached", env.count_in_rack(), 1)
+            run_gunner(env, op, 15)
+            eq(label .. ": the others follow without a new wait", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- (b) A carry that works resets the count: the next failure waits 30 s again, not 4 minutes.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 215, is_carry)
+            local before = #env.moves
+            eq("count reset: three failed rounds in 215 s",
+                env.count_trips(env.olds[1]) + env.count_trips(env.olds[2]), 3)
+            local done = false
+            local function is_blocked_after_one(move)
+                if not is_carry(move) then return false end
+                if done then return true end
+                done = true
+                return false
+            end
+            for _ = 1, 200 do
+                if #env.moves >= before + 2 then break end
+                run_gunner(env, op, 0.25, is_blocked_after_one)
+            end
+            eq("count reset: one carry works, the next one fails", env.count_in_rack(), 1)
+            run_gunner(env, op, 25)
+            eq("count reset: it waits", env.count_in_rack(), 1)
+            run_gunner(env, op, 10)
+            eq("count reset: but only 30 s", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- (c) The two nearest racks cannot be reached, a third one can: every shell gets there, for a gunner and, with
+        -- nobody on the gun, for the bot that took the shells out. The bad racks are tried once each.
+        for _, via in ipairs({ "gunner", "leftover" }) do
+            local env = make_put_away_env(5, 5, 6, { 120, 200 })
+            local mid, far = env.more_racks[1], env.more_racks[2]
+            local far_container = far.GetComponentString("ItemContainer")
+            local bad = 0
+            local function is_bad(move)
+                if not is_carry(move) or move.targetContainer == far_container then
+                    return false
+                end
+                bad = bad + 1
+                return true
+            end
+            if via == "gunner" then
+                run_gunner(env, make_operate_objective(env.gunner), 90, is_bad)
+            else
+                -- Fill with every rack full, then make room.
+                local blockers = {}
+                for _, rack in ipairs({ env.rack, mid, far }) do
+                    for _ = 1, 6 do blockers[#blockers + 1] = env.make_shell("railguncanistershell", 100, rack) end
+                end
+                TurretAmmoOrders.send(env.helper.ID, 1)
+                sim_send_fill(env, 20)
+                for _, shell in ipairs(blockers) do shell.Drop(nil) end
+                local seen = #env.moves
+                for _ = 1, 200 do
+                    clock = clock + 1.0
+                    env.do_think(1)
+                    local move = env.moves[#env.moves]
+                    if #env.moves > seen then
+                        seen = #env.moves
+                        if is_bad(move) then
+                            move.Abandon = true
+                        else
+                            move._step_pickup()
+                            move._step_put()
+                        end
+                    end
+                end
+            end
+            eq("three racks (" .. via .. "): all old shells are in the one that works", count_in(far, env.olds), 5)
+            eq("three racks (" .. via .. "): the others were tried once each", bad, 2)
+            env.round_end_cb()
+        end
+
+        -- (d) The near rack cannot be reached and the far one has room for two: those two get there, the rest wait
+        -- without wearing the gunner out, and follow once there is room, or once the near rack can be reached.
+        for _, change in ipairs({ "room", "near rack" }) do
+            local env = make_put_away_env(5, 5, 0, { 200 })
+            local far = env.more_racks[1]
+            local far_container = far.GetComponentString("ItemContainer")
+            local blockers = {}
+            for i = 1, 6 do blockers[i] = env.make_shell("railguncanistershell", 100, far) end
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 40)
+            eq("little room: all five shells wait", env.count_loaded() .. "/" .. #env.moves, "6/5")
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            for i = 5, 6 do blockers[i].Drop(nil) end
+            local bad = 0
+            local function is_bad(move)
+                if not is_carry(move) or move.targetContainer == far_container then
+                    return false
+                end
+                bad = bad + 1
+                return true
+            end
+            run_gunner(env, op, 900, is_bad)
+            eq("little room: two shells are in the far rack", count_in(far, env.olds), 2)
+            check("little room: at most 8 trips to the bad rack in 15 minutes", bad <= 8, tostring(bad))
+            if change == "room" then
+                for i = 1, 4 do blockers[i].Drop(nil) end
+                run_gunner(env, op, 300, is_bad)
+                eq("little room: the others follow once there is room", count_in(far, env.olds), 5)
+            else
+                run_gunner(env, op, 300)
+                eq("little room: the others follow once the near rack can be reached", env.count_in_rack(), 3)
+            end
+            env.round_end_cb()
+        end
+
+        -- Every rack full, shells taken out at different times: once there is room they go one after the other.
+        do
+            local env = make_put_away_env(5, 5, 0)
+            local op = make_operate_objective(env.gunner)
+            run_timed_gunner(env, op, 60, 6, is_carry)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            for _ = 1, 160 do
+                if env.count_in_rack() > 0 then break end
+                run_gunner(env, op, 0.25)
+            end
+            eq("room again: the first shell is carried", env.count_in_rack(), 1)
+            run_gunner(env, op, 12)
+            eq("room again: the others follow without a wait between them", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- With nobody on the gun a shell is given up after three failed tries, until a carry for that gun works.
+        do
+            local env = make_put_away_env(2, 2, 0)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            sim_send_fill(env, 20)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            local seen, tries = #env.moves, 0
+            for _ = 1, 2000 do
+                clock = clock + 1.0
+                env.do_think(1)
+                if #env.moves > seen then
+                    seen = #env.moves
+                    tries = tries + 1
+                    if tries <= 5 then
+                        env.moves[seen].Abandon = true
+                    else
+                        env.moves[seen]._step_pickup()
+                        env.moves[seen]._step_put()
+                    end
+                end
+            end
+            eq("given up: the sixth try works, and the shell given up before follows",
+                env.count_in_rack() .. "/" .. tries, "2/7")
+            env.round_end_cb()
+        end
+
+        -- (e) One shell that nobody can reach does not keep the others on the floor.
+        do
+            local env = make_put_away_env(5, 5, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 120, function(move) return move.box == env.olds[5] end)
+            eq("one bad shell: the other four are in the rack", env.count_in_rack(), 4)
+            env.round_end_cb()
+        end
+
+        -- (f) The count goes with the queue: at the round end, when the mod stops, and when the turret is gone.
+        for _, how in ipairs({ "round end", "stop", "turret gone" }) do
+            local env = make_put_away_env(1, 3, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 215, is_carry)
+            eq("clearing (" .. how .. "): three failed rounds", env.count_trips(env.olds[1]), 3)
+            if how == "round end" then
+                env.round_end_cb()
+            elseif how == "stop" then
+                env.stop_cb()
+            else
+                env.rg.turret.Removed = true
+                wait_seconds(env, 125)
+                env.rg.turret.Removed = false
+            end
+            run_gunner(env, op, 300)
+            eq("clearing (" .. how .. "): the shell is no longer queued", env.count_trips(env.olds[1]), 3)
+            -- The old shell is loaded again by hand and comes out again.
+            local inv = env.rg.container.Inventory
+            inv._remove_item(inv.GetItemAt(1))
+            inv._set_slot(1, env.olds[1])
+            clock = clock + 20.0
+            env.do_think(10)
+            local fails = 0
+            run_gunner(env, op, 20, function(move)
+                if move.box == env.olds[1] and fails == 0 then
+                    fails = 1
+                    return true
+                end
+                return false
+            end)
+            eq("clearing (" .. how .. "): a new carry failed", fails, 1)
+            run_gunner(env, op, 20)
+            eq("clearing (" .. how .. "): and is tried again after 30 s", env.count_in_rack(), 1)
+            env.round_end_cb()
+        end
+    end
+
+    -- A player takes a bot over, and leaves it again.
+    local function take_over(bot)
+        bot.IsBot = false
+        bot.IsPlayer = true
+        Character.Controlled = bot
+    end
+    local function leave(bot)
+        bot.IsBot = true
+        bot.IsPlayer = false
+        Character.Controlled = nil
+    end
+
+    -- The player holds the item: it stays there right after the takeover, past the 60 s limit and at the round end,
+    -- nothing is pending, and once the bot is itself again it is not sent for that item.
+    local function check_player_keeps(label, env, bot, item)
+        eq(label .. ": it is in hand at the takeover", bot._held[item], true)
+        take_over(bot)
+        clock = clock + 0.02
+        env.do_think(1)
+        eq(label .. ": it stays in hand", bot._held[item], true)
+        local _, status = TurretAmmoOrders.status_data()
+        eq(label .. ": no swap is pending", #status.pending, 0)
+        eq(label .. ": no back-off", #status.backoffs, 0)
+        local n = #env.moves
+        eq(label .. ": the trip has ended", env.moves[n].Abandon, true)
+        wait_seconds(env, 70)
+        eq(label .. ": it stays in hand past the time limit", bot._held[item], true)
+        eq(label .. ": the player is sent nowhere", #env.moves, n)
+        local calls = #env.store_item_calls
+        env.stop_cb()
+        eq(label .. ": it stays in hand when the mod stops", bot._held[item], true)
+        eq(label .. ": no StoreItem for the player", #env.store_item_calls, calls)
+    end
+
+    local function test_player_takeover_fill()
+        -- (a) An old shell on its way to the rack.
+        for _, via in ipairs({ "gunner", "send", "leftover" }) do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "gunner" and env.gunner or env.helper
+            if via == "gunner" then
+                for _ = 1, 8 do clock = clock + 0.25; env.do_crew(env.rg, op) end
+            else
+                TurretAmmoOrders.send(bot.ID, 1)
+            end
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            if via == "leftover" then
+                env.run_cmd({ "clear", "1" })
+                wait_seconds(env, 5)
+            else
+                env.moves[1]._step_put()
+                op.SubObjectives = {}
+                clock = clock + 0.05
+                env.do_think(2)
+                for _ = 1, 8 do
+                    if via == "send" or #op.SubObjectives > 0 then break end
+                    clock = clock + 0.25
+                    env.do_crew(env.rg, op)
+                end
+            end
+            local label = "takeover, old shell (" .. via .. ")"
+            eq(label .. ": carry trip started", env.moves[2] ~= nil and env.moves[2].box == env.olds[1], true)
+            env.moves[2]._step_pickup()
+            check_player_keeps(label, env, bot, env.olds[1])
+            env.round_end_cb()
+        end
+
+        -- (b) Taken over before the trip starts, and the player picks the shell up: no trip, also not after leaving.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.run_cmd({ "clear", "1" })
+            take_over(env.helper)
+            wait_seconds(env, 20)
+            eq("takeover before the trip: the player is not sent", env.count_trips(env.olds[1]), 0)
+            env.olds[1].ParentInventory = env.helper.Inventory
+            env.helper._held[env.olds[1]] = true
+            wait_seconds(env, 70)
+            eq("takeover before the trip: the shell stays in hand", env.helper._held[env.olds[1]], true)
+            leave(env.helper)
+            wait_seconds(env, 20)
+            eq("takeover before the trip: the shell is forgotten", env.count_trips(env.olds[1]), 0)
+            env.round_end_cb()
+        end
+
+        -- (c) Taken over before the bot reached the shell: it stays queued, and the bot carries it once it is a bot.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.run_cmd({ "clear", "1" })
+            wait_seconds(env, 5)
+            eq("takeover on the way there: trip started", env.count_trips(env.olds[1]), 1)
+            take_over(env.helper)
+            env.do_think(1)
+            eq("takeover on the way there: the trip ends at once", env.moves[2].Abandon, true)
+            wait_seconds(env, 100)
+            eq("takeover on the way there: the trip ended, no other starts",
+                tostring(env.moves[2].Abandon) .. "/" .. env.count_trips(env.olds[1]), "true/1")
+            leave(env.helper)
+            sim_top_level_moves(env, 10, 1.0)
+            eq("takeover on the way there: carried after the player left", env.count_in_rack(), 1)
+            env.round_end_cb()
+        end
+    end
+
+    local function test_player_takeover_swap()
+        -- (a) Filling: the new shell in hand, the loader full. Nothing may leave the loader for the player.
+        for _, via in ipairs({ "gunner", "send" }) do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "gunner" and env.gunner or env.helper
+            if via == "gunner" then
+                for _ = 1, 8 do clock = clock + 0.25; env.do_crew(env.rg, op) end
+            else
+                TurretAmmoOrders.send(bot.ID, 1)
+            end
+            env.moves[1]._step_pickup()
+            local label = "takeover, new shell (" .. via .. ")"
+            check_player_keeps(label, env, bot, env.moves[1].box)
+            eq(label .. ": the loader is left alone", env.olds[1].Container == env.rg.loader, true)
+            env.round_end_cb()
+        end
+
+        -- A Send job between two trips, waiting for another mod's move: it ends, and starts nothing for the player.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.helper.AIController.ObjectiveManager.Objectives = { env.moves[1], {
+                Identifier = { Value = "move item" }, _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                IsCompleted = false, Abandon = false,
+            } }
+            env.moves[1]._step_put()
+            clock = clock + 0.05
+            env.do_think(2)
+            take_over(env.helper)
+            env.do_think(1, true)
+            check("takeover between trips: the Send job ends", has_line(printed, "send stopped (player took over)"),
+                table.concat(printed, "|"))
+            eq("takeover between trips: no trip starts", #env.moves, 1)
+            env.round_end_cb()
+        end
+
+        -- (b) An ordinary swap on a single-slot loader.
+        for _, via in ipairs({ "gunner", "send", "replaced order" }) do
+            local env = make_realistic_env()
+            local loader, cont = env.make_container("Coilgun Loader", "coilgunloader",
+                { "coilgunequipment", "coilgunammosource", "turretammosource", "coilgunammoloader" }, 1, "coilgunammo")
+            local old_box = env.make_shell("coilgunammobox", 100)
+            cont.Inventory._set_slot(0, old_box)
+            local new_box = env.make_shell("physicoriumammobox", 100)
+            local gun, comp = make_turret(nid(), "Coilgun", "coilgun", { "turret" }, env.sub, { loader })
+            local rg = { turret = gun, comp = comp, loader = loader, container = cont }
+            for _, it in ipairs({ gun, loader, old_box, new_box }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "physicoriumammobox" })
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "send" and env.helper or env.gunner
+            local mgr = bot.AIController.ObjectiveManager
+            local is_live = true
+            mgr.IsOrder = function(o) return o == op and is_live end
+            mgr.CurrentObjective = op
+            if via == "send" then
+                TurretAmmoOrders.send(bot.ID, 1)
+            else
+                clock = clock + 0.5
+                env.do_crew(rg, op)
+            end
+            local label = "takeover, ordinary swap (" .. via .. ")"
+            eq(label .. ": started", env.moves[1] ~= nil and env.moves[1].box == new_box, true)
+            env.moves[1]._step_pickup()
+            if via == "replaced order" then
+                -- The bot got another order and still runs the old one, so letting go of the move has to wait; the
+                -- player takes over in between.
+                is_live = false
+                env.run_cmd({ "set", "1", "coilgunammobox" })
+                eq(label .. ": the release waits", env.moves[1].Abandon, false)
+                take_over(bot)
+                env.do_think(1)
+                mgr.CurrentObjective = nil
+                env.do_think(1)
+                eq(label .. ": released", env.moves[1].Abandon, true)
+                eq(label .. ": it stays in hand", bot._held[new_box], true)
+            else
+                check_player_keeps(label, env, bot, new_box)
+            end
+            eq(label .. ": the loader is left alone", old_box.Container == loader, true)
+            env.round_end_cb()
+        end
+
+        -- (c) A bot nobody took over still lets go of its shell on a timeout.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            local box = env.moves[1].box
+            env.moves[1]._step_pickup()
+            wait_seconds(env, 61)
+            eq("no takeover: a timed-out bot lets go of the shell", env.helper._held[box], nil)
+            env.round_end_cb()
+        end
+    end
+
+    test_r1_send_job_end_shells()
+    test_r1_gunner_store_after_changes()
+    test_r3_loose_spares_and_racks()
+    test_r2_first_trip_preempts_store()
+    test_r4_send_survives_one_failure()
+    test_r5_send_step_cost()
+    test_review_gaps()
+    test_leftovers_gunner_and_panel()
+    test_leftovers_edges_and_interruption()
+    test_review_gaps_2()
+    test_leftovers_f1_to_f5()
+    test_put_away_retries()
+    test_shared_put_away_wait()
+    test_player_takeover_fill()
+    test_player_takeover_swap()
 end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))

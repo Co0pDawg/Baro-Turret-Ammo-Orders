@@ -297,6 +297,8 @@ local function start_new_pass(state, ops, sub, sub_id, wall_now)
         idx = 1,
         found_turrets = {},
         found_count = 0,
+        found_racks = {},
+        found_rack_count = 0,
         resolve_idx = 1,
         resolved_turrets = {},
         resolved_by_id = {},
@@ -398,9 +400,14 @@ function M.step(state, ops)
             pass.idx = pass.idx + 1
             items_done = items_done + 1
             did_any = true
-            if item ~= nil and not ops.is_removed(item) and ops.get_turret_component(item) ~= nil then
-                pass.found_count = pass.found_count + 1
-                pass.found_turrets[pass.found_count] = item
+            if item ~= nil and not ops.is_removed(item) then
+                if ops.get_turret_component(item) ~= nil then
+                    pass.found_count = pass.found_count + 1
+                    pass.found_turrets[pass.found_count] = item
+                elseif ops.is_railgun_rack ~= nil and ops.is_railgun_rack(item) and ops.is_same_sub(item, sub) then
+                    pass.found_rack_count = pass.found_rack_count + 1
+                    pass.found_racks[pass.found_rack_count] = item
+                end
             end
         end
         table.sort(pass.found_turrets, function(a, b)
@@ -470,6 +477,7 @@ function M.step(state, ops)
             turrets = pass.resolved_turrets,
             turrets_by_id = pass.resolved_by_id,
             loader_ids = pass.resolved_loader_ids,
+            railgun_racks = pass.found_racks,
             unique_loaders = pass.resolved_unique_loaders,
             unique_loader_count = pass.resolved_unique_count,
             count = pass.found_count,
@@ -632,6 +640,7 @@ function M.step(state, ops)
             aboard_by_loader_id = pass.aboard_by_loader_id,
             boxes_by_id = boxes_by_id,
             loader_ids = tc.loader_ids,
+            railgun_racks = tc.railgun_racks or {},
             status_ok = pass.status_ok,
             status_data = pass.status_data,
             items_in_pass = pass.items_total,
