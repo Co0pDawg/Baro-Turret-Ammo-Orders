@@ -14693,11 +14693,15 @@ end)()
         --       RemoveExistingWhenNecessary == true  -> removes LOWEST slot (slot 0), drops it, calls StoreItem;
         --       RemoveExistingWhenNecessary == false -> refuses shell and abandons!
         local all_moves = {}
+        local failing_target = nil
         local real_create_static = LuaUserData.CreateStatic
         LuaUserData.CreateStatic = function(type_name)
             if type_name == "Barotrauma.AIObjectiveMoveItem" then
                 return {
                     __new = function(character, box, objective_manager, source_container, target_container)
+                        if failing_target ~= nil and target_container == failing_target then
+                            error("move_item ctor boom")
+                        end
                         local backing = {
                             character = character,
                             box = box,
@@ -14816,6 +14820,9 @@ end)()
             cmd_fn = commands["turretammo"].fn,
             get_dropped_with_dropper = function() return dropped_with_dropper end,
             set_drop_fail = function(v) drop_fail_mode = v end,
+            fail_moves_to = function(item)
+                failing_target = item ~= nil and item.GetComponentString("ItemContainer") or nil
+            end,
             run_cmd = function(args)
                 printed = {}
                 print = function(line) printed[#printed + 1] = tostring(line) end
@@ -18101,6 +18108,479 @@ end)()
         end
     end
 
+    -- Shells that could not be put away stay queued, wait, and are tried again.
+    local RACK_TAGS = { "container", "railgunammocontainer" }
+
+    -- One railgun and one rack: the loader holds one chosen shell and olds_n old ones, the spares lie loose. The rack
+    -- has room for rack_room shells; blockers fill the rest.
+    local function make_put_away_env(olds_n, spares_n, rack_room)
+        local env = make_realistic_env()
+        env.rack = env.make_container("Rack", "railgunshellrack", RACK_TAGS, 6, "railgunammo", 60, 0)
+        env.olds, env.blockers = {}, {}
+        local loaded = { env.make_shell("nuclearshell", 100) }
+        for i = 1, olds_n do
+            env.olds[i] = env.make_shell("railgunshell", 100)
+            loaded[i + 1] = env.olds[i]
+        end
+        for i = 1, 6 - rack_room do
+            env.blockers[i] = env.make_shell("railguncanistershell", 100, env.rack)
+        end
+        env.rg = env.make_railgun("Railgun", olds_n + 1, loaded)
+        local function add(it) env.items[#env.items + 1] = it end
+        add(env.rg.turret)
+        add(env.rg.loader)
+        add(env.rack)
+        for _, sh in ipairs(loaded) do add(sh) end
+        for _, sh in ipairs(env.blockers) do add(sh) end
+        for _ = 1, spares_n do add(env.make_shell("nuclearshell", 100)) end
+        env.do_think(10)
+        env.run_cmd({ "set", "1", "nuclearshell" })
+        function env.count_in_rack()
+            local n = 0
+            for i = 1, olds_n do
+                if env.olds[i].Container == env.rack then n = n + 1 end
+            end
+            return n
+        end
+        function env.count_trips(shell)
+            local n = 0
+            for _, move in ipairs(env.moves) do
+                if move.box == shell then n = n + 1 end
+            end
+            return n
+        end
+        function env.count_loaded()
+            local n = 0
+            for s = 0, olds_n do
+                local it = env.rg.container.Inventory.GetItemAt(s)
+                if it ~= nil and it.Prefab.Identifier.Value == "nuclearshell" then n = n + 1 end
+            end
+            return n
+        end
+        return env
+    end
+
+    -- A gunner on the gun for so many seconds. A move for which is_blocked(move) is true is abandoned, others work.
+    local function run_gunner(env, op, seconds, is_blocked)
+        for _ = 1, math.ceil(seconds / 0.25) do
+            clock = clock + 0.25
+            env.do_crew(env.rg, op)
+            local move = op.SubObjectives[1]
+            if move ~= nil then
+                if is_blocked ~= nil and is_blocked(move) then
+                    move.Abandon = true
+                else
+                    move._step_pickup()
+                    env.do_think(1)
+                    move._step_put()
+                end
+                table.remove(op.SubObjectives, 1)
+            end
+            env.do_think(1)
+        end
+    end
+
+    local function wait_seconds(env, seconds)
+        for _ = 1, seconds do
+            clock = clock + 1.0
+            env.do_think(1)
+        end
+    end
+
+    local function test_put_away_retries()
+        -- (a) Gunner, one rack, one failed trip: top-ups go on meanwhile, and the retry works.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            local op = make_operate_objective(env.gunner)
+            local fails = 0
+            local function block_first_store(move)
+                if move.box == env.olds[2] and fails == 0 then
+                    fails = 1
+                    return true
+                end
+                return false
+            end
+            run_gunner(env, op, 20, block_first_store)
+            eq("retry gunner: the first carry failed", fails, 1)
+            eq("retry gunner: the waiting shell does not hold up the top-ups", env.count_loaded(), 3)
+            eq("retry gunner: nor the other old shell", env.olds[1].Container == env.rack, true)
+            eq("retry gunner: no second trip during the wait", env.count_trips(env.olds[2]), 1)
+            run_gunner(env, op, 20, block_first_store)
+            eq("retry gunner: the old shell is in the only rack after the wait",
+                env.olds[2].Container == env.rack, true)
+            local moves_done = #env.moves
+            run_gunner(env, op, 120)
+            eq("retry gunner: nothing is left to carry", #env.moves, moves_done)
+            env.round_end_cb()
+        end
+
+        -- (b) Send, one rack, the carry times out: the job goes on and ends, then the same bot tries again.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            eq("retry Send: starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.moves[1]._step_put()
+            clock = clock + 0.05
+            env.do_think(2)
+            eq("retry Send: carries the old shell", env.moves[2] ~= nil and env.moves[2].box == env.olds[2], true)
+            clock = clock + 61.0
+            env.do_think(2)
+            eq("retry Send: the next top-up starts at once", env.moves[3] ~= nil
+                and env.moves[3].targetContainer == env.rg.container, true)
+            sim_send_fill(env, 10)
+            eq("retry Send: the loader is full while the old shell waits",
+                env.count_loaded() .. "/" .. tostring(env.olds[2].Container == nil), "3/true")
+            sim_top_level_moves(env, 40, 1.0)
+            eq("retry Send: both old shells are in the rack", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- (c) Every rack full: the loader still fills, nothing is tried or logged over and over, and once a rack has
+        -- room the old shells go there, with a gunner on the gun.
+        do
+            local env = make_put_away_env(5, 5, 0)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 40)
+            eq("full racks gunner: the loader fills", env.count_loaded(), 6)
+            local moves_full = #env.moves
+            printed = {}
+            run_gunner(env, op, 300)
+            eq("full racks gunner: no trips while no rack has room", #env.moves, moves_full)
+            eq("full racks gunner: no log lines", #printed, 0)
+            eq("full racks gunner: StoreItem once per shell", #env.store_item_calls, 5)
+            for i = 1, 3 do env.blockers[i].Drop(nil) end
+            run_gunner(env, op, 60)
+            eq("full racks gunner: three shells fill the three free places", env.count_in_rack(), 3)
+            for i = 4, 6 do env.blockers[i].Drop(nil) end
+            run_gunner(env, op, 60)
+            eq("full racks gunner: all old shells end in the rack", env.count_in_rack(), 5)
+            env.round_end_cb()
+        end
+
+        -- (d) Every rack full after a Send, and no gunner: the bot that took the shells out carries them later.
+        do
+            local env = make_put_away_env(2, 2, 0)
+            eq("full racks Send: starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            sim_send_fill(env, 20)
+            eq("full racks Send: the loader fills", env.count_loaded(), 3)
+            local moves_full = #env.moves
+            wait_seconds(env, 300)
+            eq("full racks Send: no trips while no rack has room", #env.moves, moves_full)
+            -- Two shells were fired: another Send is not held up by the waiting shells.
+            for slot = 1, 2 do
+                env.rg.container.Inventory._remove_item(env.rg.container.Inventory.GetItemAt(slot))
+                env.items[#env.items + 1] = env.make_shell("nuclearshell", 100)
+            end
+            clock = clock + 130.0
+            env.do_think(10)
+            eq("full racks Send: a second Send starts", TurretAmmoOrders.send(env.extra.ID, 1), true)
+            sim_send_fill(env, 10)
+            eq("full racks Send: and fills the loader with two trips",
+                env.count_loaded() .. "/" .. (#env.moves - moves_full), "3/2")
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            sim_top_level_moves(env, 45, 1.0)
+            eq("full racks Send: both old shells end in the rack", env.count_in_rack(), 2)
+            env.round_end_cb()
+        end
+
+        -- One of two shells waits after a failed trip: the other one goes first, the waiting one keeps its 30 s.
+        do
+            local env = make_put_away_env(2, 2, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            for _ = 1, 2 do
+                env.moves[#env.moves]._step_pickup()
+                clock = clock + 0.05
+                env.do_think(1)
+                env.moves[#env.moves]._step_put()
+                clock = clock + 0.05
+                env.do_think(2)
+                env.moves[#env.moves].Abandon = true
+                clock = clock + 0.05
+                env.do_think(2)
+                clock = clock + 14.0
+            end
+            local first = env.moves[2].box
+            local before = env.count_trips(first)
+            wait_seconds(env, 1)
+            eq("two waiting shells: neither goes yet", env.count_trips(first), before)
+            wait_seconds(env, 8)
+            eq("two waiting shells: the first goes after its wait", env.count_trips(first), before + 1)
+            env.moves[#env.moves].Abandon = true
+            wait_seconds(env, 14)
+            local last = env.moves[#env.moves]
+            eq("two waiting shells: then the second, the first waits again",
+                tostring(last.box ~= first) .. "/" .. env.count_trips(first), "true/" .. (before + 1))
+            env.round_end_cb()
+        end
+
+        -- (e) A rack nobody can reach: the waits grow, so the gunner is not sent away all the time.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            run_gunner(env, op, 900, function(move) return move.box == env.olds[1] end)
+            local trips = env.count_trips(env.olds[1])
+            check("unreachable rack: 4 to 7 trips in 15 minutes", trips >= 4 and trips <= 7, tostring(trips))
+            eq("unreachable rack: StoreItem once", #env.store_item_calls, 1)
+            env.round_end_cb()
+            local moves_end = #env.moves
+            wait_seconds(env, 300)
+            eq("unreachable rack: the round end clears the queue", #env.moves, moves_end)
+        end
+
+        -- (f) The move could not be built: the shell stays queued.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            env.fail_moves_to(env.rack)
+            run_gunner(env, op, 10)
+            eq("no move object: the loader fills, the old shell is on the floor",
+                env.count_loaded() .. "/" .. tostring(env.olds[1].Container == nil), "2/true")
+            env.fail_moves_to(nil)
+            run_gunner(env, op, 35)
+            eq("no move object: the shell is carried later", env.count_in_rack(), 1)
+            env.round_end_cb()
+        end
+
+        -- (g) A waiting shell that is loaded into another gun and taken out there is queued once, not twice.
+        do
+            local env = make_put_away_env(1, 1, 0)
+            local rg2 = env.make_railgun("Railgun 2", 2, { env.make_shell("nuclearshell", 100) })
+            local spare2 = env.make_shell("nuclearshell", 90)
+            for _, it in ipairs({ rg2.turret, rg2.loader, rg2.container.Inventory.GetItemAt(0), spare2 }) do
+                env.items[#env.items + 1] = it
+            end
+            env.do_think(10)
+            env.items[#env.items + 1] = env.make_shell("nuclearshell", 80)
+            clock = clock + 20.0
+            env.do_think(10)
+            env.run_cmd({ "set", "2", "nuclearshell" })
+            eq("two queues: Send 1 starts", TurretAmmoOrders.send(env.helper.ID, 1), true)
+            sim_send_fill(env, 10)
+            rg2.container.Inventory._set_slot(1, env.olds[1])
+            eq("two queues: Send 2 starts", TurretAmmoOrders.send(env.extra.ID, 2), true)
+            sim_send_fill(env, 10)
+            eq("two queues: the old shell is out again", env.olds[1].Container == nil, true)
+            for i = 1, 6 do env.blockers[i].Drop(nil) end
+            wait_seconds(env, 40)
+            eq("two queues: one bot goes for it, not two", env.count_trips(env.olds[1]), 1)
+            env.round_end_cb()
+        end
+    end
+
+    -- A player takes a bot over, and leaves it again.
+    local function take_over(bot)
+        bot.IsBot = false
+        bot.IsPlayer = true
+        Character.Controlled = bot
+    end
+    local function leave(bot)
+        bot.IsBot = true
+        bot.IsPlayer = false
+        Character.Controlled = nil
+    end
+
+    -- The player holds the item: it stays there right after the takeover, past the 60 s limit and at the round end,
+    -- nothing is pending, and once the bot is itself again it is not sent for that item.
+    local function check_player_keeps(label, env, bot, item)
+        eq(label .. ": it is in hand at the takeover", bot._held[item], true)
+        take_over(bot)
+        clock = clock + 0.02
+        env.do_think(1)
+        eq(label .. ": it stays in hand", bot._held[item], true)
+        local _, status = TurretAmmoOrders.status_data()
+        eq(label .. ": no swap is pending", #status.pending, 0)
+        eq(label .. ": no back-off", #status.backoffs, 0)
+        local n = #env.moves
+        eq(label .. ": the trip has ended", env.moves[n].Abandon, true)
+        wait_seconds(env, 70)
+        eq(label .. ": it stays in hand past the time limit", bot._held[item], true)
+        eq(label .. ": the player is sent nowhere", #env.moves, n)
+        local calls = #env.store_item_calls
+        env.stop_cb()
+        eq(label .. ": it stays in hand when the mod stops", bot._held[item], true)
+        eq(label .. ": no StoreItem for the player", #env.store_item_calls, calls)
+    end
+
+    local function test_player_takeover_fill()
+        -- (a) An old shell on its way to the rack.
+        for _, via in ipairs({ "gunner", "send", "leftover" }) do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "gunner" and env.gunner or env.helper
+            if via == "gunner" then
+                for _ = 1, 8 do clock = clock + 0.25; env.do_crew(env.rg, op) end
+            else
+                TurretAmmoOrders.send(bot.ID, 1)
+            end
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            if via == "leftover" then
+                env.run_cmd({ "clear", "1" })
+                wait_seconds(env, 5)
+            else
+                env.moves[1]._step_put()
+                op.SubObjectives = {}
+                clock = clock + 0.05
+                env.do_think(2)
+                for _ = 1, 8 do
+                    if via == "send" or #op.SubObjectives > 0 then break end
+                    clock = clock + 0.25
+                    env.do_crew(env.rg, op)
+                end
+            end
+            local label = "takeover, old shell (" .. via .. ")"
+            eq(label .. ": carry trip started", env.moves[2] ~= nil and env.moves[2].box == env.olds[1], true)
+            env.moves[2]._step_pickup()
+            check_player_keeps(label, env, bot, env.olds[1])
+            env.round_end_cb()
+        end
+
+        -- (b) Taken over before the trip starts, and the player picks the shell up: no trip, also not after leaving.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.run_cmd({ "clear", "1" })
+            take_over(env.helper)
+            wait_seconds(env, 20)
+            eq("takeover before the trip: the player is not sent", env.count_trips(env.olds[1]), 0)
+            env.olds[1].ParentInventory = env.helper.Inventory
+            env.helper._held[env.olds[1]] = true
+            wait_seconds(env, 70)
+            eq("takeover before the trip: the shell stays in hand", env.helper._held[env.olds[1]], true)
+            leave(env.helper)
+            wait_seconds(env, 20)
+            eq("takeover before the trip: the shell is forgotten", env.count_trips(env.olds[1]), 0)
+            env.round_end_cb()
+        end
+
+        -- (c) Taken over before the bot reached the shell: it stays queued, and the bot carries it once it is a bot.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.run_cmd({ "clear", "1" })
+            wait_seconds(env, 5)
+            eq("takeover on the way there: trip started", env.count_trips(env.olds[1]), 1)
+            take_over(env.helper)
+            env.do_think(1)
+            eq("takeover on the way there: the trip ends at once", env.moves[2].Abandon, true)
+            wait_seconds(env, 100)
+            eq("takeover on the way there: the trip ended, no other starts",
+                tostring(env.moves[2].Abandon) .. "/" .. env.count_trips(env.olds[1]), "true/1")
+            leave(env.helper)
+            sim_top_level_moves(env, 10, 1.0)
+            eq("takeover on the way there: carried after the player left", env.count_in_rack(), 1)
+            env.round_end_cb()
+        end
+    end
+
+    local function test_player_takeover_swap()
+        -- (a) Filling: the new shell in hand, the loader full. Nothing may leave the loader for the player.
+        for _, via in ipairs({ "gunner", "send" }) do
+            local env = make_put_away_env(1, 1, 6)
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "gunner" and env.gunner or env.helper
+            if via == "gunner" then
+                for _ = 1, 8 do clock = clock + 0.25; env.do_crew(env.rg, op) end
+            else
+                TurretAmmoOrders.send(bot.ID, 1)
+            end
+            env.moves[1]._step_pickup()
+            local label = "takeover, new shell (" .. via .. ")"
+            check_player_keeps(label, env, bot, env.moves[1].box)
+            eq(label .. ": the loader is left alone", env.olds[1].Container == env.rg.loader, true)
+            env.round_end_cb()
+        end
+
+        -- A Send job between two trips, waiting for another mod's move: it ends, and starts nothing for the player.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            env.moves[1]._step_pickup()
+            clock = clock + 0.05
+            env.do_think(1)
+            env.helper.AIController.ObjectiveManager.Objectives = { env.moves[1], {
+                Identifier = { Value = "move item" }, _clr_type = "Barotrauma.AIObjectiveMoveItem",
+                IsCompleted = false, Abandon = false,
+            } }
+            env.moves[1]._step_put()
+            clock = clock + 0.05
+            env.do_think(2)
+            take_over(env.helper)
+            env.do_think(1, true)
+            check("takeover between trips: the Send job ends", has_line(printed, "send stopped (player took over)"),
+                table.concat(printed, "|"))
+            eq("takeover between trips: no trip starts", #env.moves, 1)
+            env.round_end_cb()
+        end
+
+        -- (b) An ordinary swap on a single-slot loader.
+        for _, via in ipairs({ "gunner", "send", "replaced order" }) do
+            local env = make_realistic_env()
+            local loader, cont = env.make_container("Coilgun Loader", "coilgunloader",
+                { "coilgunequipment", "coilgunammosource", "turretammosource", "coilgunammoloader" }, 1, "coilgunammo")
+            local old_box = env.make_shell("coilgunammobox", 100)
+            cont.Inventory._set_slot(0, old_box)
+            local new_box = env.make_shell("physicoriumammobox", 100)
+            local gun, comp = make_turret(nid(), "Coilgun", "coilgun", { "turret" }, env.sub, { loader })
+            local rg = { turret = gun, comp = comp, loader = loader, container = cont }
+            for _, it in ipairs({ gun, loader, old_box, new_box }) do env.items[#env.items + 1] = it end
+            env.do_think(10)
+            env.run_cmd({ "set", "1", "physicoriumammobox" })
+            local op = make_operate_objective(env.gunner)
+            local bot = via == "send" and env.helper or env.gunner
+            local mgr = bot.AIController.ObjectiveManager
+            local is_live = true
+            mgr.IsOrder = function(o) return o == op and is_live end
+            mgr.CurrentObjective = op
+            if via == "send" then
+                TurretAmmoOrders.send(bot.ID, 1)
+            else
+                clock = clock + 0.5
+                env.do_crew(rg, op)
+            end
+            local label = "takeover, ordinary swap (" .. via .. ")"
+            eq(label .. ": started", env.moves[1] ~= nil and env.moves[1].box == new_box, true)
+            env.moves[1]._step_pickup()
+            if via == "replaced order" then
+                -- The bot got another order and still runs the old one, so letting go of the move has to wait; the
+                -- player takes over in between.
+                is_live = false
+                env.run_cmd({ "set", "1", "coilgunammobox" })
+                eq(label .. ": the release waits", env.moves[1].Abandon, false)
+                take_over(bot)
+                env.do_think(1)
+                mgr.CurrentObjective = nil
+                env.do_think(1)
+                eq(label .. ": released", env.moves[1].Abandon, true)
+                eq(label .. ": it stays in hand", bot._held[new_box], true)
+            else
+                check_player_keeps(label, env, bot, new_box)
+            end
+            eq(label .. ": the loader is left alone", old_box.Container == loader, true)
+            env.round_end_cb()
+        end
+
+        -- (c) A bot nobody took over still lets go of its shell on a timeout.
+        do
+            local env = make_put_away_env(1, 1, 6)
+            TurretAmmoOrders.send(env.helper.ID, 1)
+            local box = env.moves[1].box
+            env.moves[1]._step_pickup()
+            wait_seconds(env, 61)
+            eq("no takeover: a timed-out bot lets go of the shell", env.helper._held[box], nil)
+            env.round_end_cb()
+        end
+    end
+
     test_r1_send_job_end_shells()
     test_r1_gunner_store_after_changes()
     test_r3_loose_spares_and_racks()
@@ -18112,6 +18592,9 @@ end)()
     test_leftovers_edges_and_interruption()
     test_review_gaps_2()
     test_leftovers_f1_to_f5()
+    test_put_away_retries()
+    test_player_takeover_fill()
+    test_player_takeover_swap()
 end)()
 
 real_print(string.format("OK: %d passed, %d failed", passed, failed))
