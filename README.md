@@ -99,3 +99,7 @@ In singleplayer and on servers, `turretammo.lua` publishes one global table `Tur
 MIT. See [LICENSE](LICENSE).
 
 <sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
+
+---
+
+🧰 [**Baro Modding Kit**](https://github.com/Co0pDawg/Baro-Modding-Kit) · the toolkit behind these mods
